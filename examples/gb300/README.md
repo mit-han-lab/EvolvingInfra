@@ -61,6 +61,19 @@ the decode worker at arrival (`--pd-late-decode=off`): its cost function and lat
 choice need workers without DP attention. Each worker's DP controller places a request on one
 of its DP ranks ([symmetric P/D, DP attention](../../evolving_infra/engine/decoupled_engine/srt/disaggregation/symmetric/README.md#dp-attention)).
 
+[`v41-flash-6p1d-ep24.yaml`](v41-flash-6p1d-ep24.yaml) runs DeepSeek's own layout on the same
+12 nodes: 6 prefill workers of one node and one decode worker over the other 6
+(`roles.decode.hosts_per_worker: 6`, EP24 with 24 DP-attention ranks). Every node holds the
+same 96 experts per GPU in the same rows (`--ep-placement-scope node`). The decode worker
+dispatches each expert to one of its 6 copies, plus one extra replica per GPU for the most
+loaded experts, so 17 of each GPU's 96 experts are active; a rebalance switches the active
+replicas without moving weights ([expert placement over several nodes](../../docs/configuration.md#expert-placement-over-several-nodes)).
+Run it without `--planner`:
+
+```bash
+evolving-infra serve --config examples/gb300/v41-flash-6p1d-ep24.yaml --hosts <node0>,...,<node11>
+```
+
 ## On one node
 
 ```bash

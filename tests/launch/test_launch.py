@@ -260,6 +260,18 @@ def test_a_decode_worker_over_several_hosts_runs_one_engine_per_host(stack, tmp_
         stack(["--config", str(tmp_path / "plain.yaml")], hosts=tuple("abcde"))
 
 
+def test_v41_6p1d_config_is_one_ep24_decode_worker_over_six_nodes(stack):
+    s = stack(["--config", "examples/gb300/v41-flash-6p1d-ep24.yaml"], hosts=tuple("abcdefghijkl"))
+    assert [(w.role, w.gpus, w.nodes) for w in s.workers] == [("prefill", 4, 1)] * 6 + [("decode", 24, 6)]
+    p, d = (s.engine_argv(w, {}) for w in (s.workers[0], s.workers[-1]))
+    assert all("--ep-placement-scope=node" in argv and "--ep-num-redundant-experts=0" in argv for argv in (p, d))
+    assert "--ep-size=4" in p and "--ep-size=24" in d and "--ep-size=4" not in d
+    assert "--max-running-requests=3072" in d and "--chunked-prefill-size=393216" in d
+    assert d[d.index("--nnodes") + 1] == "6" and "--enable-request-time-stats-logging" in d
+    with pytest.raises(SystemExit):
+        stack(["--config", "examples/gb300/v41-flash-6p1d-ep24.yaml", "--planner"])
+
+
 def test_a_config_keeps_the_router_flags_and_env_of_its_base(tmp_path):
     from evolving_infra.launch.__main__ import load
     (tmp_path / "base.yaml").write_text(

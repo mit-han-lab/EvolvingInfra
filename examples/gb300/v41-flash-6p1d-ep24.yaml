@@ -1,0 +1,24 @@
+# DeepSeek-V4.1-Flash on 12 GB300 nodes in DeepSeek's layout: 6 prefill workers of one node
+# each (EP4) and one decode worker over the other 6 nodes (EP24, 24 DP-attention ranks).
+# Every node holds the same experts in the same rows, 96 per GPU (--ep-placement-scope node),
+# so the decode worker holds each expert 6 times and dispatches to one replica of it, plus one
+# extra replica per GPU for the most loaded experts: 17 of each decode GPU's 96 experts are
+# active (--ep-dispatch-algorithm active, the default under the node scope). A rebalance
+# switches active replicas and never moves weights. Run without --planner:
+#   evolving-infra serve --config examples/gb300/v41-flash-6p1d-ep24.yaml --hosts <12 nodes>
+# A recorded expert distribution (--init-expert-location <file.pt>) places each node's experts
+# by load; the rows are then the same in every worker.
+base: v41-flash-6p6d-ep4.yaml
+engine_args:
+  - --ep-placement-scope=node
+roles:
+  prefill:
+    engine_args:
+      - --ep-num-redundant-experts=0       # every worker holds the same 96 experts per GPU
+  decode:
+    hosts_per_worker: 6
+    engine_args:
+      - --ep-size=24
+      - --ep-num-redundant-experts=0
+      - --max-running-requests=3072        # 128 sequences per DP rank, as on an EP4 decode worker
+      - --chunked-prefill-size=393216      # 16,384 tokens per DP rank: the decode MegaMoE cap
