@@ -962,12 +962,54 @@ class ExportTable:
         )
         return start, branch
 
-    def reopen_swa_branch_window(self, req: Req) -> None:
-        """Make the window trim_swa kept at the branching point live again for the
-        next insert: the trim moved swa_evicted_seqlen past it."""
+    def _kept_swa_branch_window(self, req: Req) -> Optional[Tuple[int, int]]:
+        """The part of swa_branch_window that trim_swa keeps allocated once its
+        cursor has jumped past the window: [max(start, cache_protected_len), B),
+        below swa_evicted_seqlen and still live. None before the jump."""
         window = self.swa_branch_window(req)
-        if window is not None and req.kv.swa_evicted_seqlen > window[0]:
-            req.kv.swa_evicted_seqlen = max(window[0], req.cache_protected_len)
+        if window is None or req.kv.swa_evicted_seqlen < window[1]:
+            return None
+        return max(window[0], req.cache_protected_len), window[1]
+
+    @contextlib.contextmanager
+    def swa_branch_window_open(self, req: Req):
+        """Around the insert that ends at the branching point B, the first step
+        of an export's release insert: the window trim_swa kept below B is live
+        for that insert, as for a standard prefill's chunk insert at B.
+
+        trim_swa also freed [B, swa_evicted_seqlen), so the cursor goes back up
+        afterwards: the insert makes B the protected prefix and [B, cursor)
+        stays freed. A window the insert did not take is freed. Only that
+        insert may run inside, and only for a finished request, whose insert
+        frees no SWA by the cursor."""
+        kept = self._kept_swa_branch_window(req)
+        if kept is None:
+            yield
+            return
+        trimmed = req.kv.swa_evicted_seqlen
+        req.kv.swa_evicted_seqlen = kept[0]
+        try:
+            yield
+        finally:
+            req.kv.swa_evicted_seqlen = max(req.kv.swa_evicted_seqlen, trimmed)
+            self.drop_swa_branch_window(req)
+
+    def drop_swa_branch_window(self, req: Req) -> None:
+        """Free the window trim_swa kept at the branching point, and clear the
+        pending branch, when no insert takes the window. That happens when the
+        request aborts: freeing its row treats SWA below the cursor as freed
+        already. It also happens when the request goes on as a plain request:
+        its chunk insert at B would free SWA from B on, which trim_swa freed."""
+        kept = self._kept_swa_branch_window(req)
+        if kept is None:
+            return
+        start, end = kept
+        self.token_to_kv_pool_allocator.free_swa_segment(
+            self.req_to_token_pool.req_to_token[req.kv.req_pool_idx, start:end],
+            start_pos=start,
+        )
+        req.swa_branching_seqlen = None
+        self.stats_swa_trimmed_tokens += end - start
 
     def trim_swa(self, req: Req, pre_len: int) -> None:
         """SWA-tail export: free the exporting request's SWA below both the
@@ -978,7 +1020,9 @@ class ExportTable:
         prompt until the reader's DONE (no tree insert while exporting). The
         window at a pending branching point (swa_branch_window) stays: the
         frontier stops at it, then jumps past it, so it lies below
-        swa_evicted_seqlen while still allocated."""
+        swa_evicted_seqlen while still allocated. The cursor does not cover
+        it, so the release goes through swa_branch_window_open or
+        drop_swa_branch_window."""
         if self.swa_tail_window is None:
             return
         held_from = max(req.kv.swa_evicted_seqlen, req.cache_protected_len)
