@@ -25,6 +25,12 @@ import torch
 import torch.distributed
 import torch.nn.functional as F
 
+from decoupled_engine.srt.environ import envs
+from decoupled_engine.srt.eplb.active_replicas import (
+    ActiveLayout,
+    build_active_map,
+    resolve_active_layout,
+)
 from decoupled_engine.srt.runtime_context import (
     get_device,
     get_exec,
@@ -67,6 +73,13 @@ def num_physical_routed_experts(num_logical_experts: int) -> int:
     ) * num_placement_units()
 
 
+def num_extra_active_replicas(ep_size: int) -> int:
+    """Extra active replicas of ``--ep-dispatch-algorithm active`` per rebalance
+    (``SGLANG_EPLB_ACTIVE_EXTRA_REPLICAS``; -1 means one per EP rank)."""
+    value = envs.SGLANG_EPLB_ACTIVE_EXTRA_REPLICAS.get()
+    return ep_size if value < 0 else value
+
+
 def _compute_elastic_expert_layout(
     base_num_physical_experts: int,
     initial_ep_size: int,
@@ -90,6 +103,11 @@ class ExpertLocationMetadata:
     ep_size: int
     # (layers, num_logical_experts)
     logical_to_rank_dispatch_physical_map: Optional[torch.Tensor]
+    # --ep-dispatch-algorithm active: the replicas each logical expert dispatches
+    # to, the same on every rank; int32 (layers, num_logical_experts, X), -1 padded.
+    logical_to_active_physical_map: Optional[torch.Tensor] = None
+    logical_to_active_physical_map_num_valid: Optional[torch.Tensor] = None
+    active_layout: Optional["ActiveLayout"] = None
 
     # -------------------------------- properties ------------------------------------
 
@@ -340,6 +358,26 @@ class ExpertLocationMetadata:
             logical_to_all_physical_map != -1, dim=-1
         )
 
+        active_layout = active_map = active_num_valid = None
+        if get_exec().moe.ep_dispatch_algorithm == "active":
+            num_logical_experts = logical_to_all_physical_map.shape[1]
+            active_layout = resolve_active_layout(
+                num_logical_experts=num_logical_experts,
+                num_physical_experts=num_physical_experts,
+                ep_size=ep_size,
+                nnodes=get_parallel().nnodes,
+                num_extra_replicas=num_extra_active_replicas(ep_size),
+                mega_moe=False,
+            )
+            # A balanced start without statistics; EPLB replaces it.
+            active_map, active_num_valid = build_active_map(
+                physical_to_logical_map,
+                None,
+                active_layout,
+                num_logical_experts,
+                num_extra_replicas=0,
+            )
+
         return ExpertLocationMetadata(
             physical_to_logical_map=physical_to_logical_map,
             physical_to_logical_map_cpu=physical_to_logical_map.cpu(),
@@ -361,9 +399,21 @@ class ExpertLocationMetadata:
                 if get_exec().moe.ep_dispatch_algorithm == "static"
                 else None
             ),
+            logical_to_active_physical_map=active_map,
+            logical_to_active_physical_map_num_valid=active_num_valid,
+            active_layout=active_layout,
         )
 
     # -------------------------------- mutation ------------------------------------
+
+    def set_active_replicas(
+        self, active_map: torch.Tensor, num_valid: torch.Tensor
+    ) -> None:
+        """Install another active set in place: captured CUDA graphs read the
+        same storage, so the next forward dispatches to the new replicas."""
+        assert self.logical_to_active_physical_map is not None
+        self.logical_to_active_physical_map.copy_(active_map)
+        self.logical_to_active_physical_map_num_valid.copy_(num_valid)
 
     def update(
         self,
@@ -382,6 +432,8 @@ class ExpertLocationMetadata:
             "logical_to_all_physical_map_cpu",
             "logical_to_all_physical_map_num_valid",
             "logical_to_rank_dispatch_physical_map",
+            "logical_to_active_physical_map",
+            "logical_to_active_physical_map_num_valid",
         ]:
             other_field = getattr(other, field)
             self_field = getattr(self, field)

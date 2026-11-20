@@ -23,10 +23,11 @@ from decoupled_engine.srt.runtime_context import get_exec
 
 @dataclass
 class ExpertLocationDispatchInfo:
-    ep_dispatch_algorithm: Literal["static", "dynamic", "fake", "lp"]
+    ep_dispatch_algorithm: Literal["static", "dynamic", "fake", "lp", "active"]
     # (num_logical_experts,)
     partial_logical_to_rank_dispatch_physical_map: Optional[torch.Tensor]
-    # (num_logical_experts, X)
+    # (num_logical_experts, X): the replicas a logical expert dispatches to. Under
+    # `active` these are its active replicas, the same on every rank.
     partial_logical_to_all_physical_map: torch.Tensor
     # (num_logical_experts,)
     partial_logical_to_all_physical_map_num_valid: torch.Tensor
@@ -49,6 +50,12 @@ class ExpertLocationDispatchInfo:
         assert expert_location_metadata is not None, (
             "Expert dispatch requires placement metadata"
         )
+        if ep_dispatch_algorithm == "active":
+            replicas = expert_location_metadata.logical_to_active_physical_map
+            num_valid = expert_location_metadata.logical_to_active_physical_map_num_valid
+        else:
+            replicas = expert_location_metadata.logical_to_all_physical_map
+            num_valid = expert_location_metadata.logical_to_all_physical_map_num_valid
 
         return cls(
             ep_dispatch_algorithm=ep_dispatch_algorithm,
@@ -61,12 +68,8 @@ class ExpertLocationDispatchInfo:
                 is not None
                 else None
             ),
-            partial_logical_to_all_physical_map=expert_location_metadata.logical_to_all_physical_map[
-                layer_id, :
-            ],
-            partial_logical_to_all_physical_map_num_valid=expert_location_metadata.logical_to_all_physical_map_num_valid[
-                layer_id, :
-            ],
+            partial_logical_to_all_physical_map=replicas[layer_id, :],
+            partial_logical_to_all_physical_map_num_valid=num_valid[layer_id, :],
             num_physical_experts=expert_location_metadata.num_physical_experts,
         )
 
@@ -93,7 +96,7 @@ def topk_ids_logical_to_physical(
 
     if info.ep_dispatch_algorithm == "static":
         return _topk_ids_logical_to_physical_static(topk_ids, info)
-    if info.ep_dispatch_algorithm in ["dynamic", "fake"]:
+    if info.ep_dispatch_algorithm in ["dynamic", "fake", "active"]:
         return _topk_ids_logical_to_physical_dynamic(topk_ids, info)
     if info.ep_dispatch_algorithm == "lp":
         if log2phy_prob is None:

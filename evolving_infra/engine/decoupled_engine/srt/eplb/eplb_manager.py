@@ -11,12 +11,17 @@ from torch import nn
 
 from decoupled_engine.srt.elastic_ep.elastic_ep import ElasticEPStateManager
 from decoupled_engine.srt.environ import envs
+from decoupled_engine.srt.eplb.active_replicas import (
+    build_active_map,
+    describe_active_replicas,
+)
 from decoupled_engine.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from decoupled_engine.srt.eplb.expert_location import (
     ExpertLocationMetadata,
     format_expert_location_layout,
     format_expert_location_layout_diff,
     get_global_expert_location_metadata,
+    num_extra_active_replicas,
 )
 from decoupled_engine.srt.eplb.expert_location_updater import ExpertLocationUpdater
 from decoupled_engine.srt.runtime_context import get_exec, get_model, get_parallel
@@ -161,6 +166,15 @@ class EPLBManager:
         if not self._check_rebalance_needed(average_utilization_rate_over_window):
             return
 
+        if get_exec().moe.ep_dispatch_algorithm == "active":
+            self._switch_active_replicas(logical_count)
+            msg = "[EPLBManager] rebalance end (active replicas switched)"
+            if enable_timing:
+                torch.get_device_module().synchronize()
+                msg += f" time={time.time() - time_start:.3f}s"
+            logger.info(msg)
+            return
+
         expert_location_metadata = self._compute_expert_location_metadata(
             logical_count,
             broadcast_over_world=is_post_scale_rebalance,
@@ -212,6 +226,38 @@ class EPLBManager:
             time_end = time.time()
             msg += f" time={time_end - time_start:.3f}s"
         logger.info(msg)
+
+    def _switch_active_replicas(self, logical_count: torch.Tensor) -> None:
+        """Choose the active replicas from the window's per-step counts
+        (``[steps, layers, logical]``, summed over ranks) and install them in
+        place. Rank 0 computes, every rank installs its broadcast, so all ranks
+        dispatch alike. No weight moves."""
+        metadata = get_global_expert_location_metadata()
+        active_map = torch.empty_like(metadata.logical_to_active_physical_map)
+        num_valid = torch.empty_like(metadata.logical_to_active_physical_map_num_valid)
+        if dist.get_rank() == 0:
+            new_map, new_num_valid = build_active_map(
+                metadata.physical_to_logical_map,
+                logical_count,
+                metadata.active_layout,
+                metadata.num_logical_experts,
+                num_extra_replicas=num_extra_active_replicas(metadata.ep_size),
+            )
+            active_map.copy_(new_map)
+            num_valid.copy_(new_num_valid)
+        dist.broadcast(active_map, src=0)
+        dist.broadcast(num_valid, src=0)
+        metadata.set_active_replicas(active_map, num_valid)
+        if dist.get_rank() == 0:
+            logger.info(
+                "[EPLBManager] active replicas: %s",
+                describe_active_replicas(
+                    active_map,
+                    num_valid,
+                    logical_count,
+                    metadata.active_layout,
+                ),
+            )
 
     def _compute_expert_location_metadata(
         self, logical_count, *, broadcast_over_world: bool

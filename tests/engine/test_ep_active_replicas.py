@@ -1,0 +1,235 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 The evolving-infra Authors
+# SPDX-License-Identifier: MIT
+"""``--ep-dispatch-algorithm active``: one shared set of active replicas per logical
+expert over a node placement, switched by EPLB without moving weights.
+
+Needs torch and the engine (``decoupled_engine``); skips without them.
+"""
+import socket
+from unittest.mock import patch
+
+import pytest
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("decoupled_engine")
+
+import torch.distributed as dist  # noqa: E402
+
+from decoupled_engine.srt.eplb import active_replicas as ar  # noqa: E402
+from decoupled_engine.srt.eplb import eplb_manager  # noqa: E402
+from decoupled_engine.srt.eplb import expert_location as el  # noqa: E402
+from decoupled_engine.srt.eplb.expert_location_dispatch import (  # noqa: E402
+    ExpertLocationDispatchInfo,
+    topk_ids_logical_to_physical,
+)
+from decoupled_engine.srt.runtime_context import get_context, get_resources  # noqa: E402
+
+# V4.1-Flash's decode group: 384 experts, 4 GPUs per node, 6 nodes, 96 rows per GPU.
+LOGICAL, NNODES, EP, LAYERS = 384, 6, 24, 2
+ROWS = LOGICAL // (EP // NNODES)
+
+
+def _node_placement(layers=LAYERS, seed=0):
+    """One node's placement per layer (a random permutation), repeated on every node."""
+    gen = torch.Generator().manual_seed(seed)
+    node = torch.stack([torch.randperm(LOGICAL, generator=gen) for _ in range(layers)])
+    return node.repeat(1, NNODES)
+
+
+def _skewed_counts(p2l, steps=8, seed=1):
+    """Per-step counts ``[steps, layers, logical]`` in which two experts of each
+    GPU position (rows 0-1 of every 96) are 20x hotter; returns them per layer."""
+    gen = torch.Generator().manual_seed(seed)
+    layers = p2l.shape[0]
+    counts = torch.randint(10, 30, (steps, layers, LOGICAL), generator=gen).float()
+    hot = []
+    for layer in range(layers):
+        experts = p2l[layer, [row for g in range(4) for row in (g * ROWS, g * ROWS + 1)]]
+        counts[:, layer, experts] *= 20
+        hot.append(set(experts.tolist()))
+    return counts, hot
+
+
+def _rank_of(slot):
+    return slot // ROWS
+
+
+def _check_map(p2l, layout, active, num_valid):
+    """Check the invariants; return the active experts per rank of every layer."""
+    assert active.dtype == torch.int32 and num_valid.dtype == torch.int32
+    addressable = layout.addressable()
+    counts = []
+    for layer in range(p2l.shape[0]):
+        per_rank = torch.zeros(EP, dtype=torch.int64)
+        for expert in range(LOGICAL):
+            n = int(num_valid[layer, expert])
+            assert n >= 1
+            slots = active[layer, expert, :n].long()
+            assert bool((active[layer, expert, n:] == -1).all())
+            assert torch.equal(p2l[layer, slots], torch.full((n,), expert))
+            assert bool(addressable[slots].all())
+            ranks = _rank_of(slots)
+            assert len(set(ranks.tolist())) == n  # no two replicas on one rank
+            per_rank.index_add_(0, ranks, torch.ones(n, dtype=torch.int64))
+        assert int(per_rank.max()) <= layout.slots_per_rank
+        counts.append(per_rank.tolist())
+    return counts
+
+
+def test_layout_without_a_kernel_limit_addresses_every_row():
+    layout = ar.resolve_active_layout(
+        num_logical_experts=LOGICAL, num_physical_experts=EP * ROWS, ep_size=EP,
+        nnodes=NNODES, num_extra_replicas=EP, mega_moe=False,
+    )
+    assert (layout.window, layout.slots_per_rank) == (ROWS, 17)
+    assert layout.offsets == (0,) * EP and not layout.windowed
+
+
+def test_mega_moe_window_keeps_the_group_within_the_kernel_limits():
+    layout = ar.resolve_active_layout(
+        num_logical_experts=LOGICAL, num_physical_experts=EP * ROWS, ep_size=EP,
+        nnodes=NNODES, num_extra_replicas=EP, mega_moe=True,
+    )
+    # 24 x 96 = 2304 > 2048 experts, and 96 > 64 rows per rank.
+    assert layout.window == 64 and EP * layout.window <= ar.MEGA_MOE_MAX_EXPERTS
+    assert layout.offsets == tuple(0 if (r // 4) % 2 == 0 else 32 for r in range(EP))
+    covered = layout.addressable().view(EP, ROWS)
+    for rank in range(4):  # the same position on every node covers every row
+        assert bool(covered[rank::4].any(0).all())
+    ids = layout.window_ids()
+    assert ids.shape == (EP * ROWS + 1,) and int(ids[-1]) == -1
+    reachable = ids[:-1] >= 0
+    assert torch.equal(reachable, layout.addressable())
+    assert sorted(ids[:-1][reachable].tolist()) == list(range(EP * 64))
+    # Rank 5 is on node 1: rows 32..95 are its window ids 320..383.
+    assert ids[5 * ROWS + 32].item() == 5 * 64 and ids[5 * ROWS + 95].item() == 5 * 64 + 63
+    assert ids[5 * ROWS + 31].item() == -1
+
+
+def test_small_groups_need_no_window_and_one_node_cannot_have_one():
+    draft = ar.resolve_active_layout(
+        num_logical_experts=128, num_physical_experts=EP * 32, ep_size=EP,
+        nnodes=NNODES, num_extra_replicas=0, mega_moe=True,
+    )
+    assert draft.window == 32 and not draft.windowed
+    with pytest.raises(ValueError):
+        ar.resolve_active_layout(
+            num_logical_experts=LOGICAL, num_physical_experts=4 * ROWS, ep_size=4,
+            nnodes=1, num_extra_replicas=4, mega_moe=True,
+        )
+
+
+@pytest.mark.parametrize("mega_moe", [False, True])
+def test_balanced_start_runs_each_expert_once(mega_moe):
+    layout = ar.resolve_active_layout(
+        num_logical_experts=LOGICAL, num_physical_experts=EP * ROWS, ep_size=EP,
+        nnodes=NNODES, num_extra_replicas=EP, mega_moe=mega_moe,
+    )
+    p2l = _node_placement()
+    active, num_valid = ar.build_active_map(p2l, None, layout, LOGICAL, num_extra_replicas=EP)
+    assert bool((num_valid == 1).all())
+    assert _check_map(p2l, layout, active, num_valid) == [[16] * EP] * LAYERS
+
+
+@pytest.mark.parametrize("mega_moe", [False, True])
+def test_statistics_give_hot_experts_extra_replicas(mega_moe):
+    layout = ar.resolve_active_layout(
+        num_logical_experts=LOGICAL, num_physical_experts=EP * ROWS, ep_size=EP,
+        nnodes=NNODES, num_extra_replicas=EP, mega_moe=mega_moe,
+    )
+    p2l = _node_placement()
+    counts, hot = _skewed_counts(p2l)
+    active, num_valid = ar.build_active_map(p2l, counts, layout, LOGICAL, num_extra_replicas=EP)
+    # 408 = 24 x 17 slots: every rank runs 17 experts, DeepSeek's EP24 decode layout.
+    assert _check_map(p2l, layout, active, num_valid) == [[17] * EP] * LAYERS
+    for layer in range(LAYERS):
+        replicated = set(torch.nonzero(num_valid[layer] > 1).flatten().tolist())
+        assert int(num_valid[layer].sum()) == LOGICAL + EP
+        assert hot[layer] <= replicated
+    again = ar.build_active_map(p2l, counts, layout, LOGICAL, num_extra_replicas=EP)
+    assert torch.equal(again[0], active) and torch.equal(again[1], num_valid)
+
+
+def test_hot_experts_spread_the_rank_load():
+    layout = ar.resolve_active_layout(
+        num_logical_experts=LOGICAL, num_physical_experts=EP * ROWS, ep_size=EP,
+        nnodes=NNODES, num_extra_replicas=EP, mega_moe=True,
+    )
+    p2l = _node_placement()
+    counts, _ = _skewed_counts(p2l)
+    start = ar.build_active_map(p2l, None, layout, LOGICAL, num_extra_replicas=EP)
+    tuned = ar.build_active_map(p2l, counts, layout, LOGICAL, num_extra_replicas=EP)
+
+    def balance(maps):
+        text = ar.describe_active_replicas(*maps, counts, layout)
+        return float(text.rsplit(" ", 1)[1])
+
+    assert balance(tuned) < balance(start)
+
+
+@pytest.fixture
+def decode_group():
+    """The decode group with active dispatch, a published node placement on rank 7."""
+    config = get_context().override_server_args(
+        device="cpu", tp_size=EP, ep_size=EP, nnodes=NNODES, moe_a2a_backend="megamoe",
+        ep_placement_scope="node", ep_dispatch_algorithm="active", enable_eplb=True,
+    )
+    config.install()
+    model = el.ModelConfigForExpertLocation(num_layers=LAYERS, num_logical_experts=LOGICAL)
+    with patch.object(el.ModelConfigForExpertLocation, "from_model_config", return_value=model):
+        p2l = _node_placement()[:, :LOGICAL]
+        meta = el.ExpertLocationMetadata.init_by_mapping(None, p2l, moe_ep_rank=7)
+    with patch.object(get_resources(), "expert_location_metadata", meta):
+        yield meta
+    config.restore()
+
+
+def test_dispatch_goes_to_the_active_replicas_only(decode_group):
+    meta = decode_group
+    assert meta.num_physical_experts == EP * ROWS
+    info = ExpertLocationDispatchInfo.init_new(1)
+    assert info.ep_dispatch_algorithm == "active"
+    assert torch.equal(info.partial_logical_to_all_physical_map, meta.logical_to_active_physical_map[1])
+    logical = torch.randint(0, LOGICAL, (64, 6), generator=torch.Generator().manual_seed(3))
+    physical = topk_ids_logical_to_physical(logical, info)
+    assert physical.dtype == logical.dtype
+    p2l = meta.physical_to_logical_map_cpu[1]
+    assert torch.equal(p2l[physical], logical)
+    active_slots = set(meta.logical_to_active_physical_map[1].flatten().tolist()) - {-1}
+    assert set(physical.flatten().tolist()) <= active_slots
+    # Weight loading still sees every resident row of rank 7.
+    assert meta.logical_to_all_physical_map_num_valid.max() == 1
+
+
+def _free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def test_eplb_switches_the_active_set_in_place_without_moving_weights(decode_group):
+    meta = decode_group
+    counts, hot = _skewed_counts(meta.physical_to_logical_map_cpu)
+    pointers = (
+        meta.logical_to_active_physical_map.data_ptr(),
+        meta.logical_to_active_physical_map_num_valid.data_ptr(),
+    )
+    before = meta.logical_to_active_physical_map.clone()
+    dist.init_process_group(
+        "gloo", init_method=f"tcp://127.0.0.1:{_free_port()}", rank=0, world_size=1
+    )
+    try:
+        with patch.object(
+            eplb_manager, "update_expert_location_with_recovery", side_effect=AssertionError
+        ):
+            eplb_manager.EPLBManager._switch_active_replicas(None, counts)
+    finally:
+        dist.destroy_process_group()
+    assert pointers == (
+        meta.logical_to_active_physical_map.data_ptr(),
+        meta.logical_to_active_physical_map_num_valid.data_ptr(),
+    )
+    assert not torch.equal(before, meta.logical_to_active_physical_map)
+    assert int(meta.logical_to_active_physical_map_num_valid.sum()) == LAYERS * (LOGICAL + EP)
+    replicated = torch.nonzero(meta.logical_to_active_physical_map_num_valid[0] > 1).flatten()
+    assert hot[0] <= set(replicated.tolist())

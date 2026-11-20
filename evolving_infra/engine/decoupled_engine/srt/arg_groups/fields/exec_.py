@@ -915,8 +915,12 @@ class ExecMoe(msgspec.Struct):
         int, "Allocate this number of redundant experts in expert parallel."
     ] = 0
     ep_dispatch_algorithm: A[
-        Optional[Literal["static", "dynamic", "fake", "lp"]],
-        "The algorithm to choose ranks for redundant experts in expert parallel.",
+        Optional[Literal["static", "dynamic", "fake", "lp", "active"]],
+        "The algorithm to choose ranks for redundant experts in expert parallel. "
+        "`active`: every rank dispatches each logical expert to the same active "
+        "replica(s), one per expert plus extras for the most loaded ones; EPLB "
+        "chooses them from the expert statistics without moving weights. Needs "
+        "--ep-placement-scope node.",
     ] = None
     init_expert_location: A[str, "Initial location of EP experts."] = "trivial"
     ep_placement_scope: A[
