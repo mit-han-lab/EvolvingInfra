@@ -46,6 +46,27 @@ def _prefer_same_node_experts() -> bool:
     )
 
 
+def num_placement_units() -> int:
+    """How many times the expert placement repeats over the EP group.
+
+    With ``--ep-placement-scope node`` the placement describes one node's EP
+    ranks and repeats on every node, so the ranks at the same position on every
+    node hold the same experts in the same order. Otherwise one placement covers
+    the whole group.
+    """
+    if get_exec().moe.ep_placement_scope == "node":
+        return get_parallel().nnodes
+    return 1
+
+
+def num_physical_routed_experts(num_logical_experts: int) -> int:
+    """Routed physical experts of the EP group: every placement unit holds each
+    logical expert once plus ``--ep-num-redundant-experts`` replicas."""
+    return (
+        num_logical_experts + get_exec().moe.ep_num_redundant_experts
+    ) * num_placement_units()
+
+
 def _compute_elastic_expert_layout(
     base_num_physical_experts: int,
     initial_ep_size: int,
@@ -118,8 +139,12 @@ class ExpertLocationMetadata:
         num_logical_experts = model_config_for_expert_location.num_logical_experts
 
         base_num_physical_experts = common["base_num_physical_experts"]
+        num_units = common["num_placement_units"]
+        # Each placement unit: logical experts in order, then its replicas.
         physical_to_logical_map = (
-            torch.arange(0, base_num_physical_experts).repeat(num_layers, 1)
+            torch.arange(0, base_num_physical_experts // num_units).repeat(
+                num_layers, num_units
+            )
             % num_logical_experts
         )
         physical_to_logical_map = append_trivial_expert_slots(
@@ -150,6 +175,14 @@ class ExpertLocationMetadata:
             return None
 
         model_config_for_expert_location = common["model_config_for_expert_location"]
+        num_units = common["num_placement_units"]
+        if (
+            num_units > 1
+            and physical_to_logical_map.shape[-1]
+            == common["base_num_physical_experts"] // num_units
+        ):
+            # One unit's placement: every unit holds the same rows.
+            physical_to_logical_map = physical_to_logical_map.repeat(1, num_units)
         if common["num_physical_experts"] > common["base_num_physical_experts"]:
             if physical_to_logical_map.shape[-1] == common["base_num_physical_experts"]:
                 physical_to_logical_map = append_trivial_expert_slots(
@@ -179,6 +212,7 @@ class ExpertLocationMetadata:
         logical_count: torch.Tensor,
         *,
         use_flat_topology: bool = False,
+        moe_ep_rank: Optional[int] = None,
     ):
         if not isinstance(logical_count, torch.Tensor):
             logical_count = torch.tensor(logical_count)
@@ -197,6 +231,28 @@ class ExpertLocationMetadata:
         num_nodes = 1 if use_flat_topology else get_parallel().nnodes
 
         from decoupled_engine.srt.eplb import eplb_algorithms
+
+        num_units = common["num_placement_units"]
+        if num_units > 1:
+            # Place one node's ranks; init_by_mapping repeats it on every node.
+            unit_num_physical_experts = num_physical_experts // num_units
+            physical_to_logical_map, _, _ = eplb_algorithms.rebalance_experts(
+                tokens_per_expert=logical_count,
+                num_physical_experts=unit_num_physical_experts,
+                num_local_physical_experts=num_physical_experts // common["ep_size"],
+                num_groups=num_groups,
+                num_nodes=1,
+                algorithm=eplb_algorithms.compute_algorithm(
+                    raw_algorithm=get_exec().moe.eplb_algorithm,
+                    num_groups=num_groups,
+                    num_nodes=1,
+                ),
+            )
+            return ExpertLocationMetadata.init_by_mapping(
+                model_config,
+                physical_to_logical_map=physical_to_logical_map,
+                moe_ep_rank=moe_ep_rank,
+            )
 
         physical_to_logical_map, logical_to_all_physical_map, expert_count = (
             eplb_algorithms.rebalance_experts(
@@ -231,9 +287,8 @@ class ExpertLocationMetadata:
         if model_config_for_expert_location is None:
             return None
 
-        base_num_physical_experts = (
+        base_num_physical_experts = num_physical_routed_experts(
             model_config_for_expert_location.num_logical_experts
-            + get_exec().moe.ep_num_redundant_experts
         )
         # elastic-EP scale-up rewrites ep_size on the published config
         ep_size = get_parallel().ep_size
@@ -262,6 +317,7 @@ class ExpertLocationMetadata:
             num_physical_experts=num_physical_experts,
             num_local_physical_experts=num_local_physical_experts,
             ep_size=ep_size,
+            num_placement_units=num_placement_units(),
         )
 
     @staticmethod
@@ -793,7 +849,9 @@ def compute_initial_expert_location_metadata(
             "init_expert_location from init_by_eplb using ServerArgs.init_expert_location"
         )
         return ExpertLocationMetadata.init_by_eplb(
-            model_config, logical_count=data_dict["logical_count"]
+            model_config,
+            logical_count=data_dict["logical_count"],
+            moe_ep_rank=moe_ep_rank,
         )
     else:
         raise NotImplementedError(

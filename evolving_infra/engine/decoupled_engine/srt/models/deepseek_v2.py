@@ -66,7 +66,10 @@ from decoupled_engine.srt.configs.model_config import (
 from decoupled_engine.srt.distributed import divide
 from decoupled_engine.srt.environ import envs
 from decoupled_engine.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
-from decoupled_engine.srt.eplb.expert_location import ModelConfigForExpertLocation
+from decoupled_engine.srt.eplb.expert_location import (
+    ModelConfigForExpertLocation,
+    num_physical_routed_experts,
+)
 from decoupled_engine.srt.layers import deep_gemm_wrapper
 from decoupled_engine.srt.layers.activation import SiluAndMul
 from decoupled_engine.srt.layers.amx_utils import PackWeightMethod
@@ -767,7 +770,10 @@ class DeepseekV2MoE(nn.Module):
 
         uses_expert_location = not (is_nextn and is_deepseek_v4)
         num_redundant_experts = (
-            get_exec().moe.ep_num_redundant_experts if uses_expert_location else 0
+            num_physical_routed_experts(config.n_routed_experts)
+            - config.n_routed_experts
+            if uses_expert_location
+            else 0
         )
         self.experts = get_moe_impl_class(quant_config)(
             num_experts=num_experts_for_moe + num_redundant_experts,
@@ -1002,9 +1008,7 @@ class DeepseekV2MoE(nn.Module):
         ):
             # TODO: we will support tp < ep in the future
             self.ep_size = get_parallel().moe_ep_size
-            self.num_experts = (
-                config.n_routed_experts + get_exec().moe.ep_num_redundant_experts
-            )
+            self.num_experts = num_physical_routed_experts(config.n_routed_experts)
             self.renormalize = config.norm_topk_prob
             self.topk_group = config.topk_group
             self.num_expert_group = config.n_group

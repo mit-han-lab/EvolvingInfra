@@ -790,6 +790,20 @@ def handle_eplb_and_dispatch(server_args: Any):
     if cfg.enable_eplb and cfg.ep_join_mode != "scale":
         assert resolved_view(server_args).ep_size > 1
 
+    if cfg.ep_placement_scope == "node":
+        ep_size = resolved_view(server_args).ep_size
+        if ep_size % cfg.nnodes != 0:
+            raise ValueError(
+                f"--ep-placement-scope node repeats one node's placement on every "
+                f"node, so --ep-size ({ep_size}) must be a multiple of --nnodes "
+                f"({cfg.nnodes})."
+            )
+        if cfg.elastic_ep_backend is not None or cfg.ep_join_mode is not None:
+            raise ValueError(
+                "--ep-placement-scope node needs a fixed set of nodes; it does not "
+                "support elastic EP."
+            )
+
 
 def handle_expert_distribution_metrics(server_args: Any):
     cfg = resolving_view(server_args)

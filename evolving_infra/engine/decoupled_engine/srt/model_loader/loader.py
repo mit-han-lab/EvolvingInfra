@@ -1810,7 +1810,7 @@ class PreshardedModelLoader(DefaultModelLoader):
         from decoupled_engine.srt.layers.dp_attention import get_moe_cp_size
 
         parallel = get_parallel()
-        return {
+        shard_config = {
             "tp": _safe(lambda: parallel.tp_size),
             "dp": _safe(get_moe_cp_size),
             "ep": _safe(lambda: parallel.moe_ep_size),
@@ -1828,6 +1828,10 @@ class PreshardedModelLoader(DefaultModelLoader):
             ),
             "structural_signature": self._compute_structural_signature(model_config),
         }
+        # Only a non-default scope enters the key, so existing dumps keep their names.
+        if get_exec().moe.ep_placement_scope != "group":
+            shard_config["ep_placement_scope"] = get_exec().moe.ep_placement_scope
+        return shard_config
 
     @staticmethod
     def _normalize_init_expert_location(value: Optional[str]) -> Optional[str]:

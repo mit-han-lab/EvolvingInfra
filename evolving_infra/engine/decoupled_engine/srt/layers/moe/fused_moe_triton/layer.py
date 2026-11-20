@@ -20,7 +20,10 @@ from decoupled_engine.srt.distributed.device_communicators.pynccl_allocator impo
     use_symmetric_memory,
 )
 from decoupled_engine.srt.environ import envs
-from decoupled_engine.srt.eplb.expert_location import get_global_expert_location_metadata
+from decoupled_engine.srt.eplb.expert_location import (
+    get_global_expert_location_metadata,
+    num_placement_units,
+)
 from decoupled_engine.srt.layers.dp_attention import is_allocation_symmetric
 from decoupled_engine.srt.layers.moe import (
     MoeRunnerConfig,
@@ -414,6 +417,18 @@ class FusedMoE(torch.nn.Module):
         assert self._num_global_routed % storage_ep_size == 0
         self._num_local_routed = self._num_global_routed // storage_ep_size
         self.num_local_experts = self._num_local_routed + num_fused_shared_experts
+        if self.uses_expert_location and num_placement_units() > 1:
+            # A model that sizes its experts without num_physical_routed_experts
+            # would silently skip the rows the placement puts past its range.
+            metadata = get_global_expert_location_metadata()
+            if (
+                metadata is not None
+                and metadata.num_physical_experts != self._num_global_routed
+            ):
+                raise ValueError(
+                    f"--ep-placement-scope node places {metadata.num_physical_experts} "
+                    f"routed experts, but layer {layer_id} has {self._num_global_routed}"
+                )
         self._has_fused_shared = num_fused_shared_experts > 0
         # Set by the quant method when it repacks experts for MegaMoE.
         self._mega_moe_weights_built = False

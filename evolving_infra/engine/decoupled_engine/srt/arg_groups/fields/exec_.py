@@ -919,6 +919,14 @@ class ExecMoe(msgspec.Struct):
         "The algorithm to choose ranks for redundant experts in expert parallel.",
     ] = None
     init_expert_location: A[str, "Initial location of EP experts."] = "trivial"
+    ep_placement_scope: A[
+        Literal["group", "node"],
+        "What one expert placement covers. `group`: all EP ranks. `node`: the EP "
+        "ranks of one node; the placement repeats on every node, so ranks at the "
+        "same position on every node hold the same experts in the same order. "
+        "With `node`, --ep-num-redundant-experts and --init-expert-location "
+        "describe one node.",
+    ] = "group"
     enable_eplb: A[bool, "Enable EPLB algorithm"] = False
     eplb_algorithm: A[str, "Chosen EPLB algorithm"] = "auto"
     eplb_rebalance_num_iterations: A[
