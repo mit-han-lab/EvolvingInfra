@@ -21,6 +21,7 @@ from decoupled_engine.srt.disaggregation.symmetric.dp_placement import (  # noqa
 from decoupled_engine.srt.disaggregation.symmetric.planes import (  # noqa: E402
     dp_pairing,
     import_dp_rank,
+    rank_router,
 )
 
 PAGE = 4
@@ -157,3 +158,77 @@ def test_the_reader_moves_an_import_to_the_owner_rank_of_its_first_publication(r
     reader.abort_pending(ImportMark(transfer_id=8, owner_worker="p", owner_addr="tcp://p:9000",
                                     local_aux_index=1), "client gone")
     assert [a for a, t in sent if t == wire.MSG_ABORT] == [f"tcp://p:{9000 + 2 * r}" for r in range(4)]
+
+
+def registration(tp_rank, dp_size=None):
+    region = wire.ItemRegion(ptrs=[0], item_lens=[64])
+    return wire.Registration(session_id="s", tp_rank=tp_rank, attn_tp_size=1, page_size=PAGE,
+                             pools={}, aux=region, kv_shard=0, dp_size=dp_size)
+
+
+# A decode worker over six 4-GPU hosts (DP24) that reads from prefill workers of one host (DP4).
+WIDE = [f"tcp://d{r // 4}:{9001 + 2 * r}" for r in range(24)]
+
+
+def test_registrations_name_their_worker_dp_size():
+    blob = registration(0, dp_size=4).to_wire()
+    assert wire.Registration.from_wire(blob).dp_size == 4
+    del blob["dp_size"]
+    assert wire.Registration.from_wire(blob).dp_size is None
+    # Workers of different DP sizes pair: the DP size is not a layout property.
+    assert wire.check_compatible(local=registration(5, 24), remote=registration(2, 4)) is None
+
+
+def test_publications_reach_the_rank_that_holds_the_import():
+    for tid in range(200):
+        # The owner (DP4) sends to the rank its own DP size names, on the reader's first host.
+        first, holder = import_dp_rank(tid, 4), import_dp_rank(tid, 24)
+        assert WIDE[first].startswith("tcp://d0:")
+        assert rank_router(WIDE, first)(tid) == (None if holder == first else WIDE[holder])
+        assert rank_router(WIDE, holder)(tid) is None, "the holder keeps it"
+    # Equal DP sizes: the owner already names the holder, nothing is passed on.
+    assert all(rank_router(WIDE[:4], import_dp_rank(t, 4))(t) is None for t in range(200))
+
+
+@pytest.fixture
+def wide_reader():
+    """DP rank 1 of the six-host decode worker."""
+    plane = ReaderPlane(registration=registration(1), read_engine=mock.Mock(),
+                        bind_addr="inproc://test-wide-reader", owner_ranks=24, waiting_timeout_s=30,
+                        import_channel=rank_router(WIDE, 1))
+    yield plane
+    plane.close()
+
+
+def test_a_rank_passes_on_a_publication_for_another_ranks_import(wide_reader):
+    forwarded = []
+    wide_reader._forward = lambda addr, raw: forwarded.append((addr, raw))
+
+    def chunk_ready(tid):
+        chunk = ChunkReady(transfer_id=tid, chunk_seq=0, token_start=0, token_end=4,
+                           pools=[PoolPages(pool="full", page_indices=[1], generations=[0])])
+        return wire.encode(wire.make_chunk_ready(chunk=chunk, attempt_id=1, owner_addr="tcp://p:9002"))
+
+    # A DP4 owner sends transfer `other` to rank 1; rank 13, on the fourth host, holds it.
+    other = next(t for t in range(1000) if import_dp_rank(t, 4) == 1 and import_dp_rank(t, 24) == 13)
+    raw = chunk_ready(other)
+    wide_reader._handle_raw(raw)
+    assert forwarded == [(WIDE[13], raw)] and WIDE[13].startswith("tcp://d3:")
+    # A publication for this rank's own import stays (parked until its begin_import).
+    own = next(t for t in range(1000) if import_dp_rank(t, 24) == 1)
+    wide_reader._handle_raw(chunk_ready(own))
+    assert len(forwarded) == 1 and own in wide_reader._early and other not in wide_reader._early
+
+
+def test_an_early_abort_reaches_the_ranks_the_owner_registration_names(wide_reader):
+    wide_reader._send = lambda addr, msg: None
+    tid = next(t for t in range(1000) if import_dp_rank(t, 24) == 1)
+    mark = ImportMark(transfer_id=tid, owner_worker="p", owner_addr="tcp://p:9000", local_aux_index=0)
+    wide_reader.begin_import(mark, "r", lambda chunk: {})
+    imp = wide_reader._imports[tid]
+    with wide_reader._mutex:
+        assert len(wide_reader._owner_addrs(imp)) == 24, "this worker's DP size until the owner registers"
+    reg = wire.make_register(reg=registration(0, dp_size=4), owner_addr="tcp://p:9000")
+    wide_reader._handle_raw(wire.encode(reg))
+    with wide_reader._mutex:
+        assert wide_reader._owner_addrs(imp) == [f"tcp://p:{9000 + 2 * r}" for r in range(4)]

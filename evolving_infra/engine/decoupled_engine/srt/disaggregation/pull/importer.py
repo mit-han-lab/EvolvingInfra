@@ -12,7 +12,11 @@ READY. Homogeneous TP: rank i reads rank i. Under DP attention
 (``owner_ranks`` > 1) the import's owner may be any DP rank of the prefill
 worker: ImportMark.owner_addr starts as that worker's rank-0 channel, the
 first publication's ``owner_addr`` names the owner rank and the import moves
-to it, and an ABORT before any publication goes to every owner rank.
+to it, and an ABORT before any publication goes to every owner rank (as many
+as the owner's registration names). The owner sends its publications to the
+rank of this worker that its own DP size names; with ``import_channel`` a rank
+passes a publication for an import that another rank holds on to that rank's
+channel, which may be on another host.
 
 Threading: the scheduler thread calls begin_import / poll / final_meta /
 failure_reason / abort_import. One daemon IO thread owns the ZMQ sockets and
@@ -81,6 +85,8 @@ REASON_LAYOUT = "layout_mismatch"
 REASON_INCOMPLETE = "incomplete"
 
 _ACTIVE = (TransferState.WAITING, TransferState.TRANSFERRING)
+# Owner -> reader messages about one transfer (passed on to the importing rank).
+_PUBLICATIONS = (wire.MSG_CHUNK_READY, wire.MSG_FINAL, wire.MSG_ABORT)
 
 
 class _Import:
@@ -179,12 +185,17 @@ class ReaderPlane:
         worker_name: str = "",
         send_begin: Optional[bool] = None,
         owner_ranks: int = 1,
+        import_channel: Optional[Callable[[int], Optional[str]]] = None,
     ) -> None:
         self._registration = registration
         self._engine = read_engine
         # DP attention: the owner of an import is one of `owner_ranks` ranks of
         # the prefill worker, named by its first publication (module docstring).
         self._owner_ranks = max(1, int(owner_ranks))
+        # DP attention: transfer_id -> the reader channel of the rank of this
+        # worker that holds its import, None for this rank (module docstring).
+        self._import_channel = import_channel
+        self.stats_forwarded = 0
         # Reader-first exports (SGLANG_SYMMETRIC_PD_EXPORT_AWAIT_READER): tell the
         # owner when the scheduler admitted the import (wire BEGIN).
         self._send_begin = (
@@ -517,11 +528,14 @@ class ReaderPlane:
     def _owner_addrs(self, imp: _Import) -> List[str]:
         """Where a reader -> owner notice goes: the owner channel, or, while no
         publication has named the owner rank (DP attention), every rank's
-        channel of the prefill worker (the others drop the unknown transfer).
-        Caller holds _mutex."""
+        channel of the prefill worker (the others drop the unknown transfer):
+        the DP size its registration names, else this worker's. Caller holds
+        _mutex."""
         if imp.owner_known:
             return [imp.mark.owner_addr]
-        return [wire.rank_channel(imp.mark.owner_addr, r) for r in range(self._owner_ranks)]
+        reg = self._owners.get(imp.mark.owner_addr)
+        ranks = reg.dp_size if reg is not None and reg.dp_size else self._owner_ranks
+        return [wire.rank_channel(imp.mark.owner_addr, r) for r in range(ranks)]
 
     def _learn_owner(self, imp: _Import, msg: wire.Message) -> None:
         """DP attention: bind the import to the owner rank its first
@@ -591,6 +605,7 @@ class ReaderPlane:
                 "admit_received": self.stats_admit_received,
                 "admit_dropped": self.stats_admit_dropped,
                 "fail_forwarded": self.stats_fail_forwarded,
+                "forwarded_to_import_rank": self.stats_forwarded,
                 "history": history,
             }
         return out
@@ -850,6 +865,11 @@ class ReaderPlane:
     def _send(self, addr: str, msg: wire.Message) -> None:
         self._outbound.put((addr, wire.encode(msg)))
 
+    def _forward(self, addr: str, raw: bytes) -> None:
+        """Pass a publication on unchanged (IO thread)."""
+        self.stats_forwarded += 1
+        self._outbound.put((addr, raw))
+
     def _io_loop(self) -> None:
         pull = self._ctx.socket(zmq.PULL)
         pushes: Dict[str, zmq.Socket] = {}
@@ -937,6 +957,11 @@ class ReaderPlane:
         except wire.ProtocolError as e:
             logger.warning("pull reader: bad message: %s", e)
             return
+        if msg.type in _PUBLICATIONS and self._import_channel is not None:
+            target = self._import_channel(msg.transfer_id)
+            if target is not None:
+                self._forward(target, raw)
+                return
         if msg.type == wire.MSG_REGISTER:
             self._on_register(msg)
             return

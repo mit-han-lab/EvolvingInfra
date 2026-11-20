@@ -22,7 +22,11 @@ Under DP attention (attention TP 1) each DP rank holds whole requests, so an
 owner rank pairs with any reader rank of the same layout: CHUNK_READY, FINAL
 and ABORT carry the owner's channel (``owner_addr``), and the reader sends its
 later messages there (pull/importer.py). Registrations then match on the
-attention-TP rank (check_compatible).
+attention-TP rank (check_compatible). A reader rank passes a publication for an
+import that another rank of its worker holds on to that rank, so the owner's
+worker may have fewer DP ranks than the reader's, and the reader's ranks may
+run on several hosts. A registration names its worker's DP size (``dp_size``):
+a reader's notice before the first publication goes to that many owner ranks.
 
 With SGLANG_SYMMETRIC_PD_EXPORT_AWAIT_READER the reader also sends BEGIN {} when the
 scheduler admits the import (pages allocated); the owner queues the P-leg for
@@ -183,6 +187,9 @@ class Registration(msgspec.Struct):
     # attention with attention TP 1). Additive like late_d: None from a peer
     # that does not send it, and check_compatible then compares tp_rank.
     kv_shard: Optional[int] = None
+    # The attention-DP size of this rank's worker under DP pairing; None
+    # otherwise and from a peer that does not send it (additive like kv_shard).
+    dp_size: Optional[int] = None
 
     def to_wire(self) -> Dict[str, Any]:
         out = {
@@ -199,6 +206,8 @@ class Registration(msgspec.Struct):
         }
         if self.kv_shard is not None:
             out["kv_shard"] = int(self.kv_shard)
+        if self.dp_size is not None:
+            out["dp_size"] = int(self.dp_size)
         return out
 
     @classmethod
@@ -217,6 +226,7 @@ class Registration(msgspec.Struct):
             worker=str(d.get("worker", "")),
             late_d=str(d.get("late_d", "off")),
             kv_shard=int(d["kv_shard"]) if d.get("kv_shard") is not None else None,
+            dp_size=int(d["dp_size"]) if d.get("dp_size") is not None else None,
         )
 
     @classmethod
@@ -231,6 +241,7 @@ class Registration(msgspec.Struct):
         default_pool: str = "full",
         late_d: str = "off",
         kv_shard: Optional[int] = None,
+        dp_size: Optional[int] = None,
     ) -> Registration:
         """Build from a disaggregation ``KVArgs`` (base/conn.py). Without
         ``pool_layouts`` every kv_data_ptrs entry belongs to one pool named
@@ -276,6 +287,7 @@ class Registration(msgspec.Struct):
             worker=worker,
             late_d=late_d,
             kv_shard=kv_shard,
+            dp_size=dp_size,
         )
 
 

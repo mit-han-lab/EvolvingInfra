@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import TYPE_CHECKING, Any, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, List, Optional, Sequence, Tuple
 
 import msgspec
 
@@ -209,6 +209,35 @@ def dp_pairing(parallel: Any) -> bool:
     )
 
 
+def import_channels(reader_addr: str, parallel: Any) -> Callable[[int], Optional[str]]:
+    """DP attention: transfer_id -> the reader channel of the DP rank of this
+    worker that holds the import (``import_dp_rank``), None for this rank.
+
+    An owner sends its publications to the reader rank that its own DP size
+    names, at the reader worker's first host; when the reader worker has more
+    DP ranks, or ranks on other hosts, that is another rank, which passes them
+    on (pull/importer.py). Every rank's channel, at its own host's address, is
+    gathered once over the TP group (rank = DP rank under DP pairing)."""
+    import torch.distributed as dist
+
+    from decoupled_engine.srt.distributed.parallel_state import get_tp_group
+
+    channels: List[Optional[str]] = [None] * parallel.tp_size
+    dist.all_gather_object(channels, reader_addr, group=get_tp_group().cpu_group)
+    return rank_router(channels, parallel.attn_dp_rank)
+
+
+def rank_router(channels: Sequence[str], dp_rank: int) -> Callable[[int], Optional[str]]:
+    """See import_channels: ``channels[r]`` is DP rank r's reader channel."""
+    channels = list(channels)
+
+    def route(transfer_id: int) -> Optional[str]:
+        target = import_dp_rank(transfer_id, len(channels))
+        return None if target == dp_rank else channels[target]
+
+    return route
+
+
 def rank_addr(base_addr: str, tp_rank: int) -> str:
     """Per-rank endpoint from the rank-0 endpoint the router/driver advertises
     (owner = bootstrap_port, reader = bootstrap_port + 1): rank i lives at
@@ -261,6 +290,7 @@ def _build_real_planes(ctx: PlaneBuildContext) -> Tuple[OwnerPlane, ReaderPlane]
     from decoupled_engine.srt.runtime_context import get_parallel
 
     parallel = get_parallel()
+    pairing = dp_pairing(parallel)
     registration = Registration.from_kv_args(
         kv_args=ctx.kv_args,
         session_id=te.get_session_id(),
@@ -271,6 +301,8 @@ def _build_real_planes(ctx: PlaneBuildContext) -> Tuple[OwnerPlane, ReaderPlane]
         late_d=late_d,
         # The part of a request's KV this rank holds within its DP replica.
         kv_shard=parallel.attn_cp_rank * parallel.attn_tp_size + parallel.attn_tp_rank,
+        # How many owner ranks a reader's early notice reaches.
+        dp_size=parallel.attn_dp_size if pairing else None,
     )
     if extra_pools:
         registration = msgspec.structs.replace(
@@ -306,8 +338,10 @@ def _build_real_planes(ctx: PlaneBuildContext) -> Tuple[OwnerPlane, ReaderPlane]
         bind_addr=reader_addr,
         worker_name=ctx.worker_id,
         send_begin=True if late_on else None,
-        # DP attention: an import's owner is any DP rank of the prefill worker.
-        owner_ranks=parallel.attn_dp_size if dp_pairing(parallel) else 1,
+        # DP attention: an import's owner is any DP rank of the prefill worker,
+        # and publications reach the rank that holds the import.
+        owner_ranks=parallel.attn_dp_size if pairing else 1,
+        import_channel=import_channels(reader_addr, parallel) if pairing else None,
     )
     logger.info(
         "symmetric-pd planes bound: owner=%s reader=%s session=%s",

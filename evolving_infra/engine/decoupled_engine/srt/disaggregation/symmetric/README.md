@@ -63,9 +63,17 @@ a whole. The worker's DP controller places the legs (`dp_placement.py`):
   when that rank's queue is longer.
 
 Every publication names the owner's channel (`owner_addr`); the reader moves the import to that
-owner rank on the first one, and until then sends an ABORT to every rank of the prefill worker.
-Owner and reader registrations match on `kv_shard` (the part of a request's KV a rank holds,
-0 for every rank here) instead of `tp_rank`. The peer KV servicer is off under DP attention.
+owner rank on the first one, and until then sends an ABORT to every rank of the prefill worker
+(its registration's `dp_size`). Owner and reader registrations match on `kv_shard` (the part of
+a request's KV a rank holds, 0 for every rank here) instead of `tp_rank`. The peer KV servicer is
+off under DP attention.
+
+The owner computes the reader rank with its own DP size and addresses it at the reader worker's
+first host. A decode worker with more DP ranks, or with ranks on several hosts (`--nnodes`), gets
+some publications on another rank than the one that holds the import: that rank passes them on to
+the right rank's channel, gathered from every rank at startup (`planes.import_channels`). The
+owner's DP size must therefore not exceed the reader worker's DP ranks on its first host, which
+holds for prefill workers of one node and a decode worker of one or more such nodes.
 
 ## Known gaps (bookkept TODOs)
 
