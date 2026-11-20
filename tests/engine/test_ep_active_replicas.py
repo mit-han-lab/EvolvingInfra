@@ -174,6 +174,22 @@ def test_statistics_give_hot_experts_extra_replicas(mega_moe):
     assert torch.equal(again[0], active) and torch.equal(again[1], num_valid)
 
 
+def test_a_long_window_is_summed_into_buckets_of_consecutive_steps():
+    counts = torch.randint(0, 9, (100, LAYERS, LOGICAL), generator=torch.Generator().manual_seed(5))
+    buckets = ar.bucket_steps(counts)
+    assert buckets.shape == (ar.MAX_STEP_BUCKETS, LAYERS, LOGICAL)
+    assert torch.equal(buckets.sum(0), counts.sum(0)) and torch.equal(buckets[0], counts[:4].sum(0))
+    assert torch.equal(ar.bucket_steps(counts[:8]), counts[:8])
+    layout = ar.resolve_active_layout(
+        num_logical_experts=LOGICAL, num_physical_experts=EP * ROWS, ep_size=EP,
+        nnodes=NNODES, num_extra_replicas=EP, mega_moe=True,
+    )
+    p2l = _node_placement()
+    whole = ar.build_active_map(p2l, counts, layout, LOGICAL, num_extra_replicas=EP)
+    bucketed = ar.build_active_map(p2l, buckets, layout, LOGICAL, num_extra_replicas=EP)
+    assert torch.equal(whole[0], bucketed[0]) and torch.equal(whole[1], bucketed[1])
+
+
 def test_hot_experts_spread_the_rank_load():
     layout = ar.resolve_active_layout(
         num_logical_experts=LOGICAL, num_physical_experts=EP * ROWS, ep_size=EP,

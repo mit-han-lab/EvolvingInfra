@@ -12,6 +12,7 @@ from torch import nn
 from decoupled_engine.srt.elastic_ep.elastic_ep import ElasticEPStateManager
 from decoupled_engine.srt.environ import envs
 from decoupled_engine.srt.eplb.active_replicas import (
+    bucket_steps,
     build_active_map,
     describe_active_replicas,
 )
@@ -236,27 +237,32 @@ class EPLBManager:
         active_map = torch.empty_like(metadata.logical_to_active_physical_map)
         num_valid = torch.empty_like(metadata.logical_to_active_physical_map_num_valid)
         if dist.get_rank() == 0:
+            # On the CPU (build_active_map): steps summed on the device first.
+            build_start = time.time()
+            counts = bucket_steps(logical_count)
             new_map, new_num_valid = build_active_map(
-                metadata.physical_to_logical_map,
-                logical_count,
+                metadata.physical_to_logical_map_cpu,
+                counts,
                 metadata.active_layout,
                 metadata.num_logical_experts,
                 num_extra_replicas=num_extra_active_replicas(metadata.ep_size),
             )
             active_map.copy_(new_map)
             num_valid.copy_(new_num_valid)
+            build_secs = time.time() - build_start
         dist.broadcast(active_map, src=0)
         dist.broadcast(num_valid, src=0)
         metadata.set_active_replicas(active_map, num_valid)
         if dist.get_rank() == 0:
             logger.info(
-                "[EPLBManager] active replicas: %s",
+                "[EPLBManager] active replicas: %s, built in %.3fs",
                 describe_active_replicas(
                     active_map,
                     num_valid,
-                    logical_count,
+                    counts,
                     metadata.active_layout,
                 ),
+                build_secs,
             )
 
     def _compute_expert_location_metadata(
