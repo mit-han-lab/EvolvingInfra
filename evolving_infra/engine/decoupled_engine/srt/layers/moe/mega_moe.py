@@ -164,6 +164,71 @@ def _get_mega_moe_symm_buffer(
     return buf
 
 
+class MegaMoeWindow(NamedTuple):
+    """Under ``--ep-dispatch-algorithm active``, the resident rows of this rank
+    the kernel addresses: rows ``[start, start + size)`` of every rank's weights
+    are its experts, and ``ids`` maps an engine physical id to the kernel's."""
+
+    start: int
+    size: int
+    ids: torch.Tensor
+
+
+def mega_moe_window(experts) -> Optional[MegaMoeWindow]:
+    """The window of ``experts``, or None when the kernel addresses every row.
+
+    The kernel's expert count is limited (``active_replicas``); with an active
+    placement whose rows exceed it, each rank exposes a window of rows, and the
+    active replicas all lie inside the windows. The views are contiguous, so no
+    weight is copied."""
+    cached = getattr(experts, "_mega_moe_window", False)
+    if cached is not False:
+        return cached
+    from decoupled_engine.srt.eplb.expert_location import (
+        get_global_expert_location_metadata,
+    )
+    from decoupled_engine.srt.runtime_context import get_parallel
+
+    window = None
+    metadata = (
+        get_global_expert_location_metadata() if experts.uses_expert_location else None
+    )
+    layout = metadata.active_layout if metadata is not None else None
+    if layout is not None and layout.windowed:
+        if experts.num_fused_shared_experts:
+            raise ValueError(
+                "A Mega MoE expert window cannot hold the per-rank shared-expert slot "
+                "of --enforce-shared-experts-fusion; DeepGEMM's in-kernel shared expert "
+                "(SGLANG_OPT_DEEPGEMM_MEGA_MOE_FUSE_SHARED_EXPERTS=1) works with it."
+            )
+        if _device_sm == 90:
+            raise ValueError("The Mega MoE expert window needs the SM100 kernel.")
+        window = MegaMoeWindow(
+            start=layout.offsets[get_parallel().moe_ep_rank],
+            size=layout.window,
+            ids=layout.window_ids(device=experts.w13_weight.device),
+        )
+    experts._mega_moe_window = window
+    return window
+
+
+def _mega_moe_num_experts(experts) -> int:
+    """The experts of the EP group as the kernel sees them."""
+    window = mega_moe_window(experts)
+    if window is None:
+        return experts.num_experts
+    from decoupled_engine.srt.runtime_context import get_parallel
+
+    return get_parallel().moe_ep_size * window.size
+
+
+def _window_rows(tensor: Optional[torch.Tensor], window: Optional[MegaMoeWindow]):
+    """The window's rows of an expert-major tensor (a view)."""
+    if tensor is None or window is None:
+        return tensor
+    return tensor[window.start : window.start + window.size]
+
+
 def is_mega_moe_experts_ready(experts) -> bool:
     if not experts._mega_moe_weights_built:
         return False
@@ -262,7 +327,7 @@ def _mega_moe_buffer(moe: DeepseekV2MoE):
 
     return _get_mega_moe_symm_buffer(
         get_parallel().moe_ep_group.device_group,
-        num_experts=moe.experts.num_experts,
+        num_experts=_mega_moe_num_experts(moe.experts),
         num_max_tokens_per_rank=(
             envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
         ),
@@ -476,6 +541,7 @@ def run_mega_routed_experts(
 
     from decoupled_engine.srt.runtime_context import get_parallel
 
+    window = mega_moe_window(experts)
     num_max_tokens_per_rank = (
         envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
     )
@@ -490,7 +556,7 @@ def run_mega_routed_experts(
     if buf is None:
         buf = _get_mega_moe_symm_buffer(
             get_parallel().moe_ep_group.device_group,
-            num_experts=experts.num_experts,
+            num_experts=_mega_moe_num_experts(experts),
             num_max_tokens_per_rank=num_max_tokens_per_rank,
             num_topk=top_k,
             hidden=hidden_size,
@@ -547,9 +613,9 @@ def run_mega_routed_experts(
         mega_kwargs = {
             "recipe": (1, 1, 16),
             "use_x_scales": True,
-            "l1_alphas": experts.mega_l1_alphas,
-            "l2_alphas": experts.mega_l2_alphas,
-            "l2_act_scales": experts.mega_l2_act_scales,
+            "l1_alphas": _window_rows(experts.mega_l1_alphas, window),
+            "l2_alphas": _window_rows(experts.mega_l2_alphas, window),
+            "l2_act_scales": _window_rows(experts.mega_l2_act_scales, window),
         }
         if experts._mega_moe_trtllm_layout:
             mega_kwargs["weight_layout"] = "trtllm"
@@ -602,6 +668,16 @@ def run_mega_routed_experts(
                 copy_topk=not routing_in_buffer,
             )
 
+    l1_weights, l2_weights = experts.mega_l1_weights, experts.mega_l2_weights
+    if window is not None:
+        # The ids in the buffer are the engine's physical ids, which the gate's
+        # routing and the expert recorder use; the kernel numbers its experts
+        # within the windows.
+        topk_idx = buf.topk_idx[:num_tokens]
+        topk_idx.copy_(window.ids[topk_idx])
+        l1_weights = tuple(_window_rows(t, window) for t in l1_weights)
+        l2_weights = tuple(_window_rows(t, window) for t in l2_weights)
+
     # Allocate at least one row so y has a non-null CUDA data_ptr;
     # the DeepGEMM tvm-ffi binding rejects nullptr in convert_to_torch_tensor().
     y = torch.empty(
@@ -612,8 +688,8 @@ def run_mega_routed_experts(
     with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
         deep_gemm.fp8_fp4_mega_moe(
             y,
-            experts.mega_l1_weights,
-            experts.mega_l2_weights,
+            l1_weights,
+            l2_weights,
             buf,
             shared_l1_weights=shared_l1_weights,
             shared_l2_weights=shared_l2_weights,

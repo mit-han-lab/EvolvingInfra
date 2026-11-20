@@ -367,7 +367,8 @@ class ExpertLocationMetadata:
                 ep_size=ep_size,
                 nnodes=get_parallel().nnodes,
                 num_extra_replicas=num_extra_active_replicas(ep_size),
-                mega_moe=False,
+                mega_moe=get_exec().moe.moe_a2a_backend == "megamoe",
+                window_override=envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_EXPERT_WINDOW.get(),
             )
             # A balanced start without statistics; EPLB replaces it.
             active_map, active_num_valid = build_active_map(
