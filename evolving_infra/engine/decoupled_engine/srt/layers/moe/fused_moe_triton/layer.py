@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from https://github.com/vllm-project/vllm/blob/a6221a144af772fd1a68fe7e627935dc53e81738/vllm/model_executor/layers/fused_moe/layer.py
+# Adapted from SGLang python/sglang/srt/layers/moe/fused_moe_triton/layer.py (commit 297e54fd10), modified for evolving-infra.
 
 import logging
 from enum import Enum

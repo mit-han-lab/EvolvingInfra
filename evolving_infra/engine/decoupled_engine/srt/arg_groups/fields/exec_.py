@@ -1,3 +1,4 @@
+# Adapted from SGLang python/sglang/srt/arg_groups/fields/exec_.py (commit 297e54fd10), modified for evolving-infra.
 """Config fields of the ``exec`` namespace."""
 
 from __future__ import annotations

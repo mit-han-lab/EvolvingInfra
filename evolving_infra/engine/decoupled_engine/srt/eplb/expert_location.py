@@ -11,6 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
+# Adapted from SGLang python/sglang/srt/eplb/expert_location.py (commit 297e54fd10), modified for evolving-infra.
 
 from __future__ import annotations
 

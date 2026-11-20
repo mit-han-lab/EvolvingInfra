@@ -11,6 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
+# Adapted from SGLang python/sglang/srt/runtime_context.py (commit 297e54fd10), modified for evolving-infra.
 """Process-wide configuration, parallel state, flags, and resources.
 
 ``get_server_args()`` retains the raw input for diagnostics. Namespace

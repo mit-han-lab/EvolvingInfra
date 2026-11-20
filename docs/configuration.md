@@ -43,6 +43,23 @@ them in one `Symmetric features:` line at startup.
 | `--sched-trace-dir DIR` | Write scheduler step traces for the [planner](dynamic-pd.md). |
 | `--hicache-ratio R` | Host tier size as a multiple of the GPU cache. |
 
+### Expert placement over several nodes
+
+An MoE engine whose EP group spans several nodes (`--ep-size` over `--nnodes`) can keep one
+node's expert placement on every node, so each node holds the same expert weights whether it
+serves alone or in a larger group.
+
+| Flag or variable | Description |
+|---|---|
+| `--ep-placement-scope node` | The placement (`--init-expert-location`, `--ep-num-redundant-experts`) describes one node's EP ranks and repeats on every node: the ranks at the same position on every node hold the same experts in the same rows. Default `group`: one placement over the whole EP group. |
+| `--ep-dispatch-algorithm active` | Every rank dispatches a logical expert to the same active replica(s): one per expert plus extra replicas for the most loaded experts, so each GPU runs about (experts + EP size) / EP size of its resident experts, 17 of 96 for DeepSeek-V4.1-Flash over EP24. With `--enable-eplb` a rebalance chooses a new active set from the expert statistics without moving weights. The default under `--ep-placement-scope node` over several nodes; needs that scope. |
+| `SGLANG_EPLB_ACTIVE_EXTRA_REPLICAS` | Extra active replicas per rebalance. Default `-1`: one per EP rank. |
+| `SGLANG_OPT_DEEPGEMM_MEGA_MOE_EXPERT_WINDOW` | Resident rows per rank that the DeepGEMM Mega MoE kernel addresses under `active`. Default `0`: every row while the group stays within the kernel's 2048 experts and 64 per rank, otherwise 64 rows, the first ones on even nodes and the last ones on odd nodes. The active replicas are chosen inside these windows. |
+
+The DSpark draft MoE follows the same placement and dispatch. Under `active` the shared expert
+runs inside the Mega MoE kernel (`SGLANG_OPT_DEEPGEMM_MEGA_MOE_FUSE_SHARED_EXPERTS=1`, the
+default); `--enforce-shared-experts-fusion` is refused with a window.
+
 ### Environment
 
 The engine keeps SGLang's `SGLANG_*` variables. Set these yourself:

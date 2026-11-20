@@ -1,3 +1,4 @@
+# Adapted from SGLang python/sglang/srt/model_executor/model_runner_components/moe_ep_setup.py (commit 297e54fd10), modified for evolving-infra.
 from __future__ import annotations
 
 import logging

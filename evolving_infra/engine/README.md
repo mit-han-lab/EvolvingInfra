@@ -22,7 +22,7 @@ The engine is SGLang's `python/sglang` at upstream release v0.5.23, commit
 [`297e54fd10`](https://github.com/sgl-project/sglang/commit/297e54fd105e974cdf401e5b4d20253a22c16f90),
 renamed to `decoupled_engine` and substantially modified. Each modified upstream file says
 so in its header ("Adapted from SGLang ..."); files without that line are new or differ
-only by the rename. [CHANGES.md](CHANGES.md) lists the 87 new files, the 149 modified
+only by the rename. [CHANGES.md](CHANGES.md) lists the 88 new files, the 158 modified
 ones and the upstream fixes backported after v0.5.23. The main changes:
 
 - **Symmetric P/D workers** (`srt/disaggregation/symmetric/`): any worker can run the
@@ -35,6 +35,10 @@ ones and the upstream fixes backported after v0.5.23. The main changes:
   dedup and load-back, and branch-level session retention for FULL-only caches.
 - **Router integration**: prefill-state push, load reports and KV events for the router
   and its KV directory.
+- **Expert placement per node** (`srt/eplb/`): one node's expert placement repeated on every
+  node (`--ep-placement-scope node`), so a node holds the same weights in any EP group, and
+  single-active-replica dispatch over it (`--ep-dispatch-algorithm active`): every expert runs
+  on one shared replica plus extras for hot experts, rebalanced by EPLB without moving weights.
 - **Model support**: DeepSeek-V4 attention and memory layout, plus speculative decoding and
   multimodal fixes for the tested models.
 

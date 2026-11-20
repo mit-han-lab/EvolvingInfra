@@ -1,7 +1,7 @@
 # Changes from SGLang
 
 The engine is SGLang's `python/sglang` at upstream release v0.5.23 (commit `297e54fd10`), renamed to
-`decoupled_engine`. Of its 6149 files, 87 are new and 149 are modified upstream files; the
+`decoupled_engine`. Of its 6150 files, 88 are new and 158 are modified upstream files; the
 rest differ from upstream only by the rename. Paths below are relative to `decoupled_engine/`.
 [README.md](README.md#relation-to-sglang) says what the changes do.
 
@@ -11,7 +11,7 @@ To list the modified files again:
 git grep -l 'Adapted from SGLang' -- evolving_infra/engine/decoupled_engine
 ```
 
-## New files (87)
+## New files (88)
 
 | Directory | Files |
 |---|---|
@@ -21,6 +21,7 @@ git grep -l 'Adapted from SGLang' -- evolving_infra/engine/decoupled_engine
 | `srt/disaggregation/pull/` | `__init__.py`, `api.py`, `importer.py`, `owner.py`, `protocol.py`, `read_engine.py` |
 | `srt/disaggregation/symmetric/` | `README.md`, `__init__.py`, `admit_after_launch.py`, `consensus.py`, `dp_placement.py`, `export_table.py`, `fake_planes.py`, `import_queue.py`, `late_d_sym.py`, `launch_thread.py`, `marks.py`, `planes.py`, `publish_readback.py`, `scheduler_mixin.py` |
 | `srt/entrypoints/openai/` | `encoding_dsv4.py` |
+| `srt/eplb/` | `active_replicas.py` |
 | `srt/layers/attention/dsv4/` | `visible_window.py` |
 | `srt/managers/scheduler_components/` | `collective_guard.py`, `decode_load_consumer.py`, `deferred_write_submit.py`, `gate_pending_reorder.py`, `m2_lockstep_stats.py`, `next_batch_host_prefetch.py`, `phase_timers.py`, `prefill_routing_snapshot.py`, `prefill_state_push.py`, `prefill_timeline.py`, `prefill_work.py`, `sched_tracer.py` |
 | `srt/mem_cache/` | `ce_2d_load.py`, `ce_loader.py`, `ce_peer.py`, `ce_submit.c`, `cpu_page_book.py`, `dedup_ipc_fanout.py`, `dsa_host_dedup.py`, `dsv4_host_dedup.py`, `dsv4_window_defaults.py`, `hicache_pipelined_sync.py`, `host_copy_bytes.py`, `load_quarantine.py`, `peer_gpu_export.py`, `peer_gpu_export_cache.py`, `peer_kv_demote.py`, `peer_kv_namespace.py`, `peer_kv_servicer.py`, `peer_kv_touch.py`, `staged_ce_load.py`, `swa_backfill.py` |
@@ -33,7 +34,7 @@ git grep -l 'Adapted from SGLang' -- evolving_infra/engine/decoupled_engine
 | `srt/sampling/` | `token_blacklist.py` |
 | `srt/speculative/dspark_components/` | `dspark_synthetic_oracle.py` |
 
-## Modified upstream files (149)
+## Modified upstream files (158)
 
 Each carries the header `Adapted from SGLang <upstream path> (commit 297e54fd10)`.
 
@@ -46,13 +47,13 @@ Each carries the header `Adapted from SGLang <upstream path> (commit 297e54fd10)
 | `kernels/ops/memory/` | `allocator.py`, `common.py` |
 | `kernels/ops/speculative/dspark/` | `dspark_accept.py`, `dspark_verify_window.py` |
 | `multimodal_gen/runtime/utils/` | `hf_diffusers_utils.py` |
-| `srt/` | `environ.py`, `server_args.py` |
-| `srt/arg_groups/` | `argparse_actions.py`, `attention_hook.py`, `deepseek_v4_hook.py`, `hicache_hook.py`, `kv_cache_hook.py`, `mega_moe_hook.py`, `model_hook.py`, `overrides.py`, `pd_disaggregation_hook.py`, `pipeline.py`, `serving_hook.py`, `speculative_hook.py` |
-| `srt/arg_groups/fields/` | `spec.py` |
+| `srt/` | `environ.py`, `runtime_context.py`, `server_args.py` |
+| `srt/arg_groups/` | `argparse_actions.py`, `attention_hook.py`, `deepseek_v4_hook.py`, `field_order.py`, `hicache_hook.py`, `kv_cache_hook.py`, `mega_moe_hook.py`, `model_hook.py`, `overrides.py`, `parallel_hook.py`, `pd_disaggregation_hook.py`, `pipeline.py`, `serving_hook.py`, `speculative_hook.py` |
+| `srt/arg_groups/fields/` | `exec_.py`, `spec.py` |
 | `srt/batch_overlap/` | `two_batch_overlap.py` |
 | `srt/configs/` | `model_config.py` |
 | `srt/distributed/` | `bootstrap.py` |
-| `srt/eplb/` | `eplb_manager.py`, `expert_distribution.py` |
+| `srt/eplb/` | `eplb_manager.py`, `expert_distribution.py`, `expert_location.py`, `expert_location_dispatch.py` |
 | `srt/disaggregation/` | `decode.py`, `decode_hicache_mixin.py`, `decode_schedule_batch_mixin.py`, `kv_events.py`, `prefill.py`, `utils.py` |
 | `srt/disaggregation/base/` | `conn.py` |
 | `srt/disaggregation/common/` | `conn.py` |
@@ -68,6 +69,7 @@ Each carries the header `Adapted from SGLang <upstream path> (commit 297e54fd10)
 | `srt/layers/attention/dsa/` | `dsa_indexer.py` |
 | `srt/layers/attention/dsv4/` | `sparse_prefill_utils.py` |
 | `srt/layers/moe/` | `hash_topk.py`, `mega_moe.py`, `topk.py` |
+| `srt/layers/moe/fused_moe_triton/` | `layer.py` |
 | `srt/managers/` | `cache_controller.py`, `data_parallel_controller.py`, `detokenizer_manager.py`, `io_struct.py`, `load_snapshot.py`, `multi_tokenizer_mixin.py`, `schedule_batch.py`, `schedule_policy.py`, `scheduler.py`, `tokenizer_control_mixin.py`, `tokenizer_manager.py`, `tp_worker.py`, `utils.py` |
 | `srt/managers/scheduler_components/` | `batch_result_processor.py`, `dp_attn.py`, `invariant_checker.py`, `kv_events_publisher.py`, `load_inquirer.py`, `metrics_reporter.py`, `output_streamer.py`, `request_receiver.py`, `weight_updater.py` |
 | `srt/mem_cache/` | `allocation.py`, `base_prefix_cache.py`, `cache_init_params.py`, `common.py`, `deepseek_v4_memory_pool.py`, `events.py`, `hicache_auto_size.py`, `hicache_storage.py`, `index_key_cache.py`, `kv_cache_builder.py`, `kv_cache_configurator.py`, `l2_transfer.py`, `memory_pool.py`, `memory_pool_host.py`, `radix_cache.py`, `registry.py`, `unified_radix_cache.py`, `utils.py` |
@@ -80,6 +82,8 @@ Each carries the header `Adapted from SGLang <upstream path> (commit 297e54fd10)
 | `srt/mem_cache/unified_cache/` | `cache_action.py`, `session_ref_tracker.py`, `storage_attachment.py`, `unified_tree_core.py`, `unified_tree_core_interface.py` |
 | `srt/mem_cache/unified_cache/components/` | `__init__.py`, `base.py`, `full.py`, `swa.py` |
 | `srt/model_executor/` | `forward_batch_info.py`, `model_runner.py`, `pool_configurator.py` |
+| `srt/model_executor/model_runner_components/` | `moe_ep_setup.py` |
+| `srt/model_loader/` | `loader.py` |
 | `srt/models/` | `deepseek_v2.py`, `deepseek_v4.py`, `deepseek_v4_dspark.py`, `deepseek_v4_replay_tail.py`, `kimi_k25.py` |
 | `srt/multimodal/processors/` | `kimi_k25.py` |
 | `srt/observability/` | `metrics_collector.py`, `req_time_stats.py` |

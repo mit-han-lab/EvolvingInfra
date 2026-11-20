@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Adapted from SGLang python/sglang/srt/arg_groups/parallel_hook.py (commit 297e54fd10), modified for evolving-infra.
 """Server-argument resolution for context- and decode-context parallelism."""
 
 from __future__ import annotations

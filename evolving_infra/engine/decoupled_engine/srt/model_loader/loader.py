@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from https://github.com/vllm-project/vllm/blob/v0.6.3.post1/vllm/model_executor/model_loader/loader.py
+# Adapted from SGLang python/sglang/srt/model_loader/loader.py (commit 297e54fd10), modified for evolving-infra.
 
 from __future__ import annotations
 

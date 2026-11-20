@@ -1,3 +1,4 @@
+# Adapted from SGLang python/sglang/srt/arg_groups/field_order.py (commit 297e54fd10), modified for evolving-infra.
 """Field order preserving the ServerArgs positional constructor signature.
 
 Append new built-in fields to this tuple; inserting or regrouping changes existing
