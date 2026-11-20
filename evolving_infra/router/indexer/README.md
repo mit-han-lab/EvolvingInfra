@@ -28,7 +28,10 @@ startup, which makes the frontend exit when it runs in the same environment.
 
 ## Semantics
 
-The Router queries the adapter at `query_port`. `"eagle"` names the engines'
+The Router queries the adapter at `query_port`. `"query_processes"` adapter
+processes (default 8) share that port through SO_REUSEPORT. One process spends
+about 10 ms of Python per 100k-token query, and a Router gives up on the query
+after `--kv-indexer-timeout-ms` and places by load. `"eagle"` names the engines'
 page hashing: EAGLE overlapping windows (`true`) or plain pages (`false`). The
 adapter hashes `token_ids` with that form and forwards prepared `block_hashes`
 unchanged, both to Dynamo's `/query_by_hash`; Dynamo's own `/query` takes

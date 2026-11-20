@@ -22,6 +22,9 @@ import sys
 import time
 import urllib.request
 
+# Query adapter processes (deployment key "query_processes").
+QUERY_PROCESSES = 8
+
 
 def request(url, body=None):
     """Send one JSON request to a local directory service.
@@ -140,9 +143,13 @@ def run(cfg, output):
                           "--block-size", str(cfg["block_size"]), "--threads", str(cfg.get("threads", 4))])
         upstream = f"http://127.0.0.1:{cfg['indexer_port']}"
         replies = [dict(request=body, response=retry(upstream + "/register", body)) for body in registrations]
-        spawn("query", ["-m", "evolving_infra.router.indexer.eagle_indexer_query", "--port", str(cfg["query_port"]),
-                        "--upstream", upstream, "--block-size", str(cfg["block_size"]),
-                        "--eagle" if eagle else "--no-eagle"])
+        # One adapter process spends ~10 ms of Python per 100k-token query, and a router gives
+        # up after --kv-indexer-timeout-ms. The processes share query_port (SO_REUSEPORT).
+        for i in range(cfg.get("query_processes", QUERY_PROCESSES)):
+            spawn(f"query-{i}", ["-m", "evolving_infra.router.indexer.eagle_indexer_query",
+                                 "--port", str(cfg["query_port"]), "--upstream", upstream,
+                                 "--block-size", str(cfg["block_size"]),
+                                 "--eagle" if eagle else "--no-eagle", "--reuse-port"])
         query_url = f"http://127.0.0.1:{cfg['query_port']}"
         retry(query_url + "/health")
         temporary = output / "ready.json.tmp"
