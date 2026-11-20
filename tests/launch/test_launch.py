@@ -74,6 +74,8 @@ def test_layout_with_decode_workers_over_several_hosts():
         workers(ips[:3], 4, 2, 1, True, {"decode": 2})  # host 0 half used by the prefill worker
     with pytest.raises(ValueError):
         workers(ips, 4, 4, 6, False, {"decode": 6})  # needs DP attention
+    with pytest.raises(ValueError):  # DP8 prefill ranks cannot reach a decode worker with 4 ranks on its first host
+        workers(ips, 4, 4, 2, True, {"prefill": 2, "decode": 3})
 
 
 def test_each_node_of_a_worker_binds_the_ports_of_its_own_ranks():

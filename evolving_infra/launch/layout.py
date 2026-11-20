@@ -105,6 +105,12 @@ def workers(ips: list, gpus_per_host: int, gpus_per_worker: int, prefill: int, d
     spans = {role: int((hosts or {}).get(role) or 1) for role in ("prefill", "decode")}
     if max(spans.values()) > 1 and not dp_attention:
         raise ValueError("a worker over several hosts needs dp_attention")
+    # A prefill rank sends its publications to a decode rank on the decode worker's first host (pull plane).
+    owner_dp = spans["prefill"] * gpus_per_host if spans["prefill"] > 1 else gpus_per_worker
+    first_host = gpus_per_host if spans["decode"] > 1 else gpus_per_worker
+    if dp_attention and owner_dp > first_host:
+        raise ValueError(f"a prefill worker's {owner_dp} DP ranks exceed the {first_host} a decode worker has on its "
+                         "first host, where each prefill rank reaches the decode worker")
     out, h, local = [], 0, 0
 
     def add(role: str) -> bool:
