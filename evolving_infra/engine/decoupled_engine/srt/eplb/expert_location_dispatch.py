@@ -17,7 +17,10 @@ from typing import Literal, Optional
 
 import torch
 
-from decoupled_engine.srt.eplb.expert_location import get_global_expert_location_metadata
+from decoupled_engine.srt.eplb.expert_location import (
+    get_draft_expert_location_metadata,
+    get_global_expert_location_metadata,
+)
 from decoupled_engine.srt.runtime_context import get_exec
 
 
@@ -42,14 +45,20 @@ class ExpertLocationDispatchInfo:
     @classmethod
     def init_new(cls, layer_id: int, *, is_draft: bool = False):
         if is_draft:
-            return None
-        ep_dispatch_algorithm = get_exec().moe.ep_dispatch_algorithm
-        if ep_dispatch_algorithm is None:
-            return None
-        expert_location_metadata = get_global_expert_location_metadata()
-        assert expert_location_metadata is not None, (
-            "Expert dispatch requires placement metadata"
-        )
+            # A draft MoE dispatches over its own placement when it has one
+            # (--ep-dispatch-algorithm active), else on logical ids.
+            expert_location_metadata = get_draft_expert_location_metadata()
+            if expert_location_metadata is None:
+                return None
+            ep_dispatch_algorithm = "active"
+        else:
+            ep_dispatch_algorithm = get_exec().moe.ep_dispatch_algorithm
+            if ep_dispatch_algorithm is None:
+                return None
+            expert_location_metadata = get_global_expert_location_metadata()
+            assert expert_location_metadata is not None, (
+                "Expert dispatch requires placement metadata"
+            )
         if ep_dispatch_algorithm == "active":
             replicas = expert_location_metadata.logical_to_active_physical_map
             num_valid = expert_location_metadata.logical_to_active_physical_map_num_valid

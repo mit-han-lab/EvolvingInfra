@@ -641,6 +641,9 @@ class Resources(_FlagGroupBase):
     # (owning accessors live in decoupled_engine.srt.eplb).
     expert_distribution_recorder: Any = None
     expert_location_metadata: Any = None
+    # The draft MoE's own placement under --ep-dispatch-algorithm active, indexed
+    # by draft layer id (separate: draft layer ids overlap the target's).
+    draft_expert_location_metadata: Any = None
     # LPLB: layer_id -> solver.
     lplb_solvers: dict = msgspec.field(default_factory=dict)
     # Named side streams (see RuntimeContext.get_stream): name -> stream.

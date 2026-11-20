@@ -666,7 +666,10 @@ def resolve_routing_inputs(
         if get_bound is not None:
             num_token_non_padded = get_bound()
     if is_draft:
-        expert_location_dispatch_info = None
+        # The draft's own placement when it has one, never the target's.
+        expert_location_dispatch_info = ExpertLocationDispatchInfo.init_new(
+            layer_id, is_draft=True
+        )
     elif expert_location_dispatch_info is None:
         expert_location_dispatch_info = ExpertLocationDispatchInfo.init_new(layer_id)
     return num_token_non_padded, expert_location_dispatch_info

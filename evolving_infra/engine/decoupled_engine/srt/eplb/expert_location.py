@@ -34,6 +34,7 @@ from decoupled_engine.srt.eplb.active_replicas import (
 from decoupled_engine.srt.runtime_context import (
     get_device,
     get_exec,
+    get_flags,
     get_parallel,
     get_resources,
 )
@@ -596,6 +597,81 @@ def set_global_expert_location_metadata(value, allow_overwrite=False):
     if not allow_overwrite:
         assert resources.expert_location_metadata is None
     resources.expert_location_metadata = value
+
+
+def get_draft_expert_location_metadata() -> Optional[ExpertLocationMetadata]:
+    """The draft MoE's own placement, indexed by draft layer id; None: the draft
+    routes logical ids. The target never reads it."""
+    return get_resources().draft_expert_location_metadata
+
+
+def set_draft_expert_location_metadata(value: Optional[ExpertLocationMetadata]):
+    get_resources().draft_expert_location_metadata = value
+
+
+def init_draft_expert_location_metadata(
+    num_layers: int, num_logical_experts: int
+) -> Optional[ExpertLocationMetadata]:
+    """Publish the draft MoE's placement before its layers are built.
+
+    Under ``--ep-dispatch-algorithm active`` the draft holds its experts the way
+    the target does: one node's placement (the experts in order, no replicas)
+    repeated on every node, dispatched to one active replica each. Without
+    statistics for the draft (its forwards are not recorded) the active set
+    stays the balanced start. Otherwise nothing is published."""
+    if get_exec().moe.ep_dispatch_algorithm != "active" or num_placement_units() <= 1:
+        set_draft_expert_location_metadata(None)
+        return None
+    parallel = get_parallel()
+    ep_size, rank = parallel.moe_ep_size, parallel.moe_ep_rank
+    num_physical = num_logical_experts * num_placement_units()
+    if num_physical % ep_size != 0:
+        raise ValueError(
+            f"The draft MoE's {num_logical_experts} experts per node do not divide over "
+            f"the {ep_size // num_placement_units()} EP ranks of a node"
+        )
+    # The draft builds this in its constructor, under the loader's default
+    # device (meta for some loaders): keep the implicit tensors on the CPU.
+    with torch.device("cpu"):
+        physical_to_logical_map = (
+            torch.arange(num_physical, device=get_device().device) % num_logical_experts
+        ).repeat(num_layers, 1)
+        metadata = ExpertLocationMetadata._init_raw(
+            ep_size=ep_size,
+            physical_to_logical_map=physical_to_logical_map,
+            logical_to_all_physical_map=_compute_logical_to_all_physical_map(
+                physical_to_logical_map=physical_to_logical_map,
+                num_logical_experts=num_logical_experts,
+                ep_size=ep_size,
+                moe_ep_rank=rank,
+            ),
+            moe_ep_rank=rank,
+        )
+    set_draft_expert_location_metadata(metadata)
+    if rank == 0:
+        logger.info(
+            "Draft MoE: %d layer(s), %d experts on every node, %d physical, %d per EP "
+            "rank, active dispatch without rebalancing",
+            num_layers,
+            num_logical_experts,
+            num_physical,
+            num_physical // ep_size,
+        )
+    return metadata
+
+
+def draft_num_redundant_experts(num_logical_experts: int) -> int:
+    """The extra physical experts of a draft MoE being built: those of its
+    published placement, else 0."""
+    metadata = get_draft_expert_location_metadata()
+    if metadata is None or not get_flags().moe.in_speculative_scope:
+        return 0
+    if metadata.num_logical_experts != num_logical_experts:
+        raise ValueError(
+            f"The draft MoE has {num_logical_experts} experts but its placement was "
+            f"built for {metadata.num_logical_experts}"
+        )
+    return metadata.num_physical_experts - num_logical_experts
 
 
 def append_trivial_expert_slots(

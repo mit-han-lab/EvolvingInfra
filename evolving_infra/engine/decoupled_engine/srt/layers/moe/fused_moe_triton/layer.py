@@ -21,6 +21,7 @@ from decoupled_engine.srt.distributed.device_communicators.pynccl_allocator impo
 )
 from decoupled_engine.srt.environ import envs
 from decoupled_engine.srt.eplb.expert_location import (
+    get_draft_expert_location_metadata,
     get_global_expert_location_metadata,
     num_placement_units,
 )
@@ -339,6 +340,9 @@ class FusedMoE(torch.nn.Module):
     # Attached by quant methods for a quantized MoE layer; see LinearBase.scheme.
     scheme = None
 
+    # A draft layer's own placement (get_draft_expert_location_metadata).
+    _draft_expert_location = None
+
     _skip_aiter_moe_shuffle: bool = False
 
     def __init__(
@@ -429,6 +433,20 @@ class FusedMoE(torch.nn.Module):
                     f"--ep-placement-scope node places {metadata.num_physical_experts} "
                     f"routed experts, but layer {layer_id} has {self._num_global_routed}"
                 )
+        draft_location = get_draft_expert_location_metadata() if self.is_draft else None
+        if draft_location is not None:
+            # weight_loader places a draft layer's replicas with the draft's own
+            # placement, never the target's.
+            if (
+                self._num_global_routed != draft_location.num_physical_experts
+                or layer_id >= draft_location.num_layers
+            ):
+                raise ValueError(
+                    f"Draft MoE layer {layer_id} has {self._num_global_routed} routed "
+                    f"experts; the draft placement has {draft_location.num_physical_experts} "
+                    f"over {draft_location.num_layers} layer(s)"
+                )
+            self._draft_expert_location = draft_location
         self._has_fused_shared = num_fused_shared_experts > 0
         # Set by the quant method when it repacks experts for MegaMoE.
         self._mega_moe_weights_built = False
@@ -1201,7 +1219,9 @@ class FusedMoE(torch.nn.Module):
             return
 
         global_expert_location_metadata = (
-            get_global_expert_location_metadata() if self.uses_expert_location else None
+            get_global_expert_location_metadata()
+            if self.uses_expert_location
+            else self._draft_expert_location
         )
         if global_expert_location_metadata is None:
             if not getattr(param, "_sglang_require_global_experts", False):

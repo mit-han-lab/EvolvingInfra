@@ -18,6 +18,7 @@ from decoupled_engine.srt.configs.draft_parallel import DraftParallelSpec, Draft
 from decoupled_engine.srt.distributed.device_communicators.vocab_gather import make_vocab_gather
 from decoupled_engine.srt.environ import envs
 from decoupled_engine.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from decoupled_engine.srt.eplb.expert_location import init_draft_expert_location_metadata
 from decoupled_engine.srt.layers.attention.dsv4.unified_kv_gate import (
     is_unified_kv_triton,
 )
@@ -780,6 +781,12 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             and get_platform().is_blackwell
             and getattr(config, "hc_pre_from_prev_sublayer", False)
             else None
+        )
+        # Under --ep-dispatch-algorithm active the stages' MoE holds its experts on
+        # every node like the target's; publish that placement before building them.
+        init_draft_expert_location_metadata(
+            num_layers=self.num_stages,
+            num_logical_experts=_dspark_stage_config(config).n_routed_experts,
         )
         with (
             layer_stack(final_read=hc_boundary.FinalRead())

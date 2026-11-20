@@ -68,6 +68,7 @@ from decoupled_engine.srt.environ import envs
 from decoupled_engine.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from decoupled_engine.srt.eplb.expert_location import (
     ModelConfigForExpertLocation,
+    draft_num_redundant_experts,
     num_physical_routed_experts,
 )
 from decoupled_engine.srt.layers import deep_gemm_wrapper
@@ -773,7 +774,8 @@ class DeepseekV2MoE(nn.Module):
             num_physical_routed_experts(config.n_routed_experts)
             - config.n_routed_experts
             if uses_expert_location
-            else 0
+            # A V4 draft MoE's replicas under its own placement, else 0.
+            else draft_num_redundant_experts(config.n_routed_experts)
         )
         self.experts = get_moe_impl_class(quant_config)(
             num_experts=num_experts_for_moe + num_redundant_experts,

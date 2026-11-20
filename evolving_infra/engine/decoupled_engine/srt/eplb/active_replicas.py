@@ -149,7 +149,7 @@ def _candidate_slots(
     slots = torch.full(
         (num_layers, num_logical, layout.ep_size), -1, dtype=torch.int64, device=device
     )
-    addressable = layout.addressable().tolist()
+    addressable = layout.addressable(device="cpu").tolist()
     layers = torch.arange(num_layers, device=device)
     p2l = physical_to_logical_map.to(torch.int64)
     for slot in reversed(range(num_physical)):
