@@ -53,10 +53,14 @@ a whole. The worker's DP controller places the legs (`dp_placement.py`):
 
 - A decode leg goes to `planes.import_dp_rank(transfer_id)`. The prefill leg's owner computes the
   same rank and sends its CHUNK_READY, FINAL and ABORT to that reader rank.
-- A prefill leg goes to the rank with the lowest queued uncached tokens plus the tokens of its
-  prompt that the rank does not hold. The controller tracks what each rank holds from the prompts
-  it sent there (a chained hash per page), so the next turn of a conversation returns to the rank
-  that holds the previous one.
+- A prefill leg goes where the router's cache-first prefill selection would send it among the
+  ranks, with the router's default thresholds. If the ranks are imbalanced by more than 32
+  requests and 1.1 times, it goes to the least-loaded rank. Else, if the ranks holding the longest
+  prefix of its prompt hold more than half of it, it goes to the least loaded of them; otherwise to
+  the least-loaded rank. Least loaded means fewest requests, then fewest queued uncached tokens.
+  The controller tracks what each rank holds from the prompts it sent there (a chained hash per
+  page). So the next turn of a conversation returns to the rank that holds the previous one, even
+  when that rank's queue is longer.
 
 Every publication names the owner's channel (`owner_addr`); the reader moves the import to that
 owner rank on the first one, and until then sends an ABORT to every rank of the prefill worker.
