@@ -89,25 +89,24 @@ def resolve_active_layout(
     """The windows and the active slots per rank for one placement.
 
     Without a kernel limit every row is addressable. With DeepGEMM Mega MoE
-    (``mega_moe``) the window is the largest one that keeps the group within
-    the kernel's expert limit and its fast epilogue: rank ``r`` on an even node
-    addresses rows ``[0, window)``, on an odd node ``[rows - window, rows)``, so
-    two nodes reach every row when ``2 * window >= rows``.
-    ``window_override`` > 0 replaces the computed window.
+    (``mega_moe``) the window keeps the group within the kernel's expert limit,
+    and within its fast epilogue where two nodes or more can still reach every
+    row: rank ``r`` on an even node addresses rows ``[0, window)``, on an odd
+    node ``[rows - window, rows)``, so two nodes reach every row when
+    ``2 * window >= rows``. One node addresses all its rows, as without a node
+    placement. ``window_override`` > 0 replaces the computed window.
     """
     if num_physical_experts % ep_size != 0:
         raise ValueError(f"{num_physical_experts=} is not a multiple of {ep_size=}")
     rows = num_physical_experts // ep_size
     ranks_per_node = ep_size // nnodes
+    fast = MEGA_MOE_MAX_EXPERTS_PER_RANK_FAST
     if window_override > 0:
         window = min(window_override, rows)
-    elif mega_moe and (
-        rows > MEGA_MOE_MAX_EXPERTS_PER_RANK_FAST
-        or ep_size * rows > MEGA_MOE_MAX_EXPERTS
-    ):
-        window = min(
-            rows, MEGA_MOE_MAX_EXPERTS_PER_RANK_FAST, MEGA_MOE_MAX_EXPERTS // ep_size
-        )
+    elif mega_moe:
+        window = min(rows, MEGA_MOE_MAX_EXPERTS // ep_size)
+        if nnodes >= 2 and window > fast and 2 * fast >= rows:
+            window = fast
     else:
         window = rows
     if mega_moe and ep_size * window > MEGA_MOE_MAX_EXPERTS:

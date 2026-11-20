@@ -764,13 +764,10 @@ def handle_eplb_and_dispatch(server_args: Any):
     # sum their partial outputs, so the pick has to agree across ranks.
     needs_rank_invariant_dispatch = resolved_view(server_args).moe_a2a_backend == "none"
 
-    # A node placement over several nodes holds every expert once per node; the
-    # point of the group is that each expert runs on one of them.
-    if (
-        cfg.ep_placement_scope == "node"
-        and cfg.nnodes > 1
-        and cfg.ep_dispatch_algorithm is None
-    ):
+    # Every engine of a node placement holds the same rows, on one node or
+    # several, so rebalancing switches active replicas instead of moving
+    # weights; over several nodes each expert runs on one of its copies.
+    if cfg.ep_placement_scope == "node" and cfg.ep_dispatch_algorithm is None:
         declare_resolution(
             server_args, "_handle_eplb_and_dispatch", ep_dispatch_algorithm="active"
         )

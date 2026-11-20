@@ -106,17 +106,41 @@ def test_mega_moe_window_keeps_the_group_within_the_kernel_limits():
     assert ids[5 * ROWS + 31].item() == -1
 
 
-def test_small_groups_need_no_window_and_one_node_cannot_have_one():
+def test_small_groups_and_one_node_need_no_window():
     draft = ar.resolve_active_layout(
         num_logical_experts=128, num_physical_experts=EP * 32, ep_size=EP,
         nnodes=NNODES, num_extra_replicas=0, mega_moe=True,
     )
     assert draft.window == 32 and not draft.windowed
+    # A prefill node (EP4, 96 rows) addresses all its rows, as Mega MoE does without
+    # a node placement: a window would leave rows that no other node reaches.
+    node = dict(num_logical_experts=LOGICAL, num_physical_experts=4 * ROWS, ep_size=4,
+                nnodes=1, num_extra_replicas=4, mega_moe=True)
+    assert ar.resolve_active_layout(**node).window == ROWS
     with pytest.raises(ValueError):
-        ar.resolve_active_layout(
-            num_logical_experts=LOGICAL, num_physical_experts=4 * ROWS, ep_size=4,
-            nnodes=1, num_extra_replicas=4, mega_moe=True,
-        )
+        ar.resolve_active_layout(**node, window_override=64)
+    # Two nodes cannot keep the fast epilogue's 64 rows when that would leave rows
+    # unreachable: 200 rows keep their full window.
+    wide = ar.resolve_active_layout(
+        num_logical_experts=LOGICAL, num_physical_experts=8 * 200, ep_size=8,
+        nnodes=2, num_extra_replicas=8, mega_moe=True,
+    )
+    assert wide.window == 200 and not wide.windowed
+
+
+def test_one_node_runs_each_expert_on_its_only_replica():
+    # A prefill node of the node placement: every expert has one row, so the active
+    # map is the placement itself and no extra replica fits.
+    layout = ar.resolve_active_layout(
+        num_logical_experts=LOGICAL, num_physical_experts=4 * ROWS, ep_size=4,
+        nnodes=1, num_extra_replicas=4, mega_moe=True,
+    )
+    p2l = _node_placement(seed=4)[:, :LOGICAL]
+    counts, _ = _skewed_counts(p2l)
+    active, num_valid = ar.build_active_map(p2l, counts, layout, LOGICAL, num_extra_replicas=4)
+    assert bool((num_valid == 1).all())
+    for layer in range(LAYERS):
+        assert torch.equal(p2l[layer, active[layer, :, 0].long()], torch.arange(LOGICAL))
 
 
 @pytest.mark.parametrize("mega_moe", [False, True])
@@ -165,6 +189,33 @@ def test_hot_experts_spread_the_rank_load():
         return float(text.rsplit(" ", 1)[1])
 
     assert balance(tuned) < balance(start)
+
+
+@pytest.mark.parametrize("nnodes", [1, NNODES])
+def test_a_node_placement_defaults_to_active_dispatch(monkeypatch, nnodes):
+    # With EPLB on, a prefill node of the placement and the decode group both switch
+    # active replicas, so neither moves weights away from the shared rows.
+    from types import SimpleNamespace
+
+    from decoupled_engine.srt.arg_groups import parallel_hook as hook
+
+    cfg = SimpleNamespace(
+        enable_eplb=True, expert_distribution_recorder_mode="stat", ep_placement_scope="node",
+        nnodes=nnodes, ep_dispatch_algorithm=None, init_expert_location="trivial",
+        ep_join_mode=None, elastic_ep_backend=None,
+    )
+    monkeypatch.setattr(hook, "resolving_view", lambda _: cfg)
+    monkeypatch.setattr(hook, "resolved_view",
+                        lambda _: SimpleNamespace(moe_a2a_backend="megamoe", ep_size=4 * nnodes))
+    monkeypatch.setattr(hook, "declare_resolution", lambda _args, _by, **fields: vars(cfg).update(fields))
+    hook.handle_eplb_and_dispatch(None)
+    assert cfg.ep_dispatch_algorithm == "active"
+    cfg.ep_placement_scope, cfg.ep_dispatch_algorithm = "group", None
+    hook.handle_eplb_and_dispatch(None)
+    assert cfg.ep_dispatch_algorithm == "static"
+    cfg.ep_dispatch_algorithm = "active"
+    with pytest.raises(ValueError):
+        hook.handle_eplb_and_dispatch(None)
 
 
 @pytest.fixture
