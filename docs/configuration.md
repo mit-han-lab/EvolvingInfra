@@ -216,9 +216,10 @@ holds what it cannot detect.
 | `page_size` | KV block size of engine, router and KV directory | 64 |
 | `context_length` | maximum prompt length | 1048576 for the frontend |
 | `gpus_per_worker` | TP size of one worker | all GPUs of a host; half of them on a single host |
-| `dp_attention` | every GPU of a worker is one DP-attention rank (`--dp-size` = `gpus_per_worker`, `--enable-dp-attention`); each rank publishes its KV events to its own KV-directory instance | `false` |
+| `dp_attention` | every GPU of a worker is one DP-attention rank (`--dp-size` = the worker's GPUs, `--enable-dp-attention`); each rank publishes its KV events to its own KV-directory instance | `false` |
 | `prefill_workers` | workers that start as prefill | half of the workers |
-| `roles` | `prefill` and `decode`, each with `engine_args` and `engine_env` added to the workers that start in that role (an option replaces the shared one of the same name); for a fixed P/D split only, so not with `--planner` | none |
+| `roles` | `prefill` and `decode`, each with `engine_args` and `engine_env` added to the workers that start in that role (an option replaces the shared one of the same name), and `hosts_per_worker`; for a fixed P/D split only, so not with `--planner` | none |
+| `roles.<role>.hosts_per_worker` | each worker of that role is one engine over this many hosts and all their GPUs (`--nnodes`, `--node-rank`, `--dist-init-addr` at its first host's HTTP port + 233). Needs `dp_attention`; such a worker starts on a host of its own, so the workers before it fill whole hosts | 1 |
 | `retention` | KV session retention in the router; `false` for a model whose cache tree is not FULL-only | `true` |
 | `tokenizer` | the `tokenizers` file the router reads | `<model>/tokenizer.json` |
 | `engine_env` | environment variables of every engine | none |

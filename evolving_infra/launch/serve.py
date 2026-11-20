@@ -59,11 +59,14 @@ class Stack:
         if per_worker > gpus:
             raise SystemExit(f"gpus_per_worker is {per_worker}, but this host has {gpus} GPUs")
         total = (gpus // per_worker) * len(hosts)
-        self.workers = workers(self.ips, gpus, per_worker, cfg.get("prefill_workers") or total // 2,
-                               dp_attention=bool(cfg.get("dp_attention")))
-        # Engine flags and variables per starting role (static P/D only, see config()).
+        # Engine flags and variables per starting role (static P/D only, see config()), and the
+        # hosts each of its workers spans.
         self.roles = cfg.get("roles") or {}
-        self.mine = [w for w in self.workers if w.host == rank]
+        self.workers = workers(self.ips, gpus, per_worker, cfg.get("prefill_workers") or total // 2,
+                               dp_attention=bool(cfg.get("dp_attention")),
+                               hosts={role: (r or {}).get("hosts_per_worker") for role, r in self.roles.items()})
+        # The workers with an engine process on this host: node rank - w.host of each.
+        self.mine = [w for w in self.workers if w.host <= rank < w.host + w.nodes]
         self.head = self.ips[0]
         self.planner = cfg.get("planner")  # None: off; a dict of planner arguments: on
         self.eagle = "--speculative-algorithm=EAGLE" in " ".join(cfg.get("engine_args", [])).replace("algorithm ", "algorithm=")
@@ -116,7 +119,8 @@ class Stack:
         raise TimeoutError(f"{what} not ready after {timeout} s ({url})")
 
     # ------------------------------------------------------------------------------------------ engines
-    def engine_argv(self, w, nics):
+    def engine_argv(self, w, nics, node=0):
+        """The engine command of worker ``w`` on node ``node`` of its hosts."""
         cfg = self.cfg
         argv = [engine_python(), "-m", "decoupled_engine.launch_server",
                 "--model-path", cfg["model"], "--served-model-name", cfg["served_model_name"],
@@ -131,6 +135,10 @@ class Stack:
                 "--enable-metrics", "--enable-cache-report", "--incremental-streaming-output"]
         if w.dp > 1:
             argv += ["--dp-size", str(w.dp), "--enable-dp-attention"]
+        if w.nodes > 1:
+            # One engine over the worker's hosts; the first serves HTTP for all DP ranks.
+            argv += ["--nnodes", str(w.nodes), "--node-rank", str(node),
+                     "--dist-init-addr", f"{w.ip}:{w.dist_init_port}"]
         if cfg.get("context_length"):
             argv += ["--context-length", str(cfg["context_length"])]
         if nics:
@@ -154,7 +162,7 @@ class Stack:
     def check_ports(self):
         busy = []
         for w in self.mine:
-            for port in w.ports():
+            for port in w.ports(self.rank - w.host):
                 with socket.socket() as sock:
                     try:
                         sock.bind(("0.0.0.0", port))
@@ -171,7 +179,8 @@ class Stack:
         print(f"host {self.rank}: {self.ips[self.rank]}, RDMA {nics or 'none'}, "
               f"peer memory {env['WITH_NVIDIA_PEERMEM']}", flush=True)
         for w in self.mine:
-            self.start(f"engine-{w.name}", self.engine_argv(w, nics), {**env, **self.engine_env(w)})
+            self.start(f"engine-{w.name}", self.engine_argv(w, nics, self.rank - w.host),
+                       {**env, **self.engine_env(w)})
         if self.planner is not None:
             (self.dir / "traces").mkdir(exist_ok=True)
             self.start("trace-server", [sys.executable, "-m", "evolving_infra.planner", "serve-traces",
@@ -189,8 +198,8 @@ class Stack:
         indexer = self.write("indexer.json", {
             "model_name": cfg["served_model_name"], "block_size": page, "eagle": self.eagle,
             "indexer_port": INDEXER_PORT, "query_port": INDEXER_QUERY_PORT, "threads": 4,
-            "workers": [{"instance_id": iid, "events_endpoint": f"tcp://{w.ip}:{w.events_port + r}",
-                         "replay_endpoint": f"tcp://{w.ip}:{w.replay_port + r}",
+            "workers": [{"instance_id": iid, "events_endpoint": f"tcp://{w.rank_ip(r)}:{w.events_port + r}",
+                         "replay_endpoint": f"tcp://{w.rank_ip(r)}:{w.replay_port + r}",
                          "bridge_pub_port": 26100 + 2 * k, "bridge_replay_port": 26101 + 2 * k}
                         for iid, w, r, k in self.kv_instances()]})
         shutil.rmtree(self.dir / "indexer", ignore_errors=True)
@@ -225,8 +234,8 @@ class Stack:
                 "--tokenizer-path", cfg.get("tokenizer") or f"{model}/tokenizer.json",
                 "--policy", "symmetric_pd", "--request-timeout-secs", "3600", "--stale-request-timeout-secs", "3600",
                 "--kv-indexer-url", query,
-                "--kv-worker-map", json.dumps([{"id": iid, "url": w.url, "servicer": f"{w.ip}:{w.servicer_port}"}
-                                               for iid, w, _, _ in self.kv_instances()])]
+                "--kv-worker-map", json.dumps([{"id": iid, "url": w.url, "servicer": f"{w.rank_ip(r)}:{w.servicer_port}"}
+                                               for iid, w, r, _ in self.kv_instances()])]
         for w in ws:
             p = int(w.role == "prefill")
             argv += ["--symmetric-pd-worker", f"{w.url},{w.bootstrap_port},{p},{1 - p}"]

@@ -58,10 +58,43 @@ def test_layout():
         workers(["10.0.0.1"], 4, 4, 1)  # one worker
 
 
+def test_layout_with_decode_workers_over_several_hosts():
+    ips = [f"10.0.0.{i}" for i in range(12)]
+    out = workers(ips, 4, 4, 6, dp_attention=True, hosts={"decode": 6})
+    assert [(w.role, w.host, w.gpus, w.dp, w.nodes) for w in out] == (
+        [("prefill", h, 4, 4, 1) for h in range(6)] + [("decode", 6, 24, 24, 6)])
+    d = out[-1]
+    assert d.ips == tuple(ips[6:]) and d.base_gpu == 0 and d.port == 30000
+    assert [d.rank_ip(r) for r in (0, 3, 4, 23)] == [ips[6], ips[6], ips[7], ips[11]]
+    # Two 3-host decode workers on the same hosts.
+    assert [(w.host, w.nodes) for w in workers(ips, 4, 4, 6, True, {"decode": 3})[6:]] == [(6, 3), (9, 3)]
+    with pytest.raises(ValueError):
+        workers(ips[:11], 4, 4, 6, True, {"decode": 6})  # 5 hosts left for a 6-host worker
+    with pytest.raises(ValueError):
+        workers(ips[:3], 4, 2, 1, True, {"decode": 2})  # host 0 half used by the prefill worker
+    with pytest.raises(ValueError):
+        workers(ips, 4, 4, 6, False, {"decode": 6})  # needs DP attention
+
+
+def test_each_node_of_a_worker_binds_the_ports_of_its_own_ranks():
+    d = workers([f"10.0.0.{i}" for i in range(4)], 4, 4, 1, True, {"decode": 3})[1]
+    nodes = [set(d.ports(n)) for n in range(3)]
+    assert all(30000 in ports for ports in nodes), "the first host serves HTTP; the others answer health"
+    assert set(range(30233, 30247)) <= nodes[0] and not set(range(30233, 30247)) & (nodes[1] | nodes[2])
+    # DP rank r publishes on events_port + r and replays on events_port + 12 + r, on node r // 4.
+    assert {5557 + r for r in range(4, 8)} | {5569 + r for r in range(4, 8)} <= nodes[1]
+    assert not {5557 + r for r in range(4, 8)} & (nodes[0] | nodes[2])
+    # TP rank r's pull-plane channels: bootstrap_port + 2r and + 2r + 1.
+    assert {8998 + 2 * r + c for r in range(8, 12) for c in (0, 1)} <= nodes[2]
+    one = workers(["10.0.0.1"], 8, 4, 1, True)[1]
+    assert sorted(one.ports()) == sorted([31000, 22776] + list(range(5567, 5575)) + list(range(9998, 10006))
+                                         + list(range(19100, 19104)))
+
+
 @pytest.fixture
 def stack(monkeypatch, tmp_path):
     monkeypatch.setattr(hardware, "gpu_count", lambda: 4)
-    monkeypatch.setattr(hardware, "address", lambda host: {"a": "10.0.0.1", "b": "10.0.0.2"}[host])
+    monkeypatch.setattr(hardware, "address", lambda host: f"10.0.0.{ord(host) - ord('a') + 1}")
 
     def make(argv, hosts=("a",), rank=0):
         return serve.Stack(config(parse(["serve", *argv])), list(hosts), rank, tmp_path)
@@ -204,6 +237,27 @@ def test_v41_6p6d_config_is_a_static_dp4_split(stack):
                for argv in (p, d))
     with pytest.raises(SystemExit):
         stack(["--config", "examples/gb300/v41-flash-6p6d-ep4.yaml", "--planner"])
+
+
+def test_a_decode_worker_over_several_hosts_runs_one_engine_per_host(stack, tmp_path):
+    (tmp_path / "w.yaml").write_text(
+        "model: /m\npage_size: 256\ngpus_per_worker: 4\ndp_attention: true\nprefill_workers: 2\n"
+        "roles:\n  decode: {hosts_per_worker: 3, engine_args: [--ep-size=12]}\n")
+    s = stack(["--config", str(tmp_path / "w.yaml")], hosts=tuple("abcde"), rank=3)
+    d = s.workers[-1]
+    assert [(w.role, w.gpus) for w in s.workers] == [("prefill", 4), ("prefill", 4), ("decode", 12)]
+    assert s.mine == [d] and d.ips == ("10.0.0.3", "10.0.0.4", "10.0.0.5")
+    argv = s.engine_argv(d, {}, 1)
+    flag = lambda name: argv[argv.index(name) + 1]  # noqa: E731
+    assert (flag("--nnodes"), flag("--node-rank"), flag("--dist-init-addr")) == ("3", "1", "10.0.0.3:30233")
+    assert (flag("--tp-size"), flag("--dp-size"), flag("--base-gpu-id")) == ("12", "12", "0")
+    assert "--ep-size=12" in argv and "--nnodes" not in s.engine_argv(s.workers[0], {})
+    # One KV-directory instance per DP rank, each read from its rank's host.
+    hosts = {r: d.rank_ip(r) for _, w, r, _ in s.kv_instances() if w is d}
+    assert len(hosts) == 12 and hosts[3] == "10.0.0.3" and hosts[4] == "10.0.0.4" and hosts[11] == "10.0.0.5"
+    (tmp_path / "plain.yaml").write_text((tmp_path / "w.yaml").read_text().replace("true", "false"))
+    with pytest.raises(SystemExit):  # one engine over several hosts needs DP attention
+        stack(["--config", str(tmp_path / "plain.yaml")], hosts=tuple("abcde"))
 
 
 def test_a_config_keeps_the_router_flags_and_env_of_its_base(tmp_path):

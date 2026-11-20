@@ -32,7 +32,8 @@ def load(path: Path) -> dict:
     """A config file; ``base: other.yaml`` starts from that file. Engine and router options given here
     replace the base's options of the same name, together with their values, and keep the others;
     mappings (``engine_env``, ``frontend``, ``gateway``, ``planner``) are merged key by key, and each
-    role of ``roles`` the same way; any other key replaces the base's."""
+    role of ``roles`` the same way (its other keys replace the base's); any other key replaces the
+    base's."""
     cfg = yaml.safe_load(path.read_text()) or {}
     if "base" not in cfg:
         return cfg
@@ -46,10 +47,11 @@ def load(path: Path) -> dict:
     if isinstance(cfg.get("roles"), dict) and isinstance(out.get("roles"), dict):
         roles = dict(out["roles"])
         for role, mine in cfg.pop("roles").items():
-            theirs = roles.get(role) or {}
-            roles[role] = {"engine_args": merge_args(list(theirs.get("engine_args", [])),
-                                                     list((mine or {}).get("engine_args", []))),
-                           "engine_env": {**(theirs.get("engine_env") or {}), **((mine or {}).get("engine_env") or {})}}
+            theirs, mine = roles.get(role) or {}, mine or {}
+            roles[role] = {**theirs, **mine,
+                           "engine_args": merge_args(list(theirs.get("engine_args", [])),
+                                                     list(mine.get("engine_args", []))),
+                           "engine_env": {**(theirs.get("engine_env") or {}), **(mine.get("engine_env") or {})}}
         out["roles"] = roles
     out.update(cfg)
     return out
@@ -79,7 +81,15 @@ def config(args) -> dict:
     unknown = set(roles) - {"prefill", "decode"}
     if unknown:
         sys.exit(f"roles: only prefill and decode, not {', '.join(sorted(unknown))}")
-    for role in roles.values():
+    for name, role in roles.items():
+        unknown = set(role or {}) - {"engine_args", "engine_env", "hosts_per_worker"}
+        if unknown:
+            sys.exit(f"roles.{name}: engine_args, engine_env and hosts_per_worker only, not {', '.join(sorted(unknown))}")
+        hosts = (role or {}).get("hosts_per_worker", 1)
+        if not isinstance(hosts, int) or hosts < 1:
+            sys.exit(f"roles.{name}.hosts_per_worker: a whole number of hosts, not {hosts!r}")
+        if hosts > 1 and not cfg.get("dp_attention"):
+            sys.exit(f"roles.{name}.hosts_per_worker: a worker over several hosts needs dp_attention")
         if role and role.get("engine_args"):
             role["engine_args"] = absolute(role["engine_args"])
     if roles and args.planner:
