@@ -30,6 +30,7 @@ from decoupled_engine.srt.environ import envs
 from decoupled_engine.srt.eplb.active_replicas import (
     ActiveLayout,
     build_active_map,
+    order_rows_by_load,
     resolve_active_layout,
 )
 from decoupled_engine.srt.runtime_context import (
@@ -253,13 +254,16 @@ class ExpertLocationMetadata:
         from decoupled_engine.srt.eplb import eplb_algorithms
 
         num_units = common["num_placement_units"]
-        if num_units > 1:
+        if get_exec().moe.ep_placement_scope == "node":
             # Place one node's ranks; init_by_mapping repeats it on every node.
+            # The same counts give the same rows on a one-node prefill engine and
+            # in a decode group over several nodes.
             unit_num_physical_experts = num_physical_experts // num_units
+            rows_per_rank = num_physical_experts // common["ep_size"]
             physical_to_logical_map, _, _ = eplb_algorithms.rebalance_experts(
                 tokens_per_expert=logical_count,
                 num_physical_experts=unit_num_physical_experts,
-                num_local_physical_experts=num_physical_experts // common["ep_size"],
+                num_local_physical_experts=rows_per_rank,
                 num_groups=num_groups,
                 num_nodes=1,
                 algorithm=eplb_algorithms.compute_algorithm(
@@ -267,6 +271,9 @@ class ExpertLocationMetadata:
                     num_groups=num_groups,
                     num_nodes=1,
                 ),
+            )
+            physical_to_logical_map = order_rows_by_load(
+                physical_to_logical_map, logical_count.sum(0), rows_per_rank
             )
             return ExpertLocationMetadata.init_by_mapping(
                 model_config,

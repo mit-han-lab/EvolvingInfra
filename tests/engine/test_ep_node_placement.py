@@ -105,6 +105,50 @@ def test_group_scope_is_unchanged(placement):
     assert torch.equal(meta.physical_to_logical_map_cpu, (torch.arange(12) % LOGICAL).repeat(LAYERS, 1))
 
 
+@pytest.fixture
+def v41_counts():
+    """V4.1-Flash's shape (384 experts, 4 GPUs per node) and per-step counts."""
+    model = el.ModelConfigForExpertLocation(num_layers=LAYERS, num_logical_experts=384)
+    counts = torch.randint(1, 1000, (4, LAYERS, 384), generator=torch.Generator().manual_seed(2))
+    installed = []
+
+    def placement(nnodes):
+        config = get_context().override_server_args(
+            device="cpu", tp_size=4 * nnodes, ep_size=4 * nnodes, nnodes=nnodes,
+            moe_a2a_backend="megamoe", ep_placement_scope="node",
+        )
+        config.install()
+        installed.append(config)
+        with patch.object(el.ModelConfigForExpertLocation, "from_model_config", return_value=model):
+            meta = el.ExpertLocationMetadata.init_by_eplb(None, counts, moe_ep_rank=0)
+        config.restore()
+        return meta.physical_to_logical_map_cpu
+
+    yield placement, counts.sum(0)
+    for config in reversed(installed):
+        config.restore()
+
+
+def test_a_prefill_node_and_the_decode_group_hold_the_same_rows(v41_counts):
+    placement, _ = v41_counts
+    prefill, decode = placement(1), placement(6)
+    assert prefill.shape == (LAYERS, 384) and decode.shape == (LAYERS, 6 * 384)
+    for unit in _units(decode, 384):
+        assert torch.equal(unit, prefill)
+
+
+def test_the_hottest_third_of_a_gpu_sits_in_the_rows_every_node_addresses(v41_counts):
+    placement, load = v41_counts
+    p2l = placement(1)
+    for layer in range(LAYERS):
+        for gpu in range(4):
+            rows = p2l[layer, gpu * 96 : (gpu + 1) * 96]
+            weights = load[layer, rows]
+            assert int(weights[32:64].min()) >= int(torch.cat([weights[:32], weights[64:]]).max())
+            first, last = int(weights[:32].sum()), int(weights[64:].sum())
+            assert abs(first - last) <= int(weights.max())  # dealt alternately: about even
+
+
 def test_counts_place_one_node_and_repeat_it(placement):
     placement()
     counts = torch.arange(1, LOGICAL + 1, dtype=torch.int64).repeat(LAYERS, 1)

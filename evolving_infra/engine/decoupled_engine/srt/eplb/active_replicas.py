@@ -139,6 +139,42 @@ def resolve_active_layout(
     )
 
 
+def order_rows_by_load(
+    physical_to_logical_map: torch.Tensor, load: torch.Tensor, rows_per_rank: int
+) -> torch.Tensor:
+    """Each rank's rows ordered for the Mega MoE windows of ``resolve_active_layout``.
+
+    The most loaded third of a rank's experts goes to the middle rows, which the
+    windows of every node address, so the hottest experts can take an extra active
+    replica on any node. The rest is dealt between the first and the last third
+    (first, last, last, first, ...), which the even and the odd nodes address, so
+    both sides carry about the same load. The order depends only on the placement
+    and the counts: engines given the same counts hold the same rows.
+
+    ``physical_to_logical_map``: ``[layers, physical]``; ``load``: ``[layers, logical]``.
+    """
+    third = rows_per_rank // 3
+    if third == 0:
+        return physical_to_logical_map
+    out = physical_to_logical_map.clone()
+    num_layers, num_physical = physical_to_logical_map.shape
+    rest = rows_per_rank - third
+    first = [i for i in range(rest) if i % 4 in (0, 3)]
+    last = [i for i in range(rest) if i % 4 in (1, 2)]
+    for layer in range(num_layers):
+        for start in range(0, num_physical, rows_per_rank):
+            experts = physical_to_logical_map[layer, start : start + rows_per_rank]
+            order = torch.argsort(
+                load[layer, experts.long()], descending=True, stable=True
+            )
+            ranked = experts[order]
+            others = ranked[third:]
+            out[layer, start : start + rows_per_rank] = torch.cat(
+                [others[first], ranked[:third], others[last]]
+            )
+    return out
+
+
 def _candidate_slots(
     physical_to_logical_map: torch.Tensor, layout: ActiveLayout, num_logical: int
 ) -> torch.Tensor:
