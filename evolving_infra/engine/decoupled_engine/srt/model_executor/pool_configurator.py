@@ -923,6 +923,33 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
         return self._solve_pool_sizes(max_total_num_tokens, page_size)
 
 
+def swa_prefix_tails_from_pools(
+    *,
+    available_bytes: float,
+    request_cap_tokens: int,
+    bytes_per_full_token: float,
+    bytes_per_swa_token: float,
+    tail_tokens: int,
+    chunk_tokens: int,
+    floor: int,
+) -> int:
+    """SWA prefix tails for one tail per prefill chunk of the full KV pool, at least `floor`.
+
+    A cached prefix is reusable only while its tail (the last sliding window, `tail_tokens`
+    slots) holds SWA. A prefix shorter than one prefill chunk is recomputed in one step, so
+    the pool keeps a tail for every `chunk_tokens` of full KV. Tails and full KV share
+    `available_bytes` after the running requests' SWA (`request_cap_tokens`):
+    F * bytes_per_full_token + (F / chunk_tokens) * tail_tokens * bytes_per_swa_token = room.
+    Returns F // chunk_tokens, or `floor` when that is larger or nothing is left."""
+    room = available_bytes - request_cap_tokens * bytes_per_swa_token
+    if room <= 0 or chunk_tokens <= 0 or tail_tokens <= 0:
+        return floor
+    full_tokens = room / (
+        bytes_per_full_token + tail_tokens * bytes_per_swa_token / chunk_tokens
+    )
+    return max(floor, int(full_tokens // chunk_tokens))
+
+
 def compute_swa_request_cap(
     *,
     page_size: int,
@@ -1242,6 +1269,13 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             if not self.paged_draft_layers:
                 self.swa_ratio = 0
         self.swa_prefix_tails = self._resolve_swa_prefix_tails()
+        # Without --swa-prefix-tails, calculate_pool_sizes raises the tail count to one
+        # per prefill chunk of the full pool once the available bytes are known.
+        self._swa_tails_follow_pool = (
+            get_schedule().swa_prefix_tails is None
+            and self.swa_prefix_tails > 0
+            and not self.encoder_replay
+        )
         self.swa_cap_tokens = (
             0
             if self.encoder_replay and not self.paged_draft_layers
@@ -1327,9 +1361,8 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             tails *= max(1, self.num_layers_total // self.paged_draft_layers)
         return tails
 
-    def _resolve_swa_cap_tokens(self) -> Optional[int]:
-        """SWA slots to reserve in cap mode, None to keep ratio sizing. Cap mode
-        budgets from the request cap plus radix headroom, not full_tokens."""
+    def _swa_request_cap_tokens(self) -> Optional[int]:
+        """SWA slots the running requests need in cap mode, None to keep ratio sizing."""
         if self.operator_swa_ratio is not None:
             return None
         if self._unified:
@@ -1343,12 +1376,18 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             chunked_prefill_size is None or chunked_prefill_size <= 0
         ):
             return None
-
-        cap = compute_swa_request_cap(
+        return compute_swa_request_cap(
             page_size=self.page_size,
             window=self.sliding_window_size,
             attn_dp_size=self.attn_dp_size,
         )
+
+    def _resolve_swa_cap_tokens(self) -> Optional[int]:
+        """SWA slots to reserve in cap mode, None to keep ratio sizing. Cap mode
+        budgets from the request cap plus radix headroom, not full_tokens."""
+        cap = self._swa_request_cap_tokens()
+        if cap is None:
+            return None
         headroom = self.swa_prefix_tails * (self.sliding_window_size + self.page_size)
         return ceil_align(cap + headroom, self.page_size)
 
@@ -1657,6 +1696,23 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         c4_state_fixed_bytes = self._fixed_c4_state_bytes(
             max_running_requests_per_worker
         )
+
+        if self._swa_tails_follow_pool and self.swa_cap_tokens is not None:
+            self.swa_prefix_tails = swa_prefix_tails_from_pools(
+                available_bytes=available_bytes
+                - c128_state_fixed_bytes
+                - c2_state_fixed_bytes
+                - swa_ring_fixed_bytes
+                - c4_state_fixed_bytes
+                - self.request_window_bytes,
+                request_cap_tokens=self._swa_request_cap_tokens() or 0,
+                bytes_per_full_token=self.bytes_per_full_token,
+                bytes_per_swa_token=self.bytes_per_swa_token,
+                tail_tokens=self.sliding_window_size + self.page_size,
+                chunk_tokens=get_schedule().chunked_prefill_size or 0,
+                floor=self.swa_prefix_tails,
+            )
+            self.swa_cap_tokens = self._resolve_swa_cap_tokens()
 
         swa_fixed_bytes = self._get_swa_fixed_bytes()
         fixed_bytes = (
