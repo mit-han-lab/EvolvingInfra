@@ -48,6 +48,16 @@ docker/patches/mooncake-rdma-polling-only.patch modifies Mooncake
 (https://github.com/kvcache-ai/Mooncake, Apache License 2.0), which the runtime
 image downloads and builds; no Mooncake source is included.
 
+This product includes software adapted from DeepInfer, DeepSeek's inference framework, at
+commit a679bb86ce36e883a98a97733492b686e5b9a08e, licensed under the Apache License, Version 2.0.
+Each adapted file says so in its header ("Adapted from DeepInfer ..."):
+
+- evolving_infra/engine/decoupled_engine/srt/eplb/eplb_algorithms/deepinfer_global.py and
+  evolving_infra/engine/decoupled_engine/srt/eplb/redundant_rows.py, from
+  deepinfer/model_executor/eplb/policy.py.
+- evolving_infra/engine/decoupled_engine/srt/eplb/node_shuffle.py, from
+  deepinfer/model_executor/eplb/shuffle.py and deepinfer/model_executor/eplb/__init__.py.
+
 The router (evolving_infra/router/core/) links the dynamo-tokenizers crate (lib/tokenizers) of
 NVIDIA Dynamo (https://github.com/ai-dynamo/dynamo, commit 1efdd4dcb901), Copyright 2025-2026
 NVIDIA CORPORATION & AFFILIATES, licensed under the Apache License, Version 2.0. Cargo fetches

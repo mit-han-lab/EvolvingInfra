@@ -239,7 +239,7 @@ def test_a_node_placement_defaults_to_active_dispatch(monkeypatch, nnodes):
     cfg = SimpleNamespace(
         enable_eplb=True, expert_distribution_recorder_mode="stat", ep_placement_scope="node",
         nnodes=nnodes, ep_dispatch_algorithm=None, init_expert_location="trivial",
-        ep_join_mode=None, elastic_ep_backend=None,
+        ep_join_mode=None, elastic_ep_backend=None, ep_redundant_experts_mode="static",
     )
     monkeypatch.setattr(hook, "resolving_view", lambda _: cfg)
     monkeypatch.setattr(hook, "resolved_view",

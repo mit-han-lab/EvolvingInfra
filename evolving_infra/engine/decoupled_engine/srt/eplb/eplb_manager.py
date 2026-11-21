@@ -5,12 +5,15 @@ import logging
 import time
 from typing import TYPE_CHECKING, Any, Callable, List
 
+import numpy as np
+import torch
 import torch.cuda
 import torch.distributed as dist
 from torch import nn
 
 from decoupled_engine.srt.elastic_ep.elastic_ep import ElasticEPStateManager
 from decoupled_engine.srt.environ import envs
+from decoupled_engine.srt.eplb import redundant_rows
 from decoupled_engine.srt.eplb.active_replicas import (
     bucket_steps,
     build_active_map,
@@ -23,8 +26,12 @@ from decoupled_engine.srt.eplb.expert_location import (
     format_expert_location_layout_diff,
     get_global_expert_location_metadata,
     num_extra_active_replicas,
+    num_redundant_rows_per_rank,
+    ranks_per_node,
+    rewrites_redundant_rows,
 )
 from decoupled_engine.srt.eplb.expert_location_updater import ExpertLocationUpdater
+from decoupled_engine.srt.eplb.node_shuffle import NodeShuffle
 from decoupled_engine.srt.runtime_context import get_exec, get_model, get_parallel
 
 if TYPE_CHECKING:
@@ -72,6 +79,8 @@ class EPLBManager:
         )
         self._rebalance_disabled_reason = None
         self._rebalance_disabled_logged = False
+        # --ep-redundant-experts-mode runtime: the in-node shuffle (prepare_redundant_rows).
+        self._node_shuffle: NodeShuffle | None = None
 
         # Otherwise, the circular buffer will contain stale data. If the case is needed, it can be implemented.
         assert (
@@ -168,8 +177,12 @@ class EPLBManager:
             return
 
         if get_exec().moe.ep_dispatch_algorithm == "active":
-            self._switch_active_replicas(logical_count)
-            msg = "[EPLBManager] rebalance end (active replicas switched)"
+            if rewrites_redundant_rows():
+                self._rewrite_redundant_rows(logical_count)
+                msg = "[EPLBManager] rebalance end (redundant rows rewritten)"
+            else:
+                self._switch_active_replicas(logical_count)
+                msg = "[EPLBManager] rebalance end (active replicas switched)"
             if enable_timing:
                 torch.get_device_module().synchronize()
                 msg += f" time={time.time() - time_start:.3f}s"
@@ -227,6 +240,87 @@ class EPLBManager:
             time_end = time.time()
             msg += f" time={time_end - time_start:.3f}s"
         logger.info(msg)
+
+    def prepare_redundant_rows(self, model: nn.Module) -> None:
+        """Set up the in-node shuffle of ``--ep-redundant-experts-mode runtime``
+        once the weights are loaded and before the KV pool is sized, so the first
+        rewrite allocates nothing. Every rank of the engine calls it."""
+        if not rewrites_redundant_rows() or self._node_shuffle is not None:
+            return
+        group = dist.group.WORLD
+        if dist.get_world_size(group) != get_parallel().ep_size or (
+            dist.get_rank(group) != get_parallel().moe_ep_rank
+        ):
+            raise ValueError(
+                "Runtime redundant rows rewrite one node's rows; the engine's ranks "
+                "must be its EP ranks of that node"
+            )
+        weights_of_layer = model.routed_experts_weights_of_layer
+        self._node_shuffle = NodeShuffle(
+            weights_of_layer[min(weights_of_layer)],
+            group=group,
+            # A GPU exposes at most the R rows each GPU of the node rewrites.
+            mirror_rows=ranks_per_node() * num_redundant_rows_per_rank(),
+        )
+
+    def _rewrite_redundant_rows(self, logical_count: torch.Tensor) -> None:
+        """Choose the redundant rows from the window's per-step counts
+        (``[steps, layers, logical]``, summed over ranks): rank 0 plans on the CPU,
+        every rank copies its changed rows from their base rows inside the node,
+        then installs the new placement in place. The base rows never change."""
+        metadata = get_global_expert_location_metadata()
+        gpus, num_redundant = ranks_per_node(), num_redundant_rows_per_rank()
+        origin = metadata.physical_to_logical_map_cpu.clone()
+        base, rows = redundant_rows.split_node_map(origin.numpy(), gpus, num_redundant)
+        start = time.perf_counter()
+        planned = torch.empty(
+            rows.shape, dtype=torch.int32, device=metadata.physical_to_logical_map.device
+        )
+        if dist.get_rank() == 0:
+            counts = bucket_steps(logical_count).to("cpu", torch.float64).numpy()
+            base_gpu = redundant_rows.base_gpu_of(base, metadata.num_logical_experts)
+            planned.copy_(
+                torch.from_numpy(
+                    redundant_rows.plan_redundant_rows(counts, base_gpu, rows)
+                )
+            )
+        dist.broadcast(planned, src=0)
+        current = torch.from_numpy(
+            redundant_rows.compose_node_map(base, planned.cpu().numpy().astype(np.int64))
+        )
+        plan_secs = time.perf_counter() - start
+
+        if self._node_shuffle is None:
+            logger.warning(
+                "[EPLBManager] the redundant-row shuffle was not prepared at startup; "
+                "allocating its mirror now"
+            )
+            self.prepare_redundant_rows(self._get_model())
+        model = self._get_model()
+        rewritten = self._node_shuffle.shuffle(
+            origin,
+            current,
+            model.routed_experts_weights_of_layer,
+            sorted(model.routed_experts_weights_of_layer.keys()),
+        )
+        torch.get_device_module(metadata.physical_to_logical_map.device).synchronize()
+        shuffle_secs = time.perf_counter() - start - plan_secs
+        metadata.set_redundant_rows(current)
+        install_secs = time.perf_counter() - start - plan_secs - shuffle_secs
+        if dist.get_rank() == 0:
+            logger.info(
+                "[EPLBManager] redundant rows: %d of %d changed; window GPU load "
+                "max/mean %.4f -> %.4f; plan %.3fs, shuffle %.3fs, install %.3fs",
+                int((current != origin).sum()),
+                rows.size,
+                _gpu_load_balance(counts, origin.numpy(), gpus),
+                _gpu_load_balance(counts, current.numpy(), gpus),
+                plan_secs,
+                shuffle_secs,
+                install_secs,
+            )
+        elif rewritten:
+            logger.debug("[EPLBManager] %d rows rewritten on this rank", rewritten)
 
     def _switch_active_replicas(self, logical_count: torch.Tensor) -> None:
         """Choose the active replicas from the window's per-step counts
@@ -433,6 +527,15 @@ def update_expert_location_with_recovery(
     # Re-init LPLB solvers after expert location update
     if ep_dispatch_algorithm == "lp":
         init_lplb_solvers_callable()
+
+
+def _gpu_load_balance(counts: np.ndarray, node_map: np.ndarray, gpus: int) -> float:
+    """DeepInfer's balance measure over ``counts`` (``[buckets, layers, logical]``):
+    the per-bucket maximum GPU load over the mean, summed over buckets and layers;
+    an expert's tokens split evenly over its replicas."""
+    fractions = redundant_rows.replica_fractions(node_map, counts.shape[-1], gpus)
+    loads = np.einsum("ble,leg->blg", counts, fractions)
+    return float(loads.max(-1).sum() / max(loads.mean(-1).sum(), 1e-9))
 
 
 def _chunk_list(items: List, chunk_size):

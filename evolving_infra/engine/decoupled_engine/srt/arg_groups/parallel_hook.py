@@ -804,6 +804,19 @@ def handle_eplb_and_dispatch(server_args: Any):
     if cfg.enable_eplb and cfg.ep_join_mode != "scale":
         assert resolved_view(server_args).ep_size > 1
 
+    if cfg.ep_redundant_experts_mode == "runtime":
+        if cfg.ep_placement_scope != "node":
+            raise ValueError(
+                "--ep-redundant-experts-mode runtime rewrites redundant rows inside each "
+                "node around one base placement per node; it needs "
+                "--ep-placement-scope node."
+            )
+        if cfg.ep_dispatch_algorithm != "active":
+            raise ValueError(
+                "--ep-redundant-experts-mode runtime needs --ep-dispatch-algorithm "
+                "active (the default under --ep-placement-scope node)."
+            )
+
     if cfg.ep_placement_scope == "node":
         ep_size = resolved_view(server_args).ep_size
         if ep_size % cfg.nnodes != 0:
@@ -811,6 +824,18 @@ def handle_eplb_and_dispatch(server_args: Any):
                 f"--ep-placement-scope node repeats one node's placement on every "
                 f"node, so --ep-size ({ep_size}) must be a multiple of --nnodes "
                 f"({cfg.nnodes})."
+            )
+        ranks_per_node = ep_size // cfg.nnodes
+        if cfg.ep_redundant_experts_mode == "runtime" and (
+            cfg.ep_num_redundant_experts <= 0
+            or cfg.ep_num_redundant_experts % ranks_per_node != 0
+        ):
+            raise ValueError(
+                f"--ep-redundant-experts-mode runtime holds the redundant experts in "
+                f"the same number of rows on each of a node's {ranks_per_node} EP "
+                f"ranks: --ep-num-redundant-experts "
+                f"({cfg.ep_num_redundant_experts}) must be a positive multiple of "
+                f"{ranks_per_node}."
             )
         if cfg.elastic_ep_backend is not None or cfg.ep_join_mode is not None:
             raise ValueError(

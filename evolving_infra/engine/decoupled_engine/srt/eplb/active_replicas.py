@@ -166,6 +166,26 @@ def active_slot_physical_ids(slots: torch.Tensor, layout: ActiveLayout, device=N
     return ids if device is None else ids.to(device)
 
 
+def all_replicas_active_map(
+    physical_to_logical_map: torch.Tensor, num_logical_experts: int, width: int
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Every replica active: ``(active_map [layers, logical, width], num_valid
+    [layers, logical])``, int32 on the CPU, each expert's slots in order, -1
+    padded. ``width`` bounds the replicas of an expert (one per GPU of a node)."""
+    p2l = physical_to_logical_map.to("cpu", torch.int64)
+    num_physical = p2l.shape[1]
+    holds = p2l.unsqueeze(1) == torch.arange(num_logical_experts).view(1, -1, 1)
+    num_valid = holds.sum(-1)
+    if int(num_valid.max()) > width:
+        raise ValueError(
+            f"An expert has {int(num_valid.max())} replicas; the active map holds {width}"
+        )
+    slots = torch.where(holds, torch.arange(num_physical), num_physical)
+    ordered = slots.sort(-1).values[..., :width]
+    active = torch.where(ordered < num_physical, ordered, -1)
+    return active.to(torch.int32), num_valid.to(torch.int32)
+
+
 def bucket_steps(tokens_per_expert: torch.Tensor, max_buckets: int = MAX_STEP_BUCKETS) -> torch.Tensor:
     """``[steps, layers, logical]`` summed over runs of consecutive steps into at
     most ``max_buckets`` buckets: the per-step peaks the map balances, at the

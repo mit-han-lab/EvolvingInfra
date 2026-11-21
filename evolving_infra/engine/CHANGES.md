@@ -1,7 +1,7 @@
 # Changes from SGLang
 
 The engine is SGLang's `python/sglang` at upstream release v0.5.23 (commit `297e54fd10`), renamed to
-`decoupled_engine`. Of its 6150 files, 88 are new and 162 are modified upstream files; the
+`decoupled_engine`. Of its 6153 files, 91 are new and 163 are modified upstream files; the
 rest differ from upstream only by the rename. Paths below are relative to `decoupled_engine/`.
 [README.md](README.md#relation-to-sglang) says what the changes do.
 
@@ -11,7 +11,7 @@ To list the modified files again:
 git grep -l 'Adapted from SGLang' -- evolving_infra/engine/decoupled_engine
 ```
 
-## New files (88)
+## New files (91)
 
 | Directory | Files |
 |---|---|
@@ -21,7 +21,8 @@ git grep -l 'Adapted from SGLang' -- evolving_infra/engine/decoupled_engine
 | `srt/disaggregation/pull/` | `__init__.py`, `api.py`, `importer.py`, `owner.py`, `protocol.py`, `read_engine.py` |
 | `srt/disaggregation/symmetric/` | `README.md`, `__init__.py`, `admit_after_launch.py`, `consensus.py`, `dp_placement.py`, `export_table.py`, `fake_planes.py`, `import_queue.py`, `late_d_sym.py`, `launch_thread.py`, `marks.py`, `planes.py`, `publish_readback.py`, `scheduler_mixin.py` |
 | `srt/entrypoints/openai/` | `encoding_dsv4.py` |
-| `srt/eplb/` | `active_replicas.py` |
+| `srt/eplb/` | `active_replicas.py`, `node_shuffle.py`, `redundant_rows.py` |
+| `srt/eplb/eplb_algorithms/` | `deepinfer_global.py` |
 | `srt/layers/attention/dsv4/` | `visible_window.py` |
 | `srt/managers/scheduler_components/` | `collective_guard.py`, `decode_load_consumer.py`, `deferred_write_submit.py`, `gate_pending_reorder.py`, `m2_lockstep_stats.py`, `next_batch_host_prefetch.py`, `phase_timers.py`, `prefill_routing_snapshot.py`, `prefill_state_push.py`, `prefill_timeline.py`, `prefill_work.py`, `sched_tracer.py` |
 | `srt/mem_cache/` | `ce_2d_load.py`, `ce_loader.py`, `ce_peer.py`, `ce_submit.c`, `cpu_page_book.py`, `dedup_ipc_fanout.py`, `dsa_host_dedup.py`, `dsv4_host_dedup.py`, `dsv4_window_defaults.py`, `hicache_pipelined_sync.py`, `host_copy_bytes.py`, `load_quarantine.py`, `peer_gpu_export.py`, `peer_gpu_export_cache.py`, `peer_kv_demote.py`, `peer_kv_namespace.py`, `peer_kv_servicer.py`, `peer_kv_touch.py`, `staged_ce_load.py`, `swa_backfill.py` |
@@ -34,7 +35,7 @@ git grep -l 'Adapted from SGLang' -- evolving_infra/engine/decoupled_engine
 | `srt/sampling/` | `token_blacklist.py` |
 | `srt/speculative/dspark_components/` | `dspark_synthetic_oracle.py` |
 
-## Modified upstream files (162)
+## Modified upstream files (163)
 
 Each carries the header `Adapted from SGLang <upstream path> (commit 297e54fd10)`.
 
@@ -55,6 +56,7 @@ Each carries the header `Adapted from SGLang <upstream path> (commit 297e54fd10)
 | `srt/configs/` | `model_config.py` |
 | `srt/distributed/` | `bootstrap.py` |
 | `srt/eplb/` | `eplb_manager.py`, `expert_distribution.py`, `expert_location.py`, `expert_location_dispatch.py` |
+| `srt/eplb/eplb_algorithms/` | `__init__.py` |
 | `srt/disaggregation/` | `decode.py`, `decode_hicache_mixin.py`, `decode_schedule_batch_mixin.py`, `kv_events.py`, `prefill.py`, `utils.py` |
 | `srt/disaggregation/base/` | `conn.py` |
 | `srt/disaggregation/common/` | `conn.py` |

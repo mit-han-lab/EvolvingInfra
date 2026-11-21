@@ -554,5 +554,6 @@ POSITIONAL_FIELD_ORDER = (
     "aux_hidden_state_capture",
     "return_aux_hidden_state_layer_ids",
     "ep_placement_scope",
+    "ep_redundant_experts_mode",
 )
 # fmt: on

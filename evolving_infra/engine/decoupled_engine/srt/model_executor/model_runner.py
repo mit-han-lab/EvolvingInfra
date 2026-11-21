@@ -758,6 +758,9 @@ class ModelRunner:
             is_draft=self.is_draft_worker,
         )
         allocate_mega_moe_buffers(self.model)
+        # Runtime redundant rows: the shuffle's mirror, before the KV cache is sized.
+        if self.eplb_manager is not None:
+            self.eplb_manager.prepare_redundant_rows(self.model)
 
     def init_memory_saver_adapter(self):
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(

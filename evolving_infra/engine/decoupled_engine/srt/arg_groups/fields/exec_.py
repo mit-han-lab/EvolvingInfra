@@ -932,6 +932,15 @@ class ExecMoe(msgspec.Struct):
         "With `node`, --ep-num-redundant-experts and --init-expert-location "
         "describe one node.",
     ] = "group"
+    ep_redundant_experts_mode: A[
+        Literal["static", "runtime"],
+        "How a node placement (--ep-placement-scope node) holds "
+        "--ep-num-redundant-experts. `static`: placed with the experts at startup. "
+        "`runtime`: in --ep-num-redundant-experts / (EP ranks per node) dedicated rows "
+        "per GPU after the node's base placement, which holds every expert once per "
+        "node and never moves; EPLB rewrites them from the live load by copying base "
+        "rows between the GPUs of the node, so role switches never move weights.",
+    ] = "static"
     enable_eplb: A[bool, "Enable EPLB algorithm"] = False
     eplb_algorithm: A[str, "Chosen EPLB algorithm"] = "auto"
     eplb_rebalance_num_iterations: A[
