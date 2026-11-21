@@ -55,3 +55,4 @@ router_args:
   - --pd-late-decode=off                   # late decode choice needs single-engine workers (no DP attention)
   - --symmetric-pd-p-select=cache-first    # the cost function reads single-DP-rank load snapshots
   - --symmetric-pd-balance-abs-reqs=1000000  # HYPOTHESIS ROUND ONLY: the request-count fast path never fires
+  - --symmetric-pd-max-queue-wait-ms=0       # HYPOTHESIS ROUND ONLY: no admission hold
