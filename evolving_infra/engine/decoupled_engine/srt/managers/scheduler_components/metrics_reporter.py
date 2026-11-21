@@ -1215,36 +1215,40 @@ class SchedulerMetricsReporter:
             return
 
         if (m := result.expert_distribution_metrics) is not None:
-            balancedness = m.eplb_balancedness.item()
+            # One value per pass since the previous report.
+            balancedness_of_passes = m.eplb_balancedness.tolist()
 
             if logs_expert_balancedness_to_server_log():
                 if m.reset_server_log_history:
                     for history in self._eplb_balancedness_history:
                         history.clear()
-                for history in self._eplb_balancedness_history:
-                    history.append(balancedness)
-                balancedness_history_means = {
-                    history.maxlen: sum(history) / len(history)
-                    for history in self._eplb_balancedness_history
-                    if len(history) > 0
-                }
                 assert m.gpu_physical_count_sum is not None
-                gpu_physical_count_sum = m.gpu_physical_count_sum.item()
-
-                logger.info(
-                    f"[Expert Balancedness] "
-                    f"forward_pass_id={m.forward_pass_id} "
-                    f"current_pass_balancedness={balancedness:.03f} "
-                    f"{''.join(f'last_{size}_average_balancedness={value:.03f} ' for size, value in balancedness_history_means.items())} "
-                    f"gpu_physical_count_sum={gpu_physical_count_sum}"
-                )
+                gpu_physical_count_sums = m.gpu_physical_count_sum.tolist()
+                for forward_pass_id, balancedness, gpu_physical_count_sum in zip(
+                    m.forward_pass_ids, balancedness_of_passes, gpu_physical_count_sums
+                ):
+                    for history in self._eplb_balancedness_history:
+                        history.append(balancedness)
+                    balancedness_history_means = {
+                        history.maxlen: sum(history) / len(history)
+                        for history in self._eplb_balancedness_history
+                        if len(history) > 0
+                    }
+                    logger.info(
+                        f"[Expert Balancedness] "
+                        f"forward_pass_id={forward_pass_id} "
+                        f"current_pass_balancedness={balancedness:.03f} "
+                        f"{''.join(f'last_{size}_average_balancedness={value:.03f} ' for size, value in balancedness_history_means.items())} "
+                        f"gpu_physical_count_sum={gpu_physical_count_sum}"
+                    )
 
             if self.enable_metrics and exports_expert_balancedness_to_prometheus():
                 assert self.metrics_collector is not None
-                self.metrics_collector.increment_eplb_balancedness(
-                    forward_mode=batch.forward_mode.name.lower(),
-                    balancedness=balancedness,
-                )
+                for balancedness in balancedness_of_passes:
+                    self.metrics_collector.increment_eplb_balancedness(
+                        forward_mode=batch.forward_mode.name.lower(),
+                        balancedness=balancedness,
+                    )
 
     def _emit_forward_pass_metrics(
         self,

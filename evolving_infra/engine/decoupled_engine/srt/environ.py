@@ -2430,6 +2430,11 @@ class Envs:
     SGLANG_EXPERT_LOCATION_UPDATER_LOG_METRICS = EnvBool(False)
     SGLANG_LOG_EXPERT_LOCATION_METADATA = EnvBool(False)
     SGLANG_EXPERT_DISTRIBUTION_RECORDER_DIR = EnvStr("/tmp")
+    # --expert-balancedness-report-mode: recorded forward passes per report. The
+    # per-pass GPU loads are reduced to rank 0 once per report (one collective
+    # instead of one per pass), which logs or exports each pass's balancedness.
+    # 1: a report every pass.
+    SGLANG_EXPERT_BALANCEDNESS_REPORT_INTERVAL = EnvInt(128)
     SGLANG_EPLB_HEATMAP_COLLECTION_INTERVAL = EnvInt(0)
     # Chunk size for the rebalance expert-weight P2P exchange; set
     # >= num_physical_experts to submit a single batch_isend_irecv.

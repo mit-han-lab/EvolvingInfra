@@ -25,6 +25,9 @@ import torch
 
 from decoupled_engine.kernels.ops.moe.dsv4 import mega_moe_pre_dispatch
 from decoupled_engine.srt.environ import envs
+from decoupled_engine.srt.eplb.expert_distribution import (
+    get_global_expert_distribution_recorder,
+)
 from decoupled_engine.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from decoupled_engine.srt.layers.dp_attention import get_dp_global_num_tokens
 from decoupled_engine.srt.layers.moe.mega_gate import run_mega_gate, should_use_mega_gate
@@ -432,10 +435,57 @@ def _run_mega_routed(
     input_ids_global: Optional[torch.Tensor],
     num_tokens: int,
 ) -> torch.Tensor:
-    hidden_size = moe.config.hidden_size
     buf = _mega_moe_buffer(moe)
 
-    routing = None
+    # The SM100 kernel adds the tokens each local expert of this rank receives to
+    # the recorder's row. Every rank that launches it passes its row, a rank
+    # without tokens of its own too, and no rank records what it sends: a pass
+    # counts each (token, expert) pair once, where it arrives, however each rank
+    # routed (in the buffer, outside it, or not at all). SM90's kernel does not
+    # count, and a recorder without a row records selections on every rank.
+    recorder = get_global_expert_distribution_recorder()
+    expert_counts = recorder.mega_moe_count_buffer() if _device_sm != 90 else None
+    with nullcontext() if expert_counts is None else recorder.disable_this_region():
+        topk_ids, topk_weights, routed_scaling_factor, routing_in_buffer = (
+            _mega_routing(
+                moe, hidden_states, forward_batch, input_ids_global, num_tokens, buf
+            )
+        )
+    if routing_in_buffer and expert_counts is None:
+        recorder.on_select_experts(topk_ids=buf.topk_idx[:num_tokens])
+
+    return run_mega_routed_experts(
+        moe.experts,
+        hidden_states,
+        topk_ids,
+        topk_weights,
+        hidden_size=moe.config.hidden_size,
+        intermediate_size=moe.config.moe_intermediate_size,
+        top_k=moe.config.num_experts_per_tok + moe.num_fused_shared_experts,
+        num_tokens=num_tokens,
+        activation_clamp=moe.experts.moe_runner_config.swiglu_limit,
+        routed_scaling_factor=routed_scaling_factor,
+        num_shared_experts=(
+            0 if moe.mega_shared_l1_weights is None else moe.n_shared_experts
+        ),
+        shared_l1_weights=moe.mega_shared_l1_weights,
+        shared_l2_weights=moe.mega_shared_l2_weights,
+        routing_in_buffer=routing_in_buffer,
+        buf=buf,
+        cumulative_local_expert_recv_stats=expert_counts,
+    )
+
+
+def _mega_routing(
+    moe: DeepseekV2MoE,
+    hidden_states: torch.Tensor,
+    forward_batch: Optional[ForwardBatch],
+    input_ids_global: Optional[torch.Tensor],
+    num_tokens: int,
+    buf,
+):
+    """This rank's routing: (topk ids, topk weights, routed scaling factor, whether
+    the gate wrote it into the Mega MoE buffer)."""
     if should_use_mega_gate(moe, hidden_states, forward_batch):
         import deep_gemm
 
@@ -448,72 +498,48 @@ def _run_mega_routed(
                 buf if _mega_moe_mma_type(moe.experts) == "fp8xfp4" else None,
                 forward_batch,
             )
+        if routing is not None:
+            return (
+                routing.topk_ids,
+                routing.topk_weights,
+                routing.routed_scaling_factor,
+                routing.in_buffer,
+            )
 
-    if routing is not None:
-        topk_ids = routing.topk_ids
-        topk_weights = routing.topk_weights
-        routed_scaling_factor = routing.routed_scaling_factor
-    elif num_tokens > 0:
-        router_logits = moe.gate(hidden_states, forward_batch=forward_batch)
-        topk_kwargs = {"input_ids": input_ids_global} if moe.is_hash else {}
-        if (
-            not moe.is_hash
-            and getattr(moe.gate, "e_score_correction_bias_vl", None) is not None
-        ):
-            topk_output = vision_topk(
-                moe,
-                router_logits,
-                input_ids_global,
-            )
-        elif isinstance(getattr(moe.gate, "bias_vl", None), torch.Tensor):
-            # EI: DeepSeek-V4 (Flash) vision (gate.bias_vl). _forward_topk
-            # passes input_ids to HashTopK for hash layers and handles the
-            # per-token bias_vl fallback for image tokens.
-            topk_output = moe._forward_topk(
-                hidden_states,
-                router_logits,
-                input_ids=input_ids_global,
-                image_mask=(
-                    forward_batch.dsv4_image_mask if forward_batch is not None else None
-                ),
-                forward_batch=forward_batch,
-            )
-        else:
-            topk_output = moe.topk(
-                hidden_states,
-                router_logits,
-                **topk_kwargs,
-            )
-        topk_ids = topk_output.topk_ids
-        topk_weights = topk_output.topk_weights
-    else:
-        topk_ids = None
-        topk_weights = None
-    if routing is None:
-        routed_scaling_factor = (
-            1.0
-            if moe.routed_scaling_factor_fused_in_topk
-            else float(moe.routed_scaling_factor)
+    routed_scaling_factor = (
+        1.0
+        if moe.routed_scaling_factor_fused_in_topk
+        else float(moe.routed_scaling_factor)
+    )
+    if num_tokens == 0:
+        return None, None, routed_scaling_factor, False
+    router_logits = moe.gate(hidden_states, forward_batch=forward_batch)
+    if (
+        not moe.is_hash
+        and getattr(moe.gate, "e_score_correction_bias_vl", None) is not None
+    ):
+        topk_output = vision_topk(moe, router_logits, input_ids_global)
+    elif isinstance(getattr(moe.gate, "bias_vl", None), torch.Tensor):
+        # EI: DeepSeek-V4 (Flash) vision (gate.bias_vl). _forward_topk
+        # passes input_ids to HashTopK for hash layers and handles the
+        # per-token bias_vl fallback for image tokens.
+        topk_output = moe._forward_topk(
+            hidden_states,
+            router_logits,
+            input_ids=input_ids_global,
+            image_mask=(
+                forward_batch.dsv4_image_mask if forward_batch is not None else None
+            ),
+            forward_batch=forward_batch,
         )
-
-    return run_mega_routed_experts(
-        moe.experts,
-        hidden_states,
-        topk_ids,
-        topk_weights,
-        hidden_size=hidden_size,
-        intermediate_size=moe.config.moe_intermediate_size,
-        top_k=moe.config.num_experts_per_tok + moe.num_fused_shared_experts,
-        num_tokens=num_tokens,
-        activation_clamp=moe.experts.moe_runner_config.swiglu_limit,
-        routed_scaling_factor=routed_scaling_factor,
-        num_shared_experts=(
-            0 if moe.mega_shared_l1_weights is None else moe.n_shared_experts
-        ),
-        shared_l1_weights=moe.mega_shared_l1_weights,
-        shared_l2_weights=moe.mega_shared_l2_weights,
-        routing_in_buffer=routing is not None and routing.in_buffer,
-        buf=buf,
+    else:
+        topk_kwargs = {"input_ids": input_ids_global} if moe.is_hash else {}
+        topk_output = moe.topk(hidden_states, router_logits, **topk_kwargs)
+    return (
+        topk_output.topk_ids,
+        topk_output.topk_weights,
+        routed_scaling_factor,
+        False,
     )
 
 
@@ -535,8 +561,11 @@ def run_mega_routed_experts(
     shared_l2_weights=None,
     routing_in_buffer: bool = False,
     buf: Optional[SymmBuffer] = None,
+    cumulative_local_expert_recv_stats: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     # Rows are this rank's tokens; the returned rows are fully combined.
+    # cumulative_local_expert_recv_stats: int32 per local expert of this rank (its
+    # resident rows); the kernel adds the tokens each one receives.
     import deep_gemm
 
     from decoupled_engine.srt.runtime_context import get_parallel
@@ -677,6 +706,9 @@ def run_mega_routed_experts(
         topk_idx.copy_(window.ids[topk_idx])
         l1_weights = tuple(_window_rows(t, window) for t in l1_weights)
         l2_weights = tuple(_window_rows(t, window) for t in l2_weights)
+        cumulative_local_expert_recv_stats = _window_rows(
+            cumulative_local_expert_recv_stats, window
+        )
 
     # Allocate at least one row so y has a non-null CUDA data_ptr;
     # the DeepGEMM tvm-ffi binding rejects nullptr in convert_to_torch_tensor().
@@ -693,6 +725,7 @@ def run_mega_routed_experts(
             buf,
             shared_l1_weights=shared_l1_weights,
             shared_l2_weights=shared_l2_weights,
+            cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats,
             activation=activation,
             activation_clamp=activation_clamp,
             fast_math=True,

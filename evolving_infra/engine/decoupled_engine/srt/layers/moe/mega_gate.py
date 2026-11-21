@@ -1,3 +1,17 @@
+# Copyright 2023-2024 SGLang Team
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+# Adapted from SGLang python/sglang/srt/layers/moe/mega_gate.py (commit 297e54fd10), modified for evolving-infra.
 from __future__ import annotations
 
 import functools
@@ -248,9 +262,7 @@ def run_mega_gate(
             ),
         )
     if in_buffer:
-        get_global_expert_distribution_recorder().on_select_experts(
-            topk_ids=buf.topk_idx[:num_tokens]
-        )
+        # The caller records the routing: the Mega MoE kernel counts it.
         return MegaGateRouting(None, None, 1.0, True)
 
     if moe.is_hash:

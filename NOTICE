@@ -20,6 +20,11 @@ licensed under the Apache License, Version 2.0:
   Files that carry an "SGLang Authors" header keep it; files written for evolving-infra carry
   an "evolving-infra Authors" header and are also under the Apache License, Version 2.0.
 
+Parts of evolving_infra/engine/decoupled_engine/ are adapted from DeepInfer
+(https://github.com/deepseek-ai/DeepInfer, commit a679bb8), by DeepSeek-AI, licensed under the
+Apache License, Version 2.0. Each file with adapted code says so in its header ("Adapted from
+DeepInfer <path>@a679bb8").
+
 Some files under evolving_infra/engine/decoupled_engine/kernels/ come from other projects through
 SGLang and keep their own license terms:
 
