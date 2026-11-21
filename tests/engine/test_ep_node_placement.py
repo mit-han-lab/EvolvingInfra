@@ -149,6 +149,24 @@ def test_the_hottest_third_of_a_gpu_sits_in_the_rows_every_node_addresses(v41_co
             assert abs(first - last) <= int(weights.max())  # dealt alternately: about even
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_counts_on_the_device_place_one_node_and_repeat_it():
+    # The engine moves the counts to its device; DeepSeek's EPLB returns the map on the CPU.
+    model = el.ModelConfigForExpertLocation(num_layers=LAYERS, num_logical_experts=384)
+    counts = torch.randint(1, 1000, (4, LAYERS, 384), generator=torch.Generator().manual_seed(2))
+    config = get_context().override_server_args(
+        device="cuda", tp_size=8, ep_size=8, nnodes=2, moe_a2a_backend="megamoe", ep_placement_scope="node",
+    )
+    config.install()
+    try:
+        with patch.object(el.ModelConfigForExpertLocation, "from_model_config", return_value=model):
+            meta = el.ExpertLocationMetadata.init_by_eplb(None, counts, moe_ep_rank=0)
+    finally:
+        config.restore()
+    first, second = _units(meta.physical_to_logical_map_cpu, 384)
+    assert torch.equal(first, second) and sorted(first[0].tolist()) == list(range(384))
+
+
 def test_counts_place_one_node_and_repeat_it(placement):
     placement()
     counts = torch.arange(1, LOGICAL + 1, dtype=torch.int64).repeat(LAYERS, 1)

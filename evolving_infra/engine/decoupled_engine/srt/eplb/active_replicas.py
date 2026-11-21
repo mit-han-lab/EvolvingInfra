@@ -156,11 +156,13 @@ def order_rows_by_load(
     both sides carry about the same load. The order depends only on the placement
     and the counts: engines given the same counts hold the same rows.
 
-    ``physical_to_logical_map``: ``[layers, physical]``; ``load``: ``[layers, logical]``.
+    ``physical_to_logical_map``: ``[layers, physical]``; ``load``: ``[layers, logical]``,
+    on any device (the result is on the map's).
     """
     third = rows_per_rank // 3
     if third == 0:
         return physical_to_logical_map
+    load = load.to(physical_to_logical_map.device)
     out = physical_to_logical_map.clone()
     num_layers, num_physical = physical_to_logical_map.shape
     rest = rows_per_rank - third
