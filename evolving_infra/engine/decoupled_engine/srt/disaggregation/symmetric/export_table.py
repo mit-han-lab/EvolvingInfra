@@ -560,7 +560,7 @@ def dst_pages_for_range(
 ) -> Dict[str, List[int]]:
     """Reader-side view of `pool_pages_for_range`: {pool: local page indices}.
     `include_state` merges the reader's `state_indices_for` rows under
-    POOL_STATE (import_queue._local_state_indices reads them from here)."""
+    POOL_STATE (import_queue._dst_pages_fn, for the last chunk)."""
     out = {pp.pool: pp.page_indices for pp in pool_pages_for_range(**kwargs)}
     if include_state:
         out.update(

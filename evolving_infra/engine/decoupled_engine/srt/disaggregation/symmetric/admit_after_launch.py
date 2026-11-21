@@ -9,8 +9,8 @@ Why. The walk's first blocking device read waits for everything queued on
 for the shared reads of the forward in flight. The read is the prealloc's
 ``torch.tensor(..., device=...)`` length tensors in
 ``alloc_for_decode_prealloc`` (a non_blocking=False H2D copy synchronizes the
-stream); ``_local_state_indices`` (a row read back with ``.cpu()``), eviction
-frees (``torch.unique``) and the L2 restore's index moves can follow. Before
+stream); eviction frees (``torch.unique``) and the L2 restore's index moves
+can follow. Before
 the launch that wait delays the launch by most of a forward. GLM-5.2
 symmetric D on GB300, phase timers: an allocation step lasts 54 ms
 launch to launch against 26 ms; ``sym.import.prealloc.alloc`` takes 19.8 ms of

@@ -48,6 +48,7 @@ from decoupled_engine.srt.disaggregation.symmetric.export_table import (
     POOL_STATE,
     dst_pages_for_range,
     page_floor,
+    state_indices_for,
     swa_tail_start,
 )
 from decoupled_engine.srt.environ import envs
@@ -1718,20 +1719,18 @@ class ImportQueue:
     def _local_state_indices(self, req: Req, total_tokens: int) -> Dict[str, List[int]]:
         """Reader-local per-state-type slots FINAL's `state_indices` are READ
         into, keyed like `ExportTable.finish_export` keys them (POOL_STATE for
-        the DSv4 request-scoped C128 rows; empty for models without state)."""
-        pools = dst_pages_for_range(
-            req_to_token_pool=self.req_to_token_pool,
+        the DSv4 request-scoped C128 rows; empty for models without state).
+
+        The rows follow from the request slot and the prompt length alone. The
+        prompt's KV page lists are not needed here: reading them copies the
+        whole req_to_token row to the host, which waits for the forward in
+        flight on the scheduler thread (the plane's IO thread reads the chunk
+        pages itself, after `row_ready`)."""
+        return state_indices_for(
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
             req=req,
-            token_start=0,
-            token_end=total_tokens,
-            page_size=self.page_size,
-            include_state=True,
             total_tokens=total_tokens,
-            swa_skip_before=int(getattr(req, "import_swa_skip_before", 0) or 0),
         )
-        rows = pools.get(POOL_STATE)
-        return {POOL_STATE: [int(r) for r in rows]} if rows else {}
 
     def _dst_pages_fn(
         self, req: Req
