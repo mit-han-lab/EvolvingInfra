@@ -163,10 +163,13 @@ class MLPSyncBatchInfo:
     is_health_check: bool = False
     # Causal (query, key) pairs this rank attends this step.
     attention_pairs: int = 0
+    # This rank holds work its next prefill admission could schedule.
+    prefill_work: bool = True
 
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
     any_health_check: bool = False
+    any_prefill_work: bool = True
     sync_wait_seconds: float = 0.0
     global_num_tokens: list[int] = None
     global_num_tokens_for_logprob: list[int] = None
@@ -189,6 +192,7 @@ class MLPSyncBatchInfo:
                 int(self.can_run_draft_cuda_graph),
                 int(self.is_health_check),
                 self.attention_pairs,
+                int(self.prefill_work),
             ],
             device=device,
             dtype=dtype,
@@ -208,6 +212,7 @@ class MLPSyncBatchInfo:
                 1,  # can_run_draft_cuda_graph
                 0,  # is_health_check
                 0,  # attention_pairs
+                0,  # prefill_work
             ],
             device=device,
             dtype=dtype,
@@ -220,6 +225,7 @@ class MLPSyncBatchInfo:
         self.global_num_tokens_for_logprob = [self.num_tokens_for_logprob]
         self.global_attention_pairs = [self.attention_pairs]
         self.any_health_check = self.is_health_check
+        self.any_prefill_work = self.prefill_work
         if _ENABLE_METRICS_DP_ATTENTION:
             self.dp_cooperation_info = DPCooperationInfo.create(
                 self.tp0_info_cpu[:, 5].tolist()
@@ -296,6 +302,7 @@ class MLPSyncBatchInfo:
         self.can_run_draft_cuda_graph = bool(tp0_info_cpu[:, 8].min())
         self.any_health_check = bool(tp0_info_cpu[:, 9].max())
         self.global_attention_pairs = tp0_info_cpu[:, 10].tolist()
+        self.any_prefill_work = bool(tp0_info_cpu[:, 11].max())
         self.sync_wait_seconds = time.perf_counter() - sync_start
         if _ENABLE_METRICS_DP_ATTENTION:
             self.dp_cooperation_info = DPCooperationInfo.create(
@@ -534,6 +541,20 @@ class DPSyncWaitCarry:
         self.seconds = 0.0
 
 
+class DPPrefillWork:
+    """Whether any DP rank reported prefill work at the last MLP sync, read from
+    the gathered rows, so every rank holds the same value. Under speculative
+    decoding get_next_batch_to_run syncs on the ranks' new prefill batches before
+    it syncs on the decode batch; after a sync in which no rank had prefill work,
+    every rank skips that first sync (see Scheduler.get_next_batch_to_run)."""
+
+    __slots__ = ("any_rank",)
+
+    def __init__(self) -> None:
+        # No sync yet: assume work, so the first pass syncs on prefill.
+        self.any_rank = True
+
+
 def prepare_mlp_sync_batch_raw(
     local_batch: ScheduleBatch,
     model_runner: ModelRunner,
@@ -545,6 +566,8 @@ def prepare_mlp_sync_batch_raw(
     draft_require_mlp_tp_gather: Optional[bool] = None,
     dwdp: bool = False,
     sync_wait_carry: Optional[DPSyncWaitCarry] = None,
+    prefill_work: bool = True,
+    peer_prefill_work: Optional[DPPrefillWork] = None,
 ):
     parallel = get_parallel()
     num_dp_ranks = parallel.num_dp_ranks
@@ -660,6 +683,7 @@ def prepare_mlp_sync_batch_raw(
         # Gathered unconditionally like the other columns, so a per-process
         # metrics flag cannot make ranks disagree on what the tensor holds.
         attention_pairs=_local_attention_pairs(local_batch),
+        prefill_work=prefill_work,
     )
 
     if num_dp_ranks == 1:
@@ -672,6 +696,11 @@ def prepare_mlp_sync_batch_raw(
         )
 
     metadata_ready = mlp_sync_info.tp0_info_cpu is not None
+    if peer_prefill_work is not None:
+        # Without gathered rows (skipped gather) keep syncing on prefill.
+        peer_prefill_work.any_rank = (
+            mlp_sync_info.any_prefill_work if metadata_ready else True
+        )
     if metadata_ready:
         mlp_sync_info.tbo_split_seq_index, mlp_sync_info.global_forward_mode = (
             tbo_preparer.compute_output(
@@ -748,12 +777,15 @@ class SchedulerDPAttnAdapter:
     spec_algorithm: SpeculativeAlgorithm
     get_require_mlp_sync: Callable[[], bool]
     sync_wait_carry: DPSyncWaitCarry = field(default_factory=DPSyncWaitCarry)
+    peer_prefill_work: DPPrefillWork = field(default_factory=DPPrefillWork)
 
     def drop_sync_wait_carry(self) -> None:
         """The iteration produced no batch, so its gather waits have no step to land on."""
         self.sync_wait_carry.seconds = 0.0
 
-    def prepare_mlp_sync_batch(self, local_batch: ScheduleBatch):
+    def prepare_mlp_sync_batch(
+        self, local_batch: ScheduleBatch, prefill_work: bool = True
+    ):
         draft_require_mlp_tp_gather = None
         if self.spec_algorithm.is_eagle() or self.spec_algorithm.is_standalone():
             draft_moe_a2a_backend = get_spec().speculative_moe_a2a_backend
@@ -774,12 +806,15 @@ class SchedulerDPAttnAdapter:
             offload_tags=self.offload_tags,
             dwdp=get_parallel().dwdp_size > 1,
             sync_wait_carry=self.sync_wait_carry,
+            prefill_work=prefill_work,
+            peer_prefill_work=self.peer_prefill_work,
         )
 
     def maybe_prepare_mlp_sync_batch(
         self,
         batch: Optional[ScheduleBatch],
         need_sync: Optional[bool] = None,
+        prefill_work: bool = True,
     ) -> Optional[ScheduleBatch]:
         """
         Helper to prepare MLP sync batch for DP attention.
@@ -788,9 +823,11 @@ class SchedulerDPAttnAdapter:
         Args:
             batch: The batch to process
             need_sync: If specified, overrides self.get_require_mlp_sync() for prepare_mlp_sync_batch decision
+            prefill_work: This rank holds work its next prefill admission could
+                schedule (gathered into peer_prefill_work)
         """
         if need_sync if need_sync is not None else self.get_require_mlp_sync():
-            batch = self.prepare_mlp_sync_batch(batch)
+            batch = self.prepare_mlp_sync_batch(batch, prefill_work=prefill_work)
         return batch
 
     def maybe_convert_decode_to_extend(

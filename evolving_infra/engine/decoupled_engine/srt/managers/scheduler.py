@@ -1479,6 +1479,15 @@ class Scheduler(
         if sizer.profile_and_fit():
             self.dynamic_chunk_sizer = sizer
 
+    def _has_prefill_work(self) -> bool:
+        """Work the next prefill admission could schedule (get_new_batch_prefill
+        returns no batch without any of it)."""
+        return (
+            len(self.waiting_queue) > 0
+            or self.chunked_req is not None
+            or self.grammar_manager.has_waiting_grammars()
+        )
+
     def _should_defer_prefill(self, running_batch: ScheduleBatch) -> bool:
         if self._prefill_decode_interval_remaining == 0:
             return False
@@ -5070,26 +5079,36 @@ class Scheduler(
             # before scheduling prefill/decode as usual.
             running_batch = self.symmetric_pre_schedule(running_batch)
 
+        prefill_sync = (
+            self.require_mlp_sync
+            and not self.spec_algorithm.is_none()
+            and not envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get()
+        )
         if self.dllm_config is not None:
             new_batch = self.get_new_batch_dllm(running_batch)
         elif self._should_defer_prefill(running_batch):
             new_batch = None
+        elif prefill_sync and not self.dp_attn_adapter.peer_prefill_work.any_rank:
+            # The last DP sync saw no prefill work on any rank (the same value on
+            # every rank), so every rank's new batch is None: skip admission and
+            # the sync on it. Work that arrived since is reported by this pass's
+            # sync and admitted on the next pass.
+            new_batch = None
+            prefill_sync = False
         else:
             prefill_plan = self.get_new_batch_prefill(running_batch)
             new_batch = prefill_plan.batch_to_run
             running_batch = prefill_plan.running_batch
 
         need_mlp_sync = self.require_mlp_sync
-        if (
-            need_mlp_sync
-            and not self.spec_algorithm.is_none()
-            and not envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get()
-        ):
+        if prefill_sync:
             # NOTE: This branch makes sure prefill and decode batches will not be mixed when spec and dp-attn is enabled.
             # Before merging the new batch into running batch:
             # 1. All new batches are none -> need_mlp_sync remains true (sync is needed for decode batch).
             # 2. All new batches are some (prefill / idle) -> we do not need prepare mlp sync one more time.
-            new_batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(new_batch)
+            new_batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(
+                new_batch, prefill_work=self._has_prefill_work()
+            )
             need_mlp_sync = new_batch is None
 
         if new_batch is not None:
@@ -5109,7 +5128,7 @@ class Scheduler(
 
         # Handle DP attention and log stats
         ret = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(
-            ret, need_sync=need_mlp_sync
+            ret, need_sync=need_mlp_sync, prefill_work=self._has_prefill_work()
         )
         # Decode->extend conversion keeps a heterogeneous dp step replayable.
         # A converted running batch stays the running batch; next step it comes
