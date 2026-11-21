@@ -33,6 +33,7 @@ from queue import Queue
 from typing import Any, Callable, Literal, Optional, Union
 
 import msgspec
+import numpy as np
 import zmq
 from pydantic import BaseModel
 
@@ -304,6 +305,156 @@ class BlockRemoved(KVCacheEvent):
 
 class AllBlocksCleared(KVCacheEvent):
     pass
+
+
+class TokenIds:
+    """A BlockStored's token ids as views of radix-key token arrays.
+
+    One int per token, or for a bigram key the pair ``(raw[i], raw[i + 1])`` per
+    token. A long store (a 150K-token prompt) would otherwise build one Python int
+    or tuple per token on the scheduler thread, and the publisher thread would
+    encode them one by one, both holding the GIL. In process it is the list of
+    tokens it stands for (len, iteration, indexing, slicing, extend, ==). The
+    encoders' ``kv_event_enc_hook`` writes it with numpy as the same msgpack array
+    of the same values, each id as a uint32."""
+
+    __slots__ = ("_segments", "_len")
+
+    def __init__(self) -> None:
+        # (raw integer array, start, n, bigram), or a list of materialized tokens
+        self._segments: list = []
+        self._len = 0
+
+    @classmethod
+    def of_array(cls, raw, start: int, n: int, bigram: bool) -> "TokenIds":
+        view = cls()
+        view._append((raw, start, n, bigram))
+        return view
+
+    def _append(self, segment) -> None:
+        n = len(segment) if isinstance(segment, list) else segment[2]
+        if n > 0:
+            self._segments.append(segment)
+            self._len += n
+
+    @staticmethod
+    def _segment_len(segment) -> int:
+        return len(segment) if isinstance(segment, list) else segment[2]
+
+    def __len__(self) -> int:
+        return self._len
+
+    def __iter__(self):
+        for segment in self._segments:
+            if isinstance(segment, list):
+                yield from segment
+                continue
+            raw, start, n, bigram = segment
+            if bigram:
+                yield from zip(raw[start : start + n], raw[start + 1 : start + n + 1])
+            else:
+                yield from raw[start : start + n]
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            start, stop, step = index.indices(self._len)
+            if step != 1:
+                return list(self)[index]
+            out = TokenIds()
+            pos = 0
+            for segment in self._segments:
+                n = self._segment_len(segment)
+                lo, hi = max(start - pos, 0), min(stop - pos, n)
+                if lo < hi:
+                    if isinstance(segment, list):
+                        out._append(segment[lo:hi])
+                    else:
+                        raw, first, _, bigram = segment
+                        out._append((raw, first + lo, hi - lo, bigram))
+                pos += n
+                if pos >= stop:
+                    break
+            return out
+        if index < 0:
+            index += self._len
+        if not 0 <= index < self._len:
+            raise IndexError("TokenIds index out of range")
+        for segment in self._segments:
+            n = self._segment_len(segment)
+            if index < n:
+                if isinstance(segment, list):
+                    return segment[index]
+                raw, first, _, bigram = segment
+                i = first + index
+                return (raw[i], raw[i + 1]) if bigram else raw[i]
+            index -= n
+        raise IndexError("TokenIds index out of range")
+
+    def extend(self, other) -> None:
+        if isinstance(other, TokenIds):
+            for segment in other._segments:
+                self._append(segment)
+        else:
+            self._append(list(other))
+
+    def __eq__(self, other) -> bool:
+        if isinstance(other, (TokenIds, list)):
+            return len(self) == len(other) and list(self) == list(other)
+        return NotImplemented
+
+    __hash__ = None  # type: ignore[assignment]
+
+    def __repr__(self) -> str:
+        return f"TokenIds({list(self)!r})"
+
+    def msgpack_raw(self) -> msgspec.Raw:
+        """This list encoded as msgpack: an array32 header, then each token as a
+        uint32 (a bigram token as a 2-element array of them). Segments with
+        values outside uint32, and materialized ones, use msgspec's encoding."""
+        parts = [b"\xdd" + self._len.to_bytes(4, "big")]
+        for segment in self._segments:
+            if not isinstance(segment, list):
+                raw, start, n, bigram = segment
+                ids = np.frombuffer(raw, dtype=raw.typecode)[
+                    start : start + n + (1 if bigram else 0)
+                ]
+                if int(ids.min()) >= 0 and int(ids.max()) < 2**32:
+                    words = ids.astype(">u4").view(np.uint8).reshape(-1, 4)
+                    if bigram:
+                        out = np.empty((n, 11), dtype=np.uint8)
+                        out[:, 0] = 0x92
+                        out[:, 1] = 0xCE
+                        out[:, 2:6] = words[:-1]
+                        out[:, 6] = 0xCE
+                        out[:, 7:11] = words[1:]
+                    else:
+                        out = np.empty((n, 5), dtype=np.uint8)
+                        out[:, 0] = 0xCE
+                        out[:, 1:5] = words
+                    parts.append(out.tobytes())
+                    continue
+                segment = list(TokenIds.of_array(raw, start, n, bigram))
+            parts.append(_msgpack_array_items(msgspec.msgpack.encode(segment)))
+        return msgspec.Raw(b"".join(parts))
+
+
+def _msgpack_array_items(payload: bytes) -> bytes:
+    """The items of an encoded msgpack array, without its header."""
+    head = payload[0]
+    if 0x90 <= head <= 0x9F:
+        return payload[1:]
+    if head == 0xDC:
+        return payload[3:]
+    if head == 0xDD:
+        return payload[5:]
+    raise ValueError(f"not a msgpack array (0x{head:02x})")
+
+
+def kv_event_enc_hook(obj: Any) -> Any:
+    """The enc_hook of a KV-event encoder: a TokenIds as its msgpack bytes."""
+    if isinstance(obj, TokenIds):
+        return obj.msgpack_raw()
+    raise NotImplementedError(f"Objects of type {type(obj)} are not supported")
 
 
 # The dynamo format publishes namespaced hashes as block hashes. If you change
@@ -1042,7 +1193,7 @@ class ZmqEventPublisher(EventPublisher):
 
     def _publisher_thread(self) -> None:
         """Background thread that processes the event queue."""
-        self._pack = msgspec.msgpack.Encoder()
+        self._pack = msgspec.msgpack.Encoder(enc_hook=kv_event_enc_hook)
 
         assert self._pub is not None  # narrows type for mypy
 

@@ -46,6 +46,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import time
+from array import array
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional
 
 from decoupled_engine.srt.disaggregation.kv_events import (
@@ -53,6 +54,7 @@ from decoupled_engine.srt.disaggregation.kv_events import (
     BlockRemoved,
     BlockStored,
     StorageMedium,
+    TokenIds,
     kv_event_namespace_seed,
     namespaced_block_hash,
 )
@@ -707,7 +709,10 @@ class KVCacheEventRecorder:
         ps = self.page_size
         if n <= 0:
             return []
-        if is_bigram:
+        if isinstance(raw, array) and len(raw) >= n + (1 if is_bigram else 0):
+            # A view of the key's array: no Python object per token (see TokenIds).
+            tokens = TokenIds.of_array(raw, 0, n, is_bigram)
+        elif is_bigram:
             tokens = list(zip(raw[0:n], raw[1 : n + 1]))
         else:
             tokens = list(raw[0:n])
