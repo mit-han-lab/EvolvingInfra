@@ -289,6 +289,15 @@ def test_v41_6p1d_config_is_one_ep24_decode_worker_over_six_nodes(stack):
         stack(["--config", "examples/gb300/v41-flash-6p1d-ep24.yaml", "--planner"])
 
 
+def test_v41_workers_keep_the_engram_tables_per_node_in_either_role(stack):
+    # One copy per node in host memory whatever the worker spans: a node changes role without moving it.
+    s = stack(["--config", "examples/gb300/v41-flash-6p1d-ep24.yaml"], hosts=tuple("abcdefghijkl"))
+    for w in (s.workers[0], s.workers[-1]):
+        env = s.engine_env(w)
+        assert env["SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE"] == "1"
+        assert env["SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT"] == "numa"
+
+
 def test_a_config_keeps_the_router_flags_and_env_of_its_base(tmp_path):
     from evolving_infra.launch.__main__ import load
     (tmp_path / "base.yaml").write_text(

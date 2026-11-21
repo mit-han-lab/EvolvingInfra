@@ -88,7 +88,12 @@ from decoupled_engine.srt.layers.dp_attention import (
     is_allocation_symmetric,
     is_dp_attention_enabled,
 )
-from decoupled_engine.srt.layers.engram import Engram, EngramHasher, EngramLayout
+from decoupled_engine.srt.layers.engram import (
+    Engram,
+    EngramHasher,
+    EngramLayout,
+    EngramPrefetch,
+)
 from decoupled_engine.srt.layers.layer_boundary import append_stages, get_attn_tp_context
 from decoupled_engine.srt.layers.layer_boundary.residual import batch as residual_batch
 from decoupled_engine.srt.layers.layernorm import RMSNorm
@@ -963,11 +968,18 @@ bcg_deepseek_v4_write_tail_source_kv = eager_on_graph(
 
 
 def deepseek_v4_engram_hash_ids(
-    hasher, input_ids: torch.Tensor, out: torch.Tensor
+    hasher,
+    input_ids: torch.Tensor,
+    out: torch.Tensor,
+    prefetch: Optional[EngramPrefetch] = None,
+    *rows: torch.Tensor,
 ) -> None:
     # The hasher reads per-request rows, so it cannot run inside the CUDA graph.
     forward_batch = get_tc_piecewise_forward_context().forward_batch
     out.copy_(hasher(input_ids, forward_batch))
+    if prefetch is not None:
+        # The replay's ids: start their lookups into the graph's row buffers.
+        prefetch.issue(out, list(rows))
 
 
 bcg_deepseek_v4_engram_hash_ids = eager_on_graph(True)(deepseek_v4_engram_hash_ids)
@@ -3970,6 +3982,17 @@ class DeepseekV4Model(nn.Module):
                 self.engram_layout,
                 image_token_id=_engram_image_token_id(config),
             )
+        # The side stream of EngramPrefetch; the first forward lists the Engram
+        # layers it serves. Default priority: at high priority a host lookup's
+        # blocks crowd out layer 0's (8K-token steps 88.2 ms, not 82.5).
+        self.engram_stream = (
+            device_module.Stream()
+            if _is_cuda
+            and self.engram_layout is not None
+            and envs.SGLANG_OPT_DSV41_ENGRAM_PREFETCH.get()
+            else None
+        )
+        self._engram_prefetch_layers: Optional[list] = None
 
         if not _is_cuda:
             self.use_fused_mhc_post_pre = (
@@ -4089,6 +4112,38 @@ class DeepseekV4Model(nn.Module):
                 "decoder SWA bounded replay tail misses prompt-logprob rows"
             )
 
+    def _engram_prefetch(
+        self, forward_batch: ForwardBatch, in_graph: bool
+    ) -> Optional[EngramPrefetch]:
+        """An EngramPrefetch for a prefill forward when every Engram table reads
+        in place and every Engram layer precedes the bounded-replay tail (whose
+        row selection the prefetched rows would miss); None keeps the lookups at
+        the layers. Decode and verify steps look up a few rows per rank (tens of
+        microseconds per layer): there is nothing to hide, and rows read ahead
+        would only take SMs from layer 0."""
+        if self._engram_prefetch_layers is None:
+            ids = [
+                i
+                for i in range(self.start_layer, self.end_layer)
+                if self.layers[i].engram is not None
+            ]
+            before_tail = self.late_layer_start is None or (
+                ids and max(ids) < self.late_layer_start
+            )
+            self._engram_prefetch_layers = (
+                [self.layers[i].engram for i in ids] if before_tail else []
+            )
+        engrams = self._engram_prefetch_layers
+        if (
+            self.engram_stream is None
+            or not forward_batch.forward_mode.is_extend_without_speculative()
+            or check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
+            # Scheduler-staged rows replace the lookup; staging is set up after load.
+            or not EngramPrefetch.applies(engrams)
+        ):
+            return None
+        return EngramPrefetch(self.engram_stream, engrams, in_graph=in_graph)
+
     def _forward_layers_hc_pre_from_prev(
         self,
         positions: torch.Tensor,
@@ -4101,10 +4156,17 @@ class DeepseekV4Model(nn.Module):
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[LateLayerTail]]:
         assert self.pp_group.world_size == 1, "pre-mix hand-off across PP is not wired"
         hash_ids = None
+        prefetch = None
         cp_extend = (
             is_cp_active(forward_batch) and forward_batch.forward_mode.is_extend()
         )
         if self.engram_hasher is not None:
+            in_graph = (
+                not cp_extend
+                and forward_batch.forward_mode.is_extend()
+                and is_in_breakable_cuda_graph()
+            )
+            prefetch = self._engram_prefetch(forward_batch, in_graph)
             if cp_extend:
                 # n-gram hashing needs each token's predecessors: hash the whole prompt
                 total = int(forward_batch.attn_cp_metadata.total_seq_lens)
@@ -4118,13 +4180,19 @@ class DeepseekV4Model(nn.Module):
                     hash_ids = torch.cat(
                         [hash_ids, hash_ids.new_zeros(pad_rows, *hash_ids.shape[1:])]
                     )
-            elif (
-                forward_batch.forward_mode.is_extend() and is_in_breakable_cuda_graph()
-            ):
+            elif in_graph:
                 hash_ids = self.engram_hasher.new_hash_ids(input_ids)
-                bcg_deepseek_v4_engram_hash_ids(self.engram_hasher, input_ids, hash_ids)
+                # The break hashes each replay's tokens and starts their lookups.
+                rows = prefetch.new_rows(hash_ids) if prefetch is not None else ()
+                bcg_deepseek_v4_engram_hash_ids(
+                    self.engram_hasher, input_ids, hash_ids, prefetch, *rows
+                )
+                del rows
             else:
                 hash_ids = self.engram_hasher(input_ids, forward_batch)
+            if prefetch is not None and not in_graph:
+                # Every Engram layer's lookup overlaps the layers before it.
+                prefetch.issue(hash_ids)
         tail = None
         if (
             self.late_layer_start is not None
@@ -4301,14 +4369,20 @@ class DeepseekV4Model(nn.Module):
                     )
             engram = self.layers[i].engram
             if engram is not None:
-                # No local name holds the pre-Engram residual: it would stay alive
-                # until the next Engram layer.
+                # No local name holds the pre-Engram residual or the looked-up rows:
+                # they would stay alive until the next Engram layer.
                 hidden_states = engram(
                     state.residual,
                     hash_ids[:, engram.layer_hash_index],
                     forward_batch,
                     input_ids=input_ids,
                     cp_all_tokens=cp_extend,
+                    rows=(
+                        prefetch.wait(engram.layer_hash_index)
+                        if prefetch is not None
+                        and engram.layer_hash_index in prefetch
+                        else None
+                    ),
                 )
                 state = state.with_residual(hidden_states)
                 if _is_cuda:

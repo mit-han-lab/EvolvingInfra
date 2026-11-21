@@ -60,6 +60,21 @@ The DSpark draft MoE follows the same placement and dispatch. Under `active` the
 runs inside the Mega MoE kernel (`SGLANG_OPT_DEEPGEMM_MEGA_MOE_FUSE_SHARED_EXPERTS=1`, the
 default); `--enforce-shared-experts-fusion` is refused with a window.
 
+### DeepSeek-V4.1 Engram tables
+
+DeepSeek-V4.1's Engram layers (1 and 14) look up 24 rows per token in two hash tables of 202 GB
+together (fp8 rows, e8m0 scales). By default each worker shards them over its TP group in GPU
+memory and gathers every DP rank's lookups with two collectives per layer, so the rows a GPU holds
+depend on the worker: 51 GB on a 4-GPU worker, 8.5 GB in a 24-GPU one. The placements below
+are stored per node instead: every node holds the whole table, whatever its worker spans, and a
+rank reads its own tokens' rows with no collective.
+
+| Variable | Description |
+|---|---|
+| `SGLANG_OPT_DSV41_ENGRAM_PEER_SHARDS=1` | Shard the tables over the node's GPUs in GPU memory (51 GB per GPU on a 4-GPU node); every GPU maps its node's shards and reads them over NVLink. Takes precedence over the host table. |
+| `SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1` | Keep the tables in host memory, read by the GPUs in place (NVLink-C2C on Grace). `SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT=numa` shards them over the node's GPUs like the peer shards, each shard a CUDA allocation on its GPU's host NUMA node that every GPU of the node maps. `shared` (the default) keeps one copy per node in a shared memory file mapped by every rank on it (the ranks on a node share a PID namespace); its lookups are fast only with huge pages, which a shared memory file gets only when `/sys/kernel/mm/transparent_hugepage/shmem_enabled` allows them. Either is resident before the host KV tier is sized, so auto-sizing gives that tier the rest. `per_rank` keeps each rank's TP shard and gathers like the default. |
+| `SGLANG_OPT_DSV41_ENGRAM_PREFETCH` | With these placements, a prefill step looks up every Engram layer's rows on a side stream as soon as the token hashes exist; each Engram layer waits only for its own rows, so the reads overlap the layers before it. Decode and verify steps, a few rows per rank, look up at the layer. Default `1`. |
+
 ### Environment
 
 The engine keeps SGLang's `SGLANG_*` variables. Set these yourself:

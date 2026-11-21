@@ -14,6 +14,7 @@ import logging
 import mmap
 import os
 import re
+import socket
 import time
 from typing import Optional
 
@@ -681,18 +682,61 @@ def _registered_device_ptr(host_ptr: int) -> int:
     return device_ptr.value
 
 
+class _NodeGroup:
+    """The TP group's ranks on this host, over their own CPU group: the scope of
+    the shared host table and of the peer shards. Every node then stores the
+    whole table, whatever its worker spans (one node for an EP4 worker, six for
+    an EP24 one), so a node serves either role with the tables it holds. Offers
+    the GroupCoordinator calls _HostTable and _PeerShards make."""
+
+    def __init__(self, tp_group):
+        import torch.distributed as dist
+
+        hosts = [None] * tp_group.world_size
+        dist.all_gather_object(hosts, socket.gethostname(), group=tp_group.cpu_group)
+        local = [i for i, h in enumerate(hosts) if h == hosts[tp_group.rank_in_group]]
+        self.ranks = [tp_group.ranks[i] for i in local]
+        self.rank_in_group = local.index(tp_group.rank_in_group)
+        self.world_size = len(local)
+        # Only this host's ranks create its group.
+        self.cpu_group = dist.new_group(
+            self.ranks, backend="gloo", use_local_synchronization=True
+        )
+
+    def barrier(self) -> None:
+        import torch.distributed as dist
+
+        dist.barrier(group=self.cpu_group)
+
+    def broadcast_object(self, obj=None, src: int = 0):
+        import torch.distributed as dist
+
+        objs = [obj]
+        dist.broadcast_object_list(objs, src=self.ranks[src], group=self.cpu_group)
+        return objs[0]
+
+
+@functools.cache
+def _node_group() -> _NodeGroup:
+    """Collective over the TP group on first use; every rank builds its Engram
+    layers in the same order, so they all reach it together."""
+    return _NodeGroup(get_parallel().tp_group)
+
+
 class _HostTable:
     """Host-memory backing for one engram table ('shared' or 'per_rank' layout).
 
-    Lives for the whole process: the mapping, the memfd and the cudaHostRegister
-    pin are never released because the table is read by every forward.
+    ``group`` holds the ranks that map one 'shared' table: the TP group's ranks
+    on this host (_NodeGroup). Lives for the whole process: the mapping, the
+    memfd and the cudaHostRegister pin are never released because the table is
+    read by every forward.
     """
 
     def __init__(self, layout: str, nbytes: int, name: str, group):
         if layout not in ("shared", "per_rank"):
             raise ValueError(
                 f"Invalid SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT={layout!r}; expected "
-                "'shared' or 'per_rank'"
+                "'shared', 'per_rank' or 'numa' (on CUDA)"
             )
         self.layout = layout
         self.nbytes = nbytes
@@ -744,8 +788,8 @@ class _HostTable:
             return os.open(f"/proc/{pid}/fd/{owner_fd}", os.O_RDWR)
         except OSError as e:
             raise RuntimeError(
-                "engram host table: cannot open rank 0's memfd through /proc; the "
-                "TP ranks must share a PID namespace"
+                "engram host table: cannot open this host's first rank's memfd "
+                "through /proc; the ranks on a host must share a PID namespace"
             ) from e
 
     def _collapse(self, tries: int = 3) -> None:
@@ -810,38 +854,49 @@ def _warn_host_table_ignored() -> None:
     )
 
 
-class _PeerShards:
-    """One rank's engram row shard in exportable device memory (CUDA VMM), with
-    every TP peer's shard mapped into this process after `connect`.
+# Host-memory shards read a lookup of at least this many rows in address order. On
+# a GB300 node (2 MiB pages) sorting made 786K random rows (a 32K-token step) 3.6x
+# faster and 196K rows 1.5x, and made 4.6K rows (a decode step) 4x slower.
+_SORTED_HOST_ROWS = 1 << 16
 
-    Inside one NVLink domain (MNNVL included, through FABRIC handles) a kernel
-    reads any peer's rows in place, so a rank looks up only its own tokens: no
-    id gather, no [DP x tokens] buffer, no reduce-scatter. The shard holds the
-    fp8 rows followed by their e8m0 scales. Lives for the whole process.
+
+class _PeerShards:
+    """One rank's engram row shard in exportable CUDA VMM memory, with the shard
+    of every rank of ``group`` (the TP group's ranks on this host, _NodeGroup)
+    mapped into this process after `connect`.
+
+    A kernel reads any peer's rows in place, so a rank looks up only its own
+    tokens: no id gather, no [DP x tokens] buffer, no reduce-scatter. The shard
+    holds the fp8 rows followed by their e8m0 scales, in the GPU's memory, or
+    with ``host`` in host memory on the GPU's NUMA node (pages the driver sizes,
+    whatever the kernel's shmem huge-page setting; read over NVLink-C2C). Lives
+    for the whole process.
     """
 
-    def __init__(self, rows: int, dim: int, group):
+    def __init__(self, rows: int, dim: int, group, host: bool = False):
         from decoupled_engine.srt.utils.cuda_vmm_utils import (
             VmmReservation,
             align_up,
-            get_device_granularity,
+            get_allocation_granularity,
             make_device_allocation_prop,
+            make_host_numa_allocation_prop,
         )
 
         self.rows = rows
         self.dim = dim
         self.group = group
+        self.host = host
         self.device_id = torch.cuda.current_device()
         self.w_bytes = rows * dim
         self.s_bytes = rows * (dim // FP8_BLOCK_SIZE)
-        gran = get_device_granularity(self.device_id)
-        self.size = align_up(max(1, self.w_bytes + self.s_bytes), gran)
-        self.local = VmmReservation(
-            self.size,
-            make_device_allocation_prop(self.device_id),
-            self.device_id,
-            alignment=gran,
+        prop = (
+            make_host_numa_allocation_prop(self.device_id)
+            if host
+            else make_device_allocation_prop(self.device_id)
         )
+        gran = get_allocation_granularity(prop)
+        self.size = align_up(max(1, self.w_bytes + self.s_bytes), gran)
+        self.local = VmmReservation(self.size, prop, self.device_id, alignment=gran)
         self.handle = self.local.map(0, self.size, retain_handle=True)
         self.base = self.local.base
         self.w_bias: Optional[torch.Tensor] = None
@@ -930,66 +985,88 @@ class _PeerShards:
         torch.cuda.synchronize()
         dist.barrier(group=cpu_group)
         logger.info(
-            "engram peer shards %s: %d ranks over %s, %.2f GiB local, mapped in %.1f s",
+            "engram peer shards %s: %d ranks over %s, %.2f GiB local in %s memory, "
+            "mapped in %.1f s",
             label,
             world,
             "FABRIC" if use_fabric else "POSIX fd",
             self.size / 2**30,
+            "host" if self.host else "device",
             time.perf_counter() - t0,
         )
 
-    def lookup(self, indices: torch.Tensor) -> torch.Tensor:
+    def lookup(self, indices: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        """The rows of ``indices`` into ``out`` ([*indices.shape, dim] bf16)."""
         flat = indices.reshape(-1, indices.shape[-1])
         if flat.stride(-1) != 1:
             flat = flat.contiguous()
-        out = torch.empty(
-            *flat.shape, self.dim, dtype=torch.bfloat16, device=indices.device
-        )
+        if self.host and flat.numel() >= _SORTED_HOST_ROWS:
+            # Random rows of a host table far beyond the GPU's translation reach
+            # miss on nearly every row; read in address order, neighbouring blocks
+            # share a page, then put each row back in place.
+            ids, order = torch.sort(flat.reshape(-1))  # a layer's ids are strided
+            rows = out.new_empty(ids.numel(), self.dim)
+            engram_gather_peer(
+                ids.view(flat.shape),
+                rows.view(*flat.shape, self.dim),
+                self.w_bias,
+                self.s_bias,
+                self.starts,
+                self.dim,
+                FP8_BLOCK_SIZE,
+            )
+            out.view(-1, self.dim).index_copy_(0, order, rows)
+            return out
         engram_gather_peer(
             flat,
-            out,
+            out.view(*flat.shape, self.dim),
             self.w_bias,
             self.s_bias,
             self.starts,
             self.dim,
             FP8_BLOCK_SIZE,
         )
-        return out.view(*indices.shape, self.dim)
+        return out
 
 
 def shard_range(
     num_embeddings: int,
     column_bounds: tuple[int, ...],
-    tp_rank: int,
-    tp_size: int,
+    rank: int,
+    size: int,
 ) -> tuple[int, int]:
-    """This rank's [start, end) rows: on the layer's hash-column boundaries when
-    the column count divides evenly, so a rank owns whole per-head subtables,
-    else the equal-row split. Exactly one rank owns each row either way, so the
-    zero-fill + all-reduce lookup is bitwise independent of the choice."""
+    """The [start, end) rows of ``rank`` of ``size`` owners: on the layer's
+    hash-column boundaries when the column count divides evenly, so a rank owns
+    whole per-head subtables, else the equal-row split. Exactly one rank owns
+    each row either way, so the zero-fill + all-reduce lookup is bitwise
+    independent of the choice."""
     assert column_bounds[-1] == num_embeddings, (
         "the config's table size disagrees with its primes"
     )
-    if (len(column_bounds) - 1) % tp_size == 0:
-        cols_per_rank = (len(column_bounds) - 1) // tp_size
+    if (len(column_bounds) - 1) % size == 0:
+        cols_per_rank = (len(column_bounds) - 1) // size
         return (
-            column_bounds[tp_rank * cols_per_rank],
-            column_bounds[(tp_rank + 1) * cols_per_rank],
+            column_bounds[rank * cols_per_rank],
+            column_bounds[(rank + 1) * cols_per_rank],
         )
     return (
-        num_embeddings * tp_rank // tp_size,
-        num_embeddings * (tp_rank + 1) // tp_size,
+        num_embeddings * rank // size,
+        num_embeddings * (rank + 1) // size,
     )
 
 
 class EngramEmbedding(nn.Module):
     """One layer's fp8 hash table with e8m0 block scales, dequantized on lookup.
 
-    Rows are sharded over the TP group in device memory, aligned to the hash
-    columns where they divide evenly (`shard_range`); with
-    SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE they live in host memory instead, as
-    one shared copy or one shard per rank (see _HostTable). Loading is sharded
-    in every layout: a rank writes only its own row range.
+    By default rows are sharded over the TP group in device memory, aligned to
+    the hash columns where they divide evenly (`shard_range`), and a lookup
+    gathers every DP rank's ids and reduce-scatters the rows. The tables a rank
+    reads in place are stored per node instead, whatever the TP group spans:
+    SGLANG_OPT_DSV41_ENGRAM_PEER_SHARDS shards them over the node's GPUs, the
+    'numa' layout of SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE does the same in each
+    GPU's host NUMA memory (_PeerShards), and its 'shared' layout keeps one copy
+    in the node's host memory (see _HostTable). Loading is sharded in every
+    layout: a rank writes only its own row range.
     """
 
     def __init__(
@@ -1003,27 +1080,37 @@ class EngramEmbedding(nn.Module):
         self.dim = dim
         self.tp_size = get_parallel().tp_size
         tp_rank = get_parallel().tp_rank
+        use_peer = (
+            envs.SGLANG_OPT_DSV41_ENGRAM_PEER_SHARDS.get()
+            and self.tp_size > 1
+            and is_cuda()
+        )
+        use_host = envs.SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE.get()
+        layout = envs.SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT.get()
+        # The 'numa' host layout: peer shards in host memory.
+        host_shards = use_host and not use_peer and layout == "numa" and is_cuda()
+        group = get_parallel().tp_group
+        owner, owners = tp_rank, self.tp_size
+        if use_peer or host_shards or (use_host and layout == "shared"):
+            group = _node_group()
+            owner, owners = group.rank_in_group, group.world_size
         self.row_start, row_end = shard_range(
-            num_embeddings, column_bounds, tp_rank, self.tp_size
+            num_embeddings, column_bounds, owner, owners
         )
         self.rows = row_end - self.row_start
         self.host_table: Optional[_HostTable] = None
         self._sort_host_reads = False
         self.staged_by_scheduler = False
         self.peer: Optional[_PeerShards] = None
-        if (
-            envs.SGLANG_OPT_DSV41_ENGRAM_PEER_SHARDS.get()
-            and self.tp_size > 1
-            and is_cuda()
-        ):
-            if envs.SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE.get() and tp_rank == 0:
+        if use_peer or host_shards:
+            if use_peer and use_host and tp_rank == 0:
                 _warn_host_table_ignored()
-            self.peer = _PeerShards(self.rows, dim, get_parallel().tp_group)
+            self.peer = _PeerShards(self.rows, dim, group, host=host_shards)
             weight, scale = self.peer.views()
             self.weight = nn.Parameter(weight, requires_grad=False)
             self.scale = nn.Parameter(scale, requires_grad=False)
-        elif envs.SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE.get():
-            self._init_host_table(num_embeddings, dim, layer_id)
+        elif use_host:
+            self._init_host_table(num_embeddings, dim, layer_id, group)
         else:
             self.weight = nn.Parameter(
                 torch.empty(self.rows, dim, dtype=torch.float8_e4m3fn),
@@ -1038,7 +1125,7 @@ class EngramEmbedding(nn.Module):
         self.weight.weight_loader = self._load_rows
         self.scale.weight_loader = self._load_rows
 
-    def _init_host_table(self, num_embeddings: int, dim: int, layer_id: int):
+    def _init_host_table(self, num_embeddings: int, dim: int, layer_id: int, group):
         layout = envs.SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT.get()
         n = num_embeddings if layout == "shared" else self.rows
         w_bytes = n * dim
@@ -1047,7 +1134,7 @@ class EngramEmbedding(nn.Module):
             layout,
             max(1, w_bytes + s_bytes),  # mmap requires storage even for an empty shard.
             f"sglang_engram_{layer_id}",
-            get_parallel().tp_group,
+            group,
         )
         raw = self.host_table.bytes[: w_bytes + s_bytes]
         weight = raw[:w_bytes].view(torch.float8_e4m3fn).view(n, dim)
@@ -1095,6 +1182,35 @@ class EngramEmbedding(nn.Module):
         if self.host_table is not None:
             self.host_table.finish_load(label)
 
+    @property
+    def reads_in_place(self) -> bool:
+        """Whether a lookup reads only this rank's own tokens' rows, with no
+        collective (peer shards in GPU or host memory, the shared host table): it
+        can then run on another stream, ahead of the layer (EngramPrefetch)."""
+        return (self.peer is not None or self._shared) and not self.staged_by_scheduler
+
+    def lookup_in_place(
+        self, indices: torch.Tensor, out: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        """The rows of ``indices`` into ``out`` ([*indices.shape, dim] bf16) from a
+        table that ``reads_in_place``. Every row is mapped here, so this also
+        covers the prefill CP and DP paths of `forward` without a collective."""
+        if out is None:
+            out = self.new_rows(indices)
+        if self.peer is not None:
+            assert self.peer.ready, "engram peer shards are mapped in finish_load"
+            return self.peer.lookup(indices, out)
+        assert self._shared, "only peer shards and the shared host table read in place"
+        engram_gather(
+            *self._table_ptrs(),
+            indices.reshape(-1),
+            out.view(-1, self.dim),
+            self.dim,
+            FP8_BLOCK_SIZE,
+            sort_ids=self._sort_host_reads,
+        )
+        return out
+
     def forward(
         self,
         indices: torch.Tensor,
@@ -1102,24 +1218,8 @@ class EngramEmbedding(nn.Module):
         *,
         cp_all_tokens: bool = False,
     ) -> torch.Tensor:
-        if self.peer is not None:
-            assert self.peer.ready, "engram peer shards are mapped in finish_load"
-            # Every shard is mapped here: read this rank's own tokens only, which
-            # also covers the prefill CP and DP paths below without a collective.
-            return self.peer.lookup(indices)
-        if self._shared:
-            if indices.shape[0] == 0:
-                return self.new_rows(indices)
-            out = self.new_rows(indices)
-            engram_gather(
-                *self._table_ptrs(),
-                indices.reshape(-1),
-                out.view(-1, self.dim),
-                self.dim,
-                FP8_BLOCK_SIZE,
-                sort_ids=self._sort_host_reads,
-            )
-            return out
+        if self.peer is not None or self._shared:
+            return self.lookup_in_place(indices)
         if cp_all_tokens and self.tp_size > 1:
             # Prefill CP: gather the hash ids over the CP group first so every
             # TP rank looks up the same indices, then keep this rank's slice.
@@ -1337,12 +1437,16 @@ class Engram(nn.Module):
         *,
         input_ids: torch.Tensor,
         cp_all_tokens: bool = False,
+        rows: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """x [T, hc_mult, dim]; hash_ids [T, n_hash_cols] and input_ids [T] for this
-        layer."""
+        layer; ``rows``, this layer's rows when EngramPrefetch already looked them
+        up."""
         # The lookup runs first even for an idle DP-attention batch: under DP
         # attention it is a collective every rank has to join.
-        if (
+        if rows is not None:
+            emb = rows
+        elif (
             self.embed.staged_by_scheduler
             and forward_batch is not None
             and forward_batch.forward_mode.is_extend_without_speculative()
@@ -1392,3 +1496,77 @@ def _bcg_engram_embed(
     # A replay builds a fresh batch; the capture-time one stages no rows.
     forward_batch = get_tc_piecewise_forward_context().forward_batch
     out.copy_(engram.embed_rows(hash_ids, forward_batch, cp_all_tokens))
+
+
+class EngramPrefetch:
+    """Looks up every Engram layer's rows as soon as the hash ids exist and hands
+    each layer its rows when it reaches it: the gathers run on a side stream
+    while the layers before each Engram layer compute. This is the issue-early,
+    wait-late structure of DeepInfer's EngramRuntime.fetch and its per-layer wait
+    hooks (deepinfer/model_executor/models/deepseek.py, v4_modules/engram.py,
+    models/decoder_layer.py @ a679bb8), over EI's tables that read in place.
+
+    The rows are allocated on the forward's stream and the side stream waits for
+    it before reading the hash ids, so no tensor changes hands without an event.
+    A forward that captures a full CUDA graph captures the fork and the joins.
+    Inside a breakable prefill graph the issue runs in the hash's eager break and
+    each wait is a break of its own (`in_graph`), so a replay issues with its own
+    ids.
+    """
+
+    def __init__(self, stream: torch.cuda.Stream, engrams: list, in_graph: bool):
+        self.stream = stream
+        self.engrams = engrams
+        self.in_graph = in_graph
+        self.rows: dict[int, torch.Tensor] = {}
+        self.events: dict[int, torch.cuda.Event] = {}
+        # Read by the side stream: referenced until the last layer's wait.
+        self.hash_ids: Optional[torch.Tensor] = None
+
+    @staticmethod
+    def applies(engrams: list) -> bool:
+        return bool(engrams) and all(e.embed.reads_in_place for e in engrams)
+
+    def new_rows(self, hash_ids: torch.Tensor) -> list[torch.Tensor]:
+        return [e.embed.new_rows(hash_ids[:, e.layer_hash_index]) for e in self.engrams]
+
+    def issue(
+        self, hash_ids: torch.Tensor, rows: Optional[list[torch.Tensor]] = None
+    ) -> None:
+        """Start every layer's lookup; ``rows`` are the outputs, new when None."""
+        if rows is None:
+            rows = self.new_rows(hash_ids)
+        self.stream.wait_stream(torch.cuda.current_stream())
+        events = {}
+        with torch.cuda.stream(self.stream):
+            for engram, out in zip(self.engrams, rows, strict=True):
+                index = engram.layer_hash_index
+                engram.embed.lookup_in_place(hash_ids[:, index], out)
+                events[index] = torch.cuda.Event()
+                events[index].record(self.stream)
+        self.rows = {e.layer_hash_index: r for e, r in zip(self.engrams, rows)}
+        self.events = events
+        self.hash_ids = hash_ids
+
+    def __contains__(self, layer_hash_index: int) -> bool:
+        return layer_hash_index in self.rows
+
+    def wait_event(self, layer_hash_index: int) -> None:
+        torch.cuda.current_stream().wait_event(self.events[layer_hash_index])
+
+    def wait(self, layer_hash_index: int) -> torch.Tensor:
+        """This layer's rows, once its lookup has finished."""
+        if self.in_graph:
+            _bcg_engram_prefetch_wait(self, layer_hash_index)
+        else:
+            self.wait_event(layer_hash_index)
+        rows = self.rows.pop(layer_hash_index)
+        if not self.rows:
+            self.hash_ids = None
+        return rows
+
+
+@eager_on_graph
+def _bcg_engram_prefetch_wait(prefetch: EngramPrefetch, layer_hash_index: int) -> None:
+    # A replay's issue records new events; wait for this replay's.
+    prefetch.wait_event(layer_hash_index)

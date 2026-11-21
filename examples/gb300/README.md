@@ -49,7 +49,9 @@ DSpark speculative decoding with 5 drafts, and DeepSeek's EPLB values for each s
 (`roles`). A decode worker writes a finished request's KV through to its host tier with SM
 kernels (`SGLANG_HICACHE_WRITE_BACK_SM_COPY`): the staged copy-engine path issues one copy per
 small page of the DSv4 pools on the scheduler thread, which every DP rank of the worker waits
-for. [`v41-flash-6p6d-ep4.yaml`](v41-flash-6p6d-ep4.yaml) is a static split on 12 nodes,
+for. Every node keeps the Engram tables in its host memory, sharded over its 4 GPUs, in either
+role ([DeepSeek-V4.1 Engram tables](../../docs/configuration.md#deepseek-v41-engram-tables)), so
+their 51 GB per GPU go to the KV cache. [`v41-flash-6p6d-ep4.yaml`](v41-flash-6p6d-ep4.yaml) is a static split on 12 nodes,
 6 prefill and 6 decode workers, with the EOS masked for trace replay. Its engines log a
 `ReqTimeStats` line per finished request: on a prefill worker the request's prefill leg ends
 when its prefill completes, so its entry time plus its queue and forward durations is the time
