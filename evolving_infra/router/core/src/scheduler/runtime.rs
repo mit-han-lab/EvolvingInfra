@@ -1035,6 +1035,8 @@ impl SymmetricPdRuntime {
     /// # Outputs
     /// Nonzero hit entries keyed by canonical registered URLs where available;
     /// missing/malformed/unmapped instances are skipped and missing tier counts are zero.
+    /// A worker with several instances (one per DP rank under DP attention) gets its best
+    /// instance's hit: its DP controller places the request on the rank that holds the prefix.
     fn parse_hits(&self, reply: &Value) -> IndexerHits {
         let mut hits = IndexerHits::new();
         let (Some(ix), Some(instances)) = (
@@ -1065,7 +1067,16 @@ impl SymmetricPdRuntime {
                 gpu: tier("gpu"),
                 host: tier("cpu").max(tier("host")),
             };
-            if hit.gpu > 0 || hit.host > 0 {
+            // Keep one instance's pair, the one worth most, so the worker's hit is never a mix of
+            // two ranks; replacing it with whichever instance the reply lists last let a rank that
+            // holds only a shared system prompt hide the rank that holds the session.
+            let factor = self.cfg.placement.host_hit_factor;
+            let worth = |h: &HitTokens| (h.gpu as f64).max(h.host as f64 * factor);
+            let better = hits
+                .workers
+                .get(&key)
+                .map_or(true, |prev| worth(&hit) > worth(prev));
+            if (hit.gpu > 0 || hit.host > 0) && better {
                 hits.insert(key, hit);
             }
         }
@@ -2849,6 +2860,33 @@ mod tests {
         );
         assert_eq!(hits.get("http://b"), HitTokens::default());
         assert_eq!(hits.workers.len(), 1);
+    }
+
+    #[tokio::test]
+    /// A DP-attention worker reports one directory instance per DP rank. Every rank holds the
+    /// shared system prompt; one rank also holds the session. The worker's hit is that rank's,
+    /// whichever order the reply lists the instances in (the reply's order is kept).
+    async fn dp_worker_hit_is_its_best_rank_in_any_reply_order() {
+        let reg = registry_with(vec![
+            ("http://a", WorkerMode::Symmetric, Some(1), sym(1.0, 1.0)),
+            ("http://b", WorkerMode::Symmetric, Some(1), sym(1.0, 1.0)),
+        ]);
+        let mut kv = kv_cfg();
+        kv.worker_map.push(KvWorkerMapEntry {
+            id: 1001,
+            url: "http://a".into(),
+            servicer: String::new(),
+        });
+        let rt = SymmetricPdRuntime::spawn(SymmetricPdConfig::default(), Some(&kv), reg, model());
+        for reply in [
+            json!({"instances": {"1": {"gpu": 26_000}, "1001": {"gpu": 300}}}),
+            json!({"instances": {"1001": {"gpu": 300}, "1": {"gpu": 26_000}}}),
+            json!({"instances": {"1001": {"gpu": 300}, "1": {"gpu": 0, "cpu": 26_000}}}),
+        ] {
+            let hits = rt.parse_hits(&reply);
+            let a = hits.get("http://a");
+            assert_eq!(a.gpu.max(a.host), 26_000, "worker a's best rank, reply {reply}");
+        }
     }
 
     #[test]

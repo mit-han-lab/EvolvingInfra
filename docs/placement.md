@@ -15,7 +15,8 @@ chunks over RDMA while the prefill runs, then decodes.
 Engines publish an event whenever they store or remove a KV block (`--kv-events-config`). The
 indexer feeds these events to Dynamo's KV indexer. For each request the router queries it with
 the prompt's page hashes and gets, per worker, how many prefix tokens it holds on GPU and in host
-memory.
+memory. A worker with DP attention publishes one instance per DP rank, and its hit is that of its
+best rank: its DP controller sends the request to the rank that holds the prefix.
 
 The directory is advisory. If it is down or slow (`--kv-indexer-timeout-ms`), the router places
 on load and role weights alone. The engine still checks that the pages are there before using
