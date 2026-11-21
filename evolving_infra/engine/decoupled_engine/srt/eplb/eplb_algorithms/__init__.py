@@ -1,9 +1,15 @@
+# Adapted from SGLang python/sglang/srt/eplb/eplb_algorithms/__init__.py (commit 297e54fd10), modified for evolving-infra.
 from enum import Enum, auto
 from typing import Optional
 
 import torch
 
-from decoupled_engine.srt.eplb.eplb_algorithms import deepseek, deepseek_vec, elasticity_aware
+from decoupled_engine.srt.eplb.eplb_algorithms import (
+    deepinfer_global,
+    deepseek,
+    deepseek_vec,
+    elasticity_aware,
+)
 
 
 class EplbAlgorithm(Enum):
@@ -13,7 +19,8 @@ class EplbAlgorithm(Enum):
     deepseek_vec_hierarchical = auto()
     elasticity_aware = auto()
     elasticity_aware_hierarchical = auto()
-    # TODO may have more algorithm later
+    # DeepInfer's: per-step peaks instead of the window's summed load (deepinfer_global.py).
+    deepinfer_global = auto()
 
 
 def rebalance_experts(
@@ -45,6 +52,13 @@ def rebalance_experts(
             num_groups=num_groups,
             num_nodes=num_nodes,
             enable_hierarchical=algorithm == EplbAlgorithm.deepseek_vec_hierarchical,
+        )
+
+    if algorithm == EplbAlgorithm.deepinfer_global:
+        return deepinfer_global.rebalance_experts(
+            tokens_per_expert=tokens_per_expert,
+            num_physical_experts=num_physical_experts,
+            num_local_physical_experts=num_local_physical_experts,
         )
 
     if algorithm in [
