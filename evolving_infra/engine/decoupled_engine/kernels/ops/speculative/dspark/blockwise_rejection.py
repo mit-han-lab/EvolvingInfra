@@ -1,3 +1,4 @@
+# Adapted from SGLang python/sglang/kernels/ops/speculative/dspark/blockwise_rejection.py (commit 297e54fd10), modified for evolving-infra.
 """Block-wise rejection sampling of a DSpark verify chain (SGLANG_OPT_DSV41_BLOCKWISE_REJECTION).
 
 Classic chain verification only. It replaces the draft / target softmax writes and the
@@ -9,6 +10,11 @@ single-CTA ``speculative_sampling_classic_kernel``:
    logits: accept iff ``log p(x) > log u + log q(x)``, i.e. ``u * q < p`` as before;
 3. a block-parallel Gumbel-max resample of the rejected row's residual
    ``max(p - q, 0)`` (or of ``p`` at the bonus row), reduced by a one-program insert.
+
+A request's top-k truncates its target rows to the logits at or above the row's k-th
+largest logit (``top_k_thresholds``; ties with it stay, as in the sampler's top-k): the
+stats, the accept and the resample read target logits below the threshold as -inf, so p
+is the top-k distribution and q stays the draft's whole-vocabulary distribution.
 
 The draws are counter-based: a request row's accept coins and its resample noise are
 functions of (server key, a device step counter, row, token). Every TP rank holds the
@@ -28,6 +34,10 @@ import triton.language as tl
 from triton.language.extra import libdevice
 
 from decoupled_engine.kernels.ops.speculative.dspark.dispatch import inputs_on_cuda
+from decoupled_engine.utils import LazyImport
+
+# FlashInfer's radix top-k: graph-safe with dsa_graph_safe=True, ~3x torch.topk on 129K-token rows.
+_flashinfer_top_k = LazyImport("flashinfer.topk", "top_k")
 
 # XORed into the server seed so the rejection draws differ from other samplers'.
 _REJECTION_NOISE_DOMAIN = 0x5B1E3C7A9D2F4E61
@@ -55,6 +65,42 @@ def make_rejection_noise(random_seed: int, device) -> RejectionNoise:
         key=rejection_noise_key(random_seed),
         counter=torch.zeros(1, dtype=torch.int64, device=device),
     )
+
+
+def top_k_thresholds(
+    target_logits: torch.Tensor,
+    top_ks: torch.Tensor,
+    *,
+    stride: int,
+    width: int,
+    uniform_top_k: Optional[int] = None,
+) -> torch.Tensor:
+    """Per target row, the logit ``blockwise_rejection_triton`` keeps the row at: its
+    request's k-th largest logit (fp32), or -inf where the request keeps the whole
+    vocabulary (k >= vocab).
+
+    ``target_logits`` [bs * stride, vocab] holds ``stride`` rows per request, before the
+    temperature (a positive temperature keeps the order). ``width`` bounds every k below
+    the vocabulary and is the selection's static width, so a CUDA graph can capture the
+    call. Every token tied with the k-th largest logit stays, as in the sampler's top-k."""
+    rows, vocab = target_logits.shape
+    width = min(int(width), vocab)
+    ks = top_ks.reshape(-1)[: rows // stride].to(torch.int64).repeat_interleave(stride)
+    truncated = ks < vocab
+    torch._assert_async(
+        torch.all(~truncated | (ks <= width)), "top-k beyond the threshold width"
+    )
+    if target_logits.is_cuda:
+        values = _flashinfer_top_k(target_logits, width, dsa_graph_safe=True)[0]
+    else:
+        values = torch.topk(target_logits, width, dim=-1, sorted=False).values
+    values = values.float()
+    if uniform_top_k is not None and int(uniform_top_k) == width:
+        kth = values.amin(dim=-1)
+    else:
+        ordered = torch.sort(values, dim=-1, descending=True).values
+        kth = ordered.gather(1, (ks.clamp(1, width) - 1).unsqueeze(1)).squeeze(1)
+    return torch.where(truncated, kth, torch.full_like(kth, float("-inf")))
 
 
 @triton.jit
@@ -131,6 +177,14 @@ def _global_lse(
 
 
 @triton.jit
+def _kept_target_logits(logits, thresholds_ptr, row, HAS_THRESHOLDS: tl.constexpr):
+    # Top-k: logits below the row's threshold leave the target distribution.
+    if HAS_THRESHOLDS:
+        logits = tl.where(logits >= tl.load(thresholds_ptr + row), logits, float("-inf"))
+    return logits
+
+
+@triton.jit
 def _stats_kernel(
     t_max_ptr,
     t_sumexp_ptr,
@@ -138,6 +192,7 @@ def _stats_kernel(
     d_sumexp_ptr,
     target_logits_ptr,
     target_stride,
+    thresholds_ptr,
     draft_logits_ptr,
     draft_stride_0,
     draft_stride_1,
@@ -149,6 +204,7 @@ def _stats_kernel(
     NUM_BLOCKS: tl.constexpr,
     BLOCK: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
+    HAS_THRESHOLDS: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     req = row // STRIDE
@@ -160,11 +216,16 @@ def _stats_kernel(
     offs = block_idx * BLOCK + tl.arange(0, BLOCK)
     t_temp = tl.load(target_temp_ptr + req).to(tl.float32)
     t = (
-        tl.load(
-            target_logits_ptr + row * target_stride + offs,
-            mask=offs < target_vocab,
-            other=float("-inf"),
-        ).to(tl.float32)
+        _kept_target_logits(
+            tl.load(
+                target_logits_ptr + row * target_stride + offs,
+                mask=offs < target_vocab,
+                other=float("-inf"),
+            ).to(tl.float32),
+            thresholds_ptr,
+            row,
+            HAS_THRESHOLDS,
+        )
         / t_temp
     )
     t_max = tl.max(t, axis=0)
@@ -206,6 +267,7 @@ def _rejection_kernel(
     d_sumexp_ptr,
     target_logits_ptr,
     target_stride,
+    thresholds_ptr,
     draft_logits_ptr,
     draft_stride_0,
     draft_stride_1,
@@ -221,6 +283,7 @@ def _rejection_kernel(
     PADDED_BLOCKS: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
     HAS_CUTOFF: tl.constexpr,
+    HAS_THRESHOLDS: tl.constexpr,
 ):
     req = tl.program_id(0).to(tl.int64)
     seed = _step_seed(key, counter_ptr)
@@ -240,7 +303,12 @@ def _rejection_kernel(
             token = tl.minimum(tl.maximum(token, 0), target_vocab - 1)
             t_lse = _global_lse(t_max_ptr, t_sumexp_ptr, row, NUM_BLOCKS, PADDED_BLOCKS)
             log_p = (
-                tl.load(target_logits_ptr + row * target_stride + token).to(tl.float32)
+                _kept_target_logits(
+                    tl.load(target_logits_ptr + row * target_stride + token).to(tl.float32),
+                    thresholds_ptr,
+                    row,
+                    HAS_THRESHOLDS,
+                )
                 / t_temp
                 - t_lse
             )
@@ -298,6 +366,7 @@ def _resample_kernel(
     candidates_stride,
     target_logits_ptr,
     target_stride,
+    thresholds_ptr,
     draft_logits_ptr,
     draft_stride_0,
     draft_stride_1,
@@ -312,6 +381,7 @@ def _resample_kernel(
     NUM_BLOCKS: tl.constexpr,
     BLOCK: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
+    HAS_THRESHOLDS: tl.constexpr,
 ):
     req = tl.program_id(0).to(tl.int64)
     block_idx = tl.program_id(1)
@@ -323,11 +393,16 @@ def _resample_kernel(
     mask = offs < target_vocab
     t_temp = tl.load(target_temp_ptr + req).to(tl.float32)
     t = (
-        tl.load(
-            target_logits_ptr + row * target_stride + offs,
-            mask=mask,
-            other=float("-inf"),
-        ).to(tl.float32)
+        _kept_target_logits(
+            tl.load(
+                target_logits_ptr + row * target_stride + offs,
+                mask=mask,
+                other=float("-inf"),
+            ).to(tl.float32),
+            thresholds_ptr,
+            row,
+            HAS_THRESHOLDS,
+        )
         / t_temp
     )
     if is_bonus:
@@ -414,8 +489,11 @@ def blockwise_rejection_triton(
     draft_temperatures: torch.Tensor,
     noise: RejectionNoise,
     cutoff_verify_lens: Optional[torch.Tensor] = None,
+    target_thresholds: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """``draft_logits`` is pre-temperature, or None for a one-hot draft. Returns
+    """``draft_logits`` is pre-temperature, or None for a one-hot draft.
+    ``target_thresholds`` (fp32, one per target row, ``top_k_thresholds``) keeps each
+    target row's logits at or above it; None keeps the whole vocabulary. Returns
     (correct_len int32, bonus int64, cap_trim_lens int32), each [bs]."""
     bs, stride = candidates.shape
     target_vocab = target_logits.shape[-1]
@@ -424,6 +502,10 @@ def blockwise_rejection_triton(
     draft_vocab = draft_logits.shape[-1] if has_draft else target_vocab
     if has_draft:
         assert draft_logits.stride(-1) == 1 and draft_logits.shape[1] >= stride - 1
+    has_thresholds = target_thresholds is not None
+    if has_thresholds:
+        assert target_thresholds.shape == (bs * stride,)
+        assert target_thresholds.dtype == torch.float32
     device = candidates.device
     target_temperatures = target_temperatures.reshape(-1).contiguous()
     draft_temperatures = draft_temperatures.reshape(-1).contiguous()
@@ -443,14 +525,15 @@ def blockwise_rejection_triton(
     d_ptr = draft_logits if has_draft else target_logits
     d_s0 = draft_logits.stride(0) if has_draft else 0
     d_s1 = draft_logits.stride(1) if has_draft else 0
+    th_ptr = target_thresholds if has_thresholds else target_temperatures
     _stats_kernel[(bs * stride, num_blocks)](
         t_max, t_sumexp, d_max, d_sumexp,
-        target_logits, target_logits.stride(0),
+        target_logits, target_logits.stride(0), th_ptr,
         d_ptr, d_s0, d_s1,
         target_temperatures, draft_temperatures,
         target_vocab, draft_vocab,
         STRIDE=stride, NUM_BLOCKS=num_blocks, BLOCK=_STATS_BLOCK,
-        HAS_DRAFT_LOGITS=has_draft,
+        HAS_DRAFT_LOGITS=has_draft, HAS_THRESHOLDS=has_thresholds,
     )  # fmt: skip
     has_cutoff = cutoff_verify_lens is not None
     verify_lens = (
@@ -460,25 +543,25 @@ def blockwise_rejection_triton(
         correct_len, raw_len, trim, rej_lse,
         candidates, candidates.stride(0), verify_lens,
         t_max, t_sumexp, d_max, d_sumexp,
-        target_logits, target_logits.stride(0),
+        target_logits, target_logits.stride(0), th_ptr,
         d_ptr, d_s0, d_s1,
         target_temperatures, draft_temperatures,
         target_vocab, draft_vocab, bs,
         noise.key, noise.counter,
         STRIDE=stride, NUM_BLOCKS=num_blocks, PADDED_BLOCKS=padded_blocks,
-        HAS_DRAFT_LOGITS=has_draft, HAS_CUTOFF=has_cutoff,
+        HAS_DRAFT_LOGITS=has_draft, HAS_CUTOFF=has_cutoff, HAS_THRESHOLDS=has_thresholds,
         num_warps=1,
     )  # fmt: skip
     _resample_kernel[(bs, res_blocks)](
         res_max, res_arg, raw_len, rej_lse,
         candidates, candidates.stride(0),
-        target_logits, target_logits.stride(0),
+        target_logits, target_logits.stride(0), th_ptr,
         d_ptr, d_s0, d_s1,
         target_temperatures, draft_temperatures,
         target_vocab, draft_vocab, bs,
         noise.key, noise.counter,
         STRIDE=stride, NUM_BLOCKS=res_blocks, BLOCK=_RESAMPLE_BLOCK,
-        HAS_DRAFT_LOGITS=has_draft,
+        HAS_DRAFT_LOGITS=has_draft, HAS_THRESHOLDS=has_thresholds,
     )  # fmt: skip
     _insert_kernel[(bs,)](
         bonus, correct_len, raw_len, res_max, res_arg,
@@ -498,6 +581,7 @@ def blockwise_rejection_torch(
     draft_temperatures: torch.Tensor,
     noise: RejectionNoise,
     cutoff_verify_lens: Optional[torch.Tensor] = None,
+    target_thresholds: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Reference with the same math; draws from a generator seeded by (key, counter)."""
     bs, stride = candidates.shape
@@ -506,9 +590,11 @@ def blockwise_rejection_torch(
     gen = torch.Generator(device=candidates.device)
     gen.manual_seed((noise.key + int(noise.counter.item()) * 1_000_003) % (2**63))
     t_temp = target_temperatures.reshape(bs, 1, 1).float()
-    log_p = torch.log_softmax(
-        target_logits.float().view(bs, stride, vocab) / t_temp, -1
-    )
+    target = target_logits.float().view(bs, stride, vocab)
+    if target_thresholds is not None:
+        kept = target >= target_thresholds.view(bs, stride, 1)
+        target = torch.where(kept, target, float("-inf"))
+    log_p = torch.log_softmax(target / t_temp, -1)
     if draft_logits is not None:
         d_temp = draft_temperatures.reshape(bs, 1, 1).float()
         d = draft_logits[:bs, :gamma].float() / d_temp

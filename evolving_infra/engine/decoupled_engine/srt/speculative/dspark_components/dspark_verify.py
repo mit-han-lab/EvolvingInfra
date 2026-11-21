@@ -15,6 +15,7 @@ from decoupled_engine.kernels.ops.speculative.dflash import (
 from decoupled_engine.kernels.ops.speculative.dspark.blockwise_rejection import (
     BlockwiseRejection,
     RejectionNoise,
+    top_k_thresholds,
 )
 from decoupled_engine.kernels.ops.speculative.dspark.dspark_accept import (
     AcceptGreedy,
@@ -1248,18 +1249,26 @@ def _note_blockwise_rejection() -> None:
         logger.info("DSpark: sampled verify accepts use block-wise rejection")
 
 
-def _blockwise_rejection_applies(
+# Widest top-k the block-wise accept truncates the target to: its threshold selection reads this many
+# logits per row. Steps with a wider k (or a request without top-k next to one with it) keep the
+# classic accept.
+BLOCKWISE_TOP_K_MAX = 4096
+
+
+def blockwise_rejection_applies(
     *,
     sampling_info,
+    draft_input,
     rejection_noise: Optional[RejectionNoise],
     block_verification: bool,
 ) -> bool:
-    return (
-        rejection_noise is not None
-        and not block_verification
-        and not sampling_info.need_top_k_sampling
-        and not sampling_info.need_top_p_sampling
-    )
+    """Whether a sampled accept draws with block-wise rejection: no top-p, and a top-k (if any)
+    every request has, no wider than BLOCKWISE_TOP_K_MAX (``draft_input.max_top_k``)."""
+    if rejection_noise is None or block_verification or sampling_info.need_top_p_sampling:
+        return False
+    if not sampling_info.need_top_k_sampling:
+        return True
+    return draft_input is not None and int(draft_input.max_top_k) <= BLOCKWISE_TOP_K_MAX
 
 
 def _draft_probs(draft_block: DraftBlockResult, vocab: int, device) -> torch.Tensor:
@@ -1408,12 +1417,22 @@ def accept_draft_tokens(
             cutoff_verify_lens=cutoff_verify_lens,
             oracle_markers=oracle_markers,
         )
-    if _blockwise_rejection_applies(
+    if blockwise_rejection_applies(
         sampling_info=sampling_info,
+        draft_input=draft_input,
         rejection_noise=rejection_noise,
         block_verification=block_verification,
     ):
         _note_blockwise_rejection()
+        thresholds = None
+        if sampling_info.need_top_k_sampling:
+            thresholds = top_k_thresholds(
+                target_logits,
+                sampling_info.top_ks,
+                stride=verify_num_draft_tokens,
+                width=draft_input.max_top_k,
+                uniform_top_k=draft_input.uniform_top_k_value,
+            )
         sampled = BlockwiseRejection.execute(
             candidates=candidates,
             target_logits=target_logits,
@@ -1424,6 +1443,7 @@ def accept_draft_tokens(
             draft_temperatures=draft_block.temperatures,
             noise=rejection_noise,
             cutoff_verify_lens=cutoff_verify_lens,
+            target_thresholds=thresholds,
         )
     else:
         sampled = AcceptSampling.execute(

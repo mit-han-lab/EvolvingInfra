@@ -824,7 +824,8 @@ class Envs:
     # draft launch instead of between the draft and the target verify.
     SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_AHEAD = EnvBool(False)
     # Sampled DSpark verify accepts draw with block-wise rejection (blockwise_rejection.py:
-    # exact in law, counter-based draws agree across TP ranks) instead of the classic kernel.
+    # exact in law, counter-based draws agree across TP ranks) instead of the classic kernel,
+    # top-k steps too when every request has a k of at most dspark_verify.BLOCKWISE_TOP_K_MAX.
     SGLANG_OPT_DSV41_BLOCKWISE_REJECTION = EnvBool(False)
     # The deferred commit's staging (hidden, write locations, positions, commit lengths)
     # in one Triton launch instead of four copies and a fill.

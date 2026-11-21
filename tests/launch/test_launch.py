@@ -230,6 +230,7 @@ def test_v41_6p6d_config_is_a_static_dp4_split(stack):
     s = stack(["--config", "examples/gb300/v41-flash-6p6d-ep4.yaml", "--prefill-workers", "1"], hosts=("a", "b"))
     assert s.cfg["dp_attention"] and not s.retention and s.cfg["page_size"] == 256
     assert s.cfg["engine_env"]["SGLANG_V41_DECODE_TOKEN_BLACKLIST"] == 1
+    assert s.cfg["engine_env"]["SGLANG_OPT_DSV41_BLOCKWISE_REJECTION"] == 1
     assert "--pd-late-decode=off" in s.cfg["router_args"]
     p, d = (s.engine_argv(w, {}) for w in s.workers)
     assert "--ep-num-redundant-experts=16" in p and "--eplb-rebalance-num-iterations=1000" in p

@@ -31,6 +31,7 @@ engine_env:
   SGLANG_OPT_DEEPGEMM_MEGA_GATE: 1                       # decode and verify steps only
   SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK: 65536  # covers a 32,768-token prefill step
   SGLANG_V41_EPLB_EARLY_FIRST_REBALANCE: 1               # first rebalance after interval // 4 passes
+  SGLANG_OPT_DSV41_BLOCKWISE_REJECTION: 1                # sampled DSpark accepts (top-k too) from logit statistics
 # A worker keeps the settings of its starting role, so these need fixed roles (no --planner).
 # DeepSeek's EPLB values: prefill 4 redundant experts per GPU, a 100-pass window, rebalance every
 # 1,000 passes; decode 1 per GPU, 1,000 and 10,000. Batches: 64 prefill and 128 decode

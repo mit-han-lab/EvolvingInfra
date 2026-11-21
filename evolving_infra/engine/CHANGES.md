@@ -45,7 +45,7 @@ Each carries the header `Adapted from SGLang <upstream path> (commit 297e54fd10)
 | `kernels/ops/attention/dsv4/` | `attn_metadata_kernels.py`, `sparse_prefill_kernels.py` |
 | `kernels/ops/kvcache/` | `dsa_index_k_cache.py` |
 | `kernels/ops/memory/` | `allocator.py`, `common.py` |
-| `kernels/ops/speculative/dspark/` | `dspark_accept.py`, `dspark_verify_window.py` |
+| `kernels/ops/speculative/dspark/` | `blockwise_rejection.py`, `dspark_accept.py`, `dspark_verify_window.py` |
 | `multimodal_gen/runtime/utils/` | `hf_diffusers_utils.py` |
 | `srt/` | `environ.py`, `runtime_context.py`, `server_args.py` |
 | `srt/arg_groups/` | `argparse_actions.py`, `attention_hook.py`, `deepseek_v4_hook.py`, `field_order.py`, `hicache_hook.py`, `kv_cache_hook.py`, `mega_moe_hook.py`, `model_hook.py`, `overrides.py`, `parallel_hook.py`, `pd_disaggregation_hook.py`, `pipeline.py`, `serving_hook.py`, `speculative_hook.py` |
