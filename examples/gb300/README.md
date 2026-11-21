@@ -59,7 +59,9 @@ evolving-infra serve --config examples/gb300/v41-flash-6p6d-ep4.yaml --hosts <no
 The router places requests by cache hit (`--symmetric-pd-p-select=cache-first`) and chooses
 the decode worker at arrival (`--pd-late-decode=off`): its cost function and late decode
 choice need workers without DP attention. Each worker's DP controller places a request on one
-of its DP ranks ([symmetric P/D, DP attention](../../evolving_infra/engine/decoupled_engine/srt/disaggregation/symmetric/README.md#dp-attention)).
+of its DP ranks ([symmetric P/D, DP attention](../../evolving_infra/engine/decoupled_engine/srt/disaggregation/symmetric/README.md#dp-attention))
+and sends control messages to every DP rank (`--enable-dp-attention-local-control-broadcast`),
+so a scheduler pass does not broadcast them over all of the worker's ranks.
 
 [`v41-flash-6p1d-ep24.yaml`](v41-flash-6p1d-ep24.yaml) runs DeepSeek's own layout on the same
 12 nodes: 6 prefill workers of one node and one decode worker over the other 6

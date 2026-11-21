@@ -237,6 +237,7 @@ def test_v41_6p6d_config_is_a_static_dp4_split(stack):
     assert "--dp-size" in p and "--enable-dp-attention" in d
     assert all("--enable-request-time-stats-logging" in argv and "--speculative-algorithm=DSPARK" in argv
                for argv in (p, d))
+    assert all("--enable-dp-attention-local-control-broadcast" in argv for argv in (p, d))
     with pytest.raises(SystemExit):
         stack(["--config", "examples/gb300/v41-flash-6p6d-ep4.yaml", "--planner"])
 

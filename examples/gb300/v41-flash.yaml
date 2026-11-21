@@ -22,6 +22,7 @@ engine_args:
   - --max-prefill-tokens=32768
   - --enable-eplb
   - --expert-balancedness-report-mode=server_log
+  - --enable-dp-attention-local-control-broadcast  # control messages to each DP rank, no per-pass broadcast
   - --dist-timeout=3600
   - --watchdog-timeout=3600
 engine_env:
