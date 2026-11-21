@@ -26,6 +26,7 @@ import torch
 from decoupled_engine.kernels.ops.moe.dsv4 import mega_moe_pre_dispatch
 from decoupled_engine.srt.environ import envs
 from decoupled_engine.srt.eplb.expert_distribution import (
+    get_draft_expert_distribution_recorder,
     get_global_expert_distribution_recorder,
 )
 from decoupled_engine.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
@@ -512,8 +513,13 @@ def _run_mega_routed(
     # without tokens of its own too, and no rank records what it sends: a pass
     # counts each (token, expert) pair once, where it arrives, however each rank
     # routed (in the buffer, outside it, or not at all). SM90's kernel does not
-    # count, and a recorder without a row records selections on every rank.
-    recorder = get_global_expert_distribution_recorder()
+    # count, and a recorder without a row records selections on every rank. A
+    # draft layer counts into the draft's own recorder.
+    recorder = (
+        get_draft_expert_distribution_recorder()
+        if moe.topk.is_draft
+        else get_global_expert_distribution_recorder()
+    )
     expert_counts = recorder.mega_moe_count_buffer() if _device_sm != 90 else None
     # Once the kernel counts, nothing else reads the gate's ids, so with an
     # active-slot store the gate writes the kernel's slot ids into the buffer.

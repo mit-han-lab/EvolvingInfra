@@ -22,7 +22,10 @@ import torch
 
 from decoupled_engine.kernels.ops.moe.mega_gate import bf16_mega_gate
 from decoupled_engine.srt.environ import envs
-from decoupled_engine.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from decoupled_engine.srt.eplb.expert_distribution import (
+    get_draft_expert_distribution_recorder,
+    get_global_expert_distribution_recorder,
+)
 from decoupled_engine.srt.layers.moe.topk import (
     TopKConfig,
     _post_process_topk_ids,
@@ -290,9 +293,12 @@ def run_mega_gate(
         padded_rows_masked=True,
     )
     if recorder_ids is not None:
-        get_global_expert_distribution_recorder().on_select_experts(
-            topk_ids=recorder_ids
+        recorder = (
+            get_draft_expert_distribution_recorder()
+            if moe.topk.is_draft
+            else get_global_expert_distribution_recorder()
         )
+        recorder.on_select_experts(topk_ids=recorder_ids)
     return MegaGateRouting(
         weights, ids, 1.0 if fused_in_topk else routed_scaling_factor, False
     )

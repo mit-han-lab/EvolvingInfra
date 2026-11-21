@@ -193,6 +193,7 @@ def test_the_gate_writes_slot_ids_when_the_kernel_counts(decode_group, kernel_co
         experts=experts, num_fused_shared_experts=0, n_shared_experts=1,
         mega_shared_l1_weights=None, mega_shared_l2_weights=None, is_hash=False,
         routed_scaling_factor_fused_in_topk=True, routed_scaling_factor=1.0,
+        topk=SimpleNamespace(is_draft=False),
     )
     row = torch.zeros(SLOTS, dtype=torch.int32)
     recorder = SimpleNamespace(

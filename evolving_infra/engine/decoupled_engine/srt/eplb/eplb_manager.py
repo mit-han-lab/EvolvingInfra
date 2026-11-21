@@ -18,12 +18,17 @@ from decoupled_engine.srt.eplb.active_replicas import (
     bucket_steps,
     build_active_map,
     describe_active_replicas,
+    resolve_num_extra_experts,
 )
-from decoupled_engine.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from decoupled_engine.srt.eplb.expert_distribution import (
+    get_draft_expert_distribution_recorder,
+    get_global_expert_distribution_recorder,
+)
 from decoupled_engine.srt.eplb.expert_location import (
     ExpertLocationMetadata,
     format_expert_location_layout,
     format_expert_location_layout_diff,
+    get_draft_expert_location_metadata,
     get_global_expert_location_metadata,
     num_extra_active_replicas,
     num_redundant_rows_per_rank,
@@ -183,6 +188,7 @@ class EPLBManager:
             else:
                 self._switch_active_replicas(logical_count)
                 msg = "[EPLBManager] rebalance end (active replicas switched)"
+            self._switch_draft_active_replicas()
             if enable_timing:
                 torch.get_device_module().synchronize()
                 msg += f" time={time.time() - time_start:.3f}s"
@@ -323,47 +329,39 @@ class EPLBManager:
             logger.debug("[EPLBManager] %d rows rewritten on this rank", rewritten)
 
     def _switch_active_replicas(self, logical_count: torch.Tensor) -> None:
-        """Choose the active replicas from the window's per-step counts
-        (``[steps, layers, logical]``, summed over ranks) and install them in
-        place. Rank 0 computes, every rank installs its broadcast, so all ranks
-        dispatch alike. No weight moves; with the Mega MoE active-slot store each
-        rank copies its new active rows into the slots on its own GPU."""
-        from decoupled_engine.srt.layers.moe.mega_moe import (
-            refresh_mega_moe_active_slots,
+        metadata = get_global_expert_location_metadata()
+        _install_active_replicas(
+            metadata,
+            logical_count,
+            num_extra_active_replicas(metadata.ep_size),
+            label="active replicas",
         )
 
-        metadata = get_global_expert_location_metadata()
-        active_map = torch.empty_like(metadata.logical_to_active_physical_map)
-        num_valid = torch.empty_like(metadata.logical_to_active_physical_map_num_valid)
-        if dist.get_rank() == 0:
-            # On the CPU (build_active_map): steps summed on the device first.
-            build_start = time.time()
-            counts = bucket_steps(logical_count)
-            new_map, new_num_valid = build_active_map(
-                metadata.physical_to_logical_map_cpu,
-                counts,
-                metadata.active_layout,
+    def _switch_draft_active_replicas(self) -> None:
+        """The draft MoE is a balancer group of its own, as DeepSeek's reference
+        engine groups its MoE layers by layout
+        (deepinfer/model_executor/models/deepseek.py@a679bb8): its active replicas
+        come from the draft's own statistics window, with as many extra replicas
+        as fill every rank's active slots (resolve_num_extra_experts). The target's
+        are untouched. A window with no counts keeps the current set."""
+        metadata = get_draft_expert_location_metadata()
+        recorder = get_draft_expert_distribution_recorder()
+        if metadata is None or not recorder.recording:
+            return
+        logical_count = recorder.dump_record(output_mode="object")["logical_count"]
+        if not bool(logical_count.any()):
+            logger.info("[EPLBManager] draft active set kept: no draft counts")
+            return
+        _install_active_replicas(
+            metadata,
+            logical_count,
+            resolve_num_extra_experts(
                 metadata.num_logical_experts,
-                num_extra_replicas=num_extra_active_replicas(metadata.ep_size),
-            )
-            active_map.copy_(new_map)
-            num_valid.copy_(new_num_valid)
-            build_secs = time.time() - build_start
-        dist.broadcast(active_map, src=0)
-        dist.broadcast(num_valid, src=0)
-        metadata.set_active_replicas(active_map, num_valid)
-        refresh_mega_moe_active_slots()
-        if dist.get_rank() == 0:
-            logger.info(
-                "[EPLBManager] active replicas: %s, built in %.3fs",
-                describe_active_replicas(
-                    active_map,
-                    num_valid,
-                    counts,
-                    metadata.active_layout,
-                ),
-                build_secs,
-            )
+                num_extra_active_replicas(metadata.ep_size),
+                metadata.ep_size,
+            ),
+            label="draft active set",
+        )
 
     def _compute_expert_location_metadata(
         self, logical_count, *, broadcast_over_world: bool
@@ -473,6 +471,64 @@ class EPLBManager:
                 get_global_expert_location_metadata(),
                 layer_ids=update_layer_ids,
             ),
+        )
+
+
+def _install_active_replicas(
+    metadata: ExpertLocationMetadata,
+    logical_count: torch.Tensor,
+    num_extra_replicas: int,
+    *,
+    label: str,
+) -> None:
+    """Choose the active replicas from the window's per-step counts
+    (``[steps, layers, logical]``, summed over ranks) and install them in
+    place. Rank 0 computes, every rank installs its broadcast, so all ranks
+    dispatch alike. No weight moves; with the Mega MoE active-slot store each
+    rank copies its new active rows into the slots on its own GPU."""
+    from decoupled_engine.srt.layers.moe.mega_moe import (
+        refresh_mega_moe_active_slots,
+    )
+
+    active_map = torch.empty_like(metadata.logical_to_active_physical_map)
+    num_valid = torch.empty_like(metadata.logical_to_active_physical_map_num_valid)
+    if dist.get_rank() == 0:
+        # On the CPU (build_active_map): steps summed on the device first.
+        build_start = time.time()
+        counts = bucket_steps(logical_count)
+        new_map, new_num_valid = build_active_map(
+            metadata.physical_to_logical_map_cpu,
+            counts,
+            metadata.active_layout,
+            metadata.num_logical_experts,
+            num_extra_replicas=num_extra_replicas,
+        )
+        active_map.copy_(new_map)
+        num_valid.copy_(new_num_valid)
+        build_secs = time.time() - build_start
+        previous = (
+            metadata.logical_to_active_physical_map.clone(),
+            metadata.logical_to_active_physical_map_num_valid.clone(),
+        )
+    dist.broadcast(active_map, src=0)
+    dist.broadcast(num_valid, src=0)
+    metadata.set_active_replicas(active_map, num_valid)
+    if metadata.active_layout.store:
+        # Copies every store's active rows; a group without a store (the DSpark
+        # draft over EP24) does not copy the target's again.
+        refresh_mega_moe_active_slots()
+    if dist.get_rank() == 0:
+        logger.info(
+            "[EPLBManager] %s: %s, built in %.3fs",
+            label,
+            describe_active_replicas(
+                active_map,
+                num_valid,
+                counts,
+                metadata.active_layout,
+                previous=previous,
+            ),
+            build_secs,
         )
 
 

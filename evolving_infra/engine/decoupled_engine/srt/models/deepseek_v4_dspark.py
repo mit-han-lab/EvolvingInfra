@@ -17,7 +17,10 @@ from decoupled_engine.srt.configs.deepseek_v4 import DeepSeekV4Config
 from decoupled_engine.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from decoupled_engine.srt.distributed.device_communicators.vocab_gather import make_vocab_gather
 from decoupled_engine.srt.environ import envs
-from decoupled_engine.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from decoupled_engine.srt.eplb.expert_distribution import (
+    get_draft_expert_distribution_recorder,
+    get_global_expert_distribution_recorder,
+)
 from decoupled_engine.srt.eplb.expert_location import init_draft_expert_location_metadata
 from decoupled_engine.srt.layers.attention.dsv4.unified_kv_gate import (
     is_unified_kv_triton,
@@ -959,13 +962,16 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         pre = None
         if _is_cuda:
             residual_batch.start(forward_batch)
-        # Draft stages do not have recorder layer indices.
+        # Draft stages have no layer index in the target's recorder; under EPLB
+        # their MoE records into the draft's own, by stage.
+        draft_recorder = get_draft_expert_distribution_recorder()
         with get_global_expert_distribution_recorder().disable_this_region():
-            for stage in self.stages:
-                if _is_cuda:
-                    x = stage(positions, x, forward_batch)
-                else:
-                    x, pre = stage(positions, x, forward_batch, pre)
+            for stage_id, stage in enumerate(self.stages):
+                with draft_recorder.with_current_layer(stage_id):
+                    if _is_cuda:
+                        x = stage(positions, x, forward_batch)
+                    else:
+                        x, pre = stage(positions, x, forward_batch, pre)
         if _is_cuda:
             x = residual_batch.read_output(
                 x, forward_batch, hc_boundary.FinalRead(), None

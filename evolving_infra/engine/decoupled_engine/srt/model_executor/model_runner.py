@@ -64,7 +64,9 @@ from decoupled_engine.srt.eplb.eplb_manager import EPLBManager
 from decoupled_engine.srt.eplb.expert_distribution import (
     ExpertDistributionMetrics,
     ExpertDistributionRecorder,
+    get_draft_expert_distribution_recorder,
     get_global_expert_distribution_recorder,
+    init_draft_expert_distribution_recorder,
     set_global_expert_distribution_recorder,
     should_advance_eplb_counter,
 )
@@ -731,6 +733,9 @@ class ModelRunner:
         self.sampler = create_sampler()
         self.load_model()
         prepare_moe_topk(model=self.model, model_config=self.model_config)
+        if self.is_draft_worker:
+            # The draft model has published its placement; its graphs come later.
+            init_draft_expert_distribution_recorder()
 
         self.maybe_init_dwdp()
 
@@ -1877,12 +1882,19 @@ class ModelRunner:
             if self.is_draft_worker
             else contextlib.nullcontext()
         )
+        # A draft's passes go to the draft's own recorder (a no-op one unless its
+        # MoE is an EPLB balancer group of its own).
+        pass_recorder = (
+            get_draft_expert_distribution_recorder()
+            if self.is_draft_worker
+            else recorder
+        )
 
         with (
             canary_ctx,
             step_span_ctx,
             record_ctx,
-            recorder.with_forward_pass(
+            pass_recorder.with_forward_pass(
                 self.forward_pass_id,
                 forward_batch,
             ) as recorder_outputs,

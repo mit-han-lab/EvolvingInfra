@@ -59,9 +59,13 @@ serves alone or in a larger group.
 | `SGLANG_EPLB_ACTIVE_EXTRA_REPLICAS` | Extra active replicas per rebalance. Default `-1`: one per EP rank. |
 | `SGLANG_OPT_DEEPGEMM_MEGA_MOE_ACTIVE_SLOTS` | `1`: under `active`, the DeepGEMM Mega MoE kernel addresses each rank's active slots instead of its resident rows on any group (a measurement switch). Default off: only where the resident rows exceed the kernel's 2048 experts per group or 512 per rank, such as 96 rows per GPU over EP24, which the kernel sees as 24 x 17 = 408 experts. Each rank then keeps an active-slot store, copies of its active rows (13 GB per GPU for DeepSeek-V4.1-Flash at EP24), filled before the KV cache is sized and refreshed on its own GPU at each switch of the active set. The resident rows never move, and any of them can be active. When the kernel counts the experts' loads (the `stat` recorder), the DeepGEMM gate writes the slots' ids directly; otherwise one gather per MoE layer turns the routed physical ids into them. |
 
-The DSpark draft MoE follows the same placement and dispatch. Under `active` the shared expert
-runs inside the Mega MoE kernel (`SGLANG_OPT_DEEPGEMM_MEGA_MOE_FUSE_SHARED_EXPERTS=1`, the
-default); `--enforce-shared-experts-fusion` is refused with an active-slot store.
+The DSpark draft MoE follows the same placement and dispatch. With `--enable-eplb` it is a
+balancer group of its own, as in DeepSeek's reference engine: it records its own expert
+statistics, and each rebalance also chooses the draft's active replicas, with as many extra
+replicas as give every GPU the same number of active experts (40 over EP24, 7 per GPU). Under
+`active` the shared expert runs inside the Mega MoE kernel
+(`SGLANG_OPT_DEEPGEMM_MEGA_MOE_FUSE_SHARED_EXPERTS=1`, the default);
+`--enforce-shared-experts-fusion` is refused with an active-slot store.
 
 ### DeepSeek-V4.1 Engram tables
 

@@ -821,9 +821,10 @@ def init_draft_expert_location_metadata(
 
     Under ``--ep-dispatch-algorithm active`` the draft holds its experts the way
     the target does: one node's placement (the experts in order, no replicas)
-    repeated on every node, dispatched to one active replica each. Without
-    statistics for the draft (its forwards are not recorded) the active set
-    stays the balanced start. Otherwise nothing is published."""
+    repeated on every node, dispatched to one active replica each, a balanced
+    start. With EPLB on, the draft is a balancer group of its own: it records its
+    own statistics and each rebalance chooses its active replicas. Otherwise
+    nothing is published."""
     if get_exec().moe.ep_dispatch_algorithm != "active" or num_placement_units() <= 1:
         set_draft_expert_location_metadata(None)
         return None
@@ -856,11 +857,16 @@ def init_draft_expert_location_metadata(
     if rank == 0:
         logger.info(
             "Draft MoE: %d layer(s), %d experts on every node, %d physical, %d per EP "
-            "rank, active dispatch without rebalancing",
+            "rank, active dispatch %s",
             num_layers,
             num_logical_experts,
             num_physical,
             num_physical // ep_size,
+            (
+                "rebalanced by EPLB as its own group"
+                if get_exec().moe.enable_eplb
+                else "without rebalancing"
+            ),
         )
     return metadata
 

@@ -145,14 +145,20 @@ class ExpertDistributionRecorder(ABC):
     def init_new(
         expert_location_metadata: ExpertLocationMetadata,
         rank: int,
+        *,
+        report_balancedness: bool = True,
     ):
+        """``report_balancedness``: whether --expert-balancedness-report-mode
+        reports this recorder's passes (and starts it recording)."""
         if get_exec().moe.expert_distribution_recorder_mode is not None:
             assert expert_location_metadata is not None, (
                 "ExpertLocationMetadata is required for expert distribution recording. One possible"
             )
             "reason is that you are using a model that does not support expert distribution"
             "recording. Try setting `get_model_config_for_expert_location` in your model."
-            return _ExpertDistributionRecorderReal(expert_location_metadata, rank)
+            return _ExpertDistributionRecorderReal(
+                expert_location_metadata, rank, report_balancedness=report_balancedness
+            )
         else:
             return _ExpertDistributionRecorderNoop()
 
@@ -226,6 +232,8 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
         self,
         expert_location_metadata: ExpertLocationMetadata,
         rank: int,
+        *,
+        report_balancedness: bool = True,
     ):
         self._expert_location_metadata = expert_location_metadata
 
@@ -235,13 +243,15 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
         self._current_forward_pass_id = Withable()
         self._current_layer_idx = Withable()
         self._current_debug_name = Withable()
-        self._accumulator = _Accumulator.init_new(expert_location_metadata, rank)
+        self._accumulator = _Accumulator.init_new(
+            expert_location_metadata, rank, report_balancedness=report_balancedness
+        )
         self._single_pass_gatherers = {
             k: _SinglePassGatherer.init_new(expert_location_metadata, rank)
             for k in self._accumulator.get_single_pass_gatherer_keys()
         }
 
-        if reports_expert_balancedness():
+        if report_balancedness and reports_expert_balancedness():
             logger.info(
                 "ExpertDistributionRecorder auto start record since "
                 f"expert_balancedness_report_mode={get_exec().moe.expert_balancedness_report_mode}"
@@ -421,6 +431,45 @@ def set_global_expert_distribution_recorder(value):
     from decoupled_engine.srt.runtime_context import get_resources
 
     get_resources().expert_distribution_recorder = value
+
+
+_NOOP_RECORDER = _ExpertDistributionRecorderNoop()
+
+
+def get_draft_expert_distribution_recorder() -> ExpertDistributionRecorder:
+    """The draft MoE's own recorder (init_draft_expert_distribution_recorder), or
+    a no-op one. Draft MoE layers record into it, under the draft's layer ids;
+    the target's recorder stays off during draft forwards."""
+    from decoupled_engine.srt.runtime_context import get_resources
+
+    recorder = get_resources().draft_expert_distribution_recorder
+    return _NOOP_RECORDER if recorder is None else recorder
+
+
+def init_draft_expert_distribution_recorder() -> Optional[ExpertDistributionRecorder]:
+    """Publish the draft MoE's recorder, before the draft's forwards are captured.
+
+    With EPLB on, a draft MoE that has its own placement
+    (get_draft_expert_location_metadata) is its own balancer group, as DeepSeek's
+    reference engine groups its MoE layers by layout
+    (deepinfer/model_executor/models/deepseek.py@a679bb8): it keeps its own
+    statistics window, from which EPLB chooses the draft's active replicas.
+    --expert-balancedness-report-mode does not report the draft's passes.
+    Otherwise draft forwards record nothing."""
+    from decoupled_engine.srt.eplb.expert_location import (
+        get_draft_expert_location_metadata,
+    )
+    from decoupled_engine.srt.runtime_context import get_parallel, get_resources
+
+    metadata = get_draft_expert_location_metadata()
+    recorder = None
+    if metadata is not None and get_exec().moe.enable_eplb:
+        recorder = ExpertDistributionRecorder.init_new(
+            metadata, rank=get_parallel().moe_ep_rank, report_balancedness=False
+        )
+        recorder.start_record()
+    get_resources().draft_expert_distribution_recorder = recorder
+    return recorder
 
 
 # --------------------------------------- SinglePassGatherer -----------------------------------------
@@ -819,8 +868,12 @@ class _Accumulator(ABC):
     def init_new(
         expert_location_metadata: ExpertLocationMetadata,
         rank: int,
+        *,
+        report_balancedness: bool = True,
     ) -> _Accumulator:
-        return _Accumulator.get_class()(expert_location_metadata, rank)
+        return _Accumulator.get_class()(
+            expert_location_metadata, rank, report_balancedness=report_balancedness
+        )
 
     @staticmethod
     def get_class() -> Type[_Accumulator]:
@@ -862,10 +915,10 @@ class _Accumulator(ABC):
 
 
 class _UtilizationRateAccumulatorMixin(_Accumulator):
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, report_balancedness: bool = True, **kwargs):
         super().__init__(*args, **kwargs)
 
-        self._enable = reports_expert_balancedness()
+        self._enable = report_balancedness and reports_expert_balancedness()
 
         if self._enable:
             self.window_sizes = EPLB_BALANCEDNESS_WINDOW_SIZES

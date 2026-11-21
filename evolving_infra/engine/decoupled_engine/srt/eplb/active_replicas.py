@@ -1,5 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The evolving-infra Authors
 # SPDX-License-Identifier: Apache-2.0
+# resolve_num_extra_experts is adapted from DeepInfer
+# deepinfer/model_executor/eplb/__init__.py@a679bb8 (Apache License 2.0).
 """Single-active-replica dispatch (``--ep-dispatch-algorithm active``).
 
 Every logical expert dispatches only to its *active* replicas. All ranks hold
@@ -111,6 +113,17 @@ def resolve_active_layout(
         slots_per_rank=min(slots, rows) if store else slots,
         store=store,
     )
+
+
+def resolve_num_extra_experts(
+    num_logical_experts: int, min_num_extra_experts: int, ep_size: int
+) -> int:
+    """At least ``min_num_extra_experts`` extra replicas, and as many more as make
+    the active experts a multiple of ``ep_size``, so every rank fills its
+    ``slots_per_rank``: 40 for the DSpark draft's 128 experts over EP24 (7 per
+    rank), 24 for DeepSeek-V4.1-Flash's 384."""
+    padding = -(num_logical_experts + min_num_extra_experts) % ep_size
+    return min_num_extra_experts + padding
 
 
 def assign_active_slots(active_map: torch.Tensor, layout: ActiveLayout) -> torch.Tensor:
@@ -394,29 +407,47 @@ def build_active_map(
     )
 
 
+def _rank_load_balance(
+    active_map: torch.Tensor, num_valid: torch.Tensor, tokens: torch.Tensor, layout: ActiveLayout
+) -> float:
+    """Rank load max/mean of ``tokens`` (``[layers, logical]``) over the active
+    replicas, an expert's tokens split evenly over them; mean over layers."""
+    num_layers = active_map.shape[0]
+    valid = active_map >= 0
+    ranks = torch.where(valid, active_map.long() // layout.rows_per_rank, 0)
+    replica_load = (tokens / num_valid.clamp(min=1)).unsqueeze(-1).expand_as(ranks) * valid
+    rank_load = torch.zeros((num_layers, layout.ep_size), device=active_map.device)
+    rank_load.scatter_add_(1, ranks.flatten(1), replica_load.flatten(1))
+    return float((rank_load.max(-1).values / rank_load.mean(-1).clamp(min=1e-6)).mean())
+
+
 def describe_active_replicas(
     active_map: torch.Tensor,
     num_valid: torch.Tensor,
     tokens_per_expert: torch.Tensor,
     layout: ActiveLayout,
+    previous: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> str:
     """One log line: active experts per rank, extra replicas, and the rank load
-    max/mean of the statistics window (summed over its steps, mean over layers)."""
+    max/mean of the statistics window (summed over its steps, mean over layers),
+    also under the ``previous`` (active map, num_valid) when given."""
     num_layers = active_map.shape[0]
     valid = active_map >= 0
     ranks = torch.where(valid, active_map.long() // layout.rows_per_rank, 0)
     per_rank = torch.zeros((num_layers, layout.ep_size), dtype=torch.int64, device=active_map.device)
     per_rank.scatter_add_(1, ranks.flatten(1), valid.flatten(1).long())
     tokens = tokens_per_expert.to(device=active_map.device, dtype=torch.float32).sum(0)
-    replica_load = (tokens / num_valid.clamp(min=1)).unsqueeze(-1).expand_as(ranks) * valid
-    rank_load = torch.zeros((num_layers, layout.ep_size), device=active_map.device)
-    rank_load.scatter_add_(1, ranks.flatten(1), replica_load.flatten(1))
-    balance = (rank_load.max(-1).values / rank_load.mean(-1).clamp(min=1e-6)).mean()
+    balance = _rank_load_balance(active_map, num_valid, tokens, layout)
     extra = int(num_valid.sum()) - num_valid.numel()
     kernel = f"{layout.slots_per_rank} active slots" if layout.store else "all rows"
+    before = (
+        ""
+        if previous is None
+        else f" (before {_rank_load_balance(*previous, tokens, layout):.3f})"
+    )
     return (
         f"experts/rank {int(per_rank.min())}-{int(per_rank.max())} "
         f"of {layout.rows_per_rank} rows (kernel: {kernel}), "
         f"extra replicas {extra / num_layers:.1f}/layer, "
-        f"rank load max/mean {float(balance):.3f}"
+        f"rank load max/mean {balance:.3f}{before}"
     )

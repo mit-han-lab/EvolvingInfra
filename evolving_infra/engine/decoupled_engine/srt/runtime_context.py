@@ -648,6 +648,8 @@ class Resources(_FlagGroupBase):
     # The draft MoE's own placement under --ep-dispatch-algorithm active, indexed
     # by draft layer id (separate: draft layer ids overlap the target's).
     draft_expert_location_metadata: Any = None
+    # The draft MoE's own expert statistics under EPLB, over that placement.
+    draft_expert_distribution_recorder: Any = None
     # LPLB: layer_id -> solver.
     lplb_solvers: dict = msgspec.field(default_factory=dict)
     # Named side streams (see RuntimeContext.get_stream): name -> stream.

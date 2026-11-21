@@ -139,9 +139,10 @@ def test_balancedness_is_reduced_once_per_report_interval(megamoe_recorder):
         assert m.gpu_physical_count_sum.tolist() == [2 * ((first + i) % 4 + 1) for i in range(3)]
 
 
-def _moe(recorder=None):
-    """A Mega MoE layer; routed outside the buffer, it selects experts 0 and 5 for its
-    first token and 6 and 9 for its second, recorded as select_experts records them."""
+def _moe(recorder=None, is_draft=False):
+    """A Mega MoE layer (a DSpark draft layer if `is_draft`); routed outside the buffer,
+    it selects experts 0 and 5 for its first token and 6 and 9 for its second, recorded
+    as select_experts records them."""
 
     def gate(hidden_states, forward_batch=None):
         return torch.zeros(hidden_states.shape[0], LOGICAL)
@@ -151,6 +152,7 @@ def _moe(recorder=None):
         recorder.on_select_experts(topk_ids=ids)
         return SimpleNamespace(topk_ids=ids, topk_weights=torch.ones(ids.shape))
 
+    topk.is_draft = is_draft
     return SimpleNamespace(
         config=SimpleNamespace(hidden_size=8, moe_intermediate_size=8, num_experts_per_tok=3),
         experts=SimpleNamespace(
@@ -216,8 +218,11 @@ def test_every_rank_counts_what_its_experts_receive_however_it_routed(megamoe_re
     assert torch.equal(physical, expected)
 
 
+@pytest.mark.parametrize("is_draft", [False, True])
 @pytest.mark.parametrize("kernel_counts", [True, False])
-def test_a_gate_routed_layer_records_through_the_kernel(kernel_counts):
+def test_a_gate_routed_layer_records_through_the_kernel(kernel_counts, is_draft):
+    """A draft MoE layer records into the draft's own recorder, a target layer into
+    the global one."""
     buf = SimpleNamespace(topk_idx=torch.arange(12).view(4, 3))
     row = torch.zeros(LOCAL, dtype=torch.int32)
     recorder = SimpleNamespace(
@@ -226,6 +231,7 @@ def test_a_gate_routed_layer_records_through_the_kernel(kernel_counts):
         selected=[],
     )
     recorder.on_select_experts = lambda topk_ids: recorder.selected.append(topk_ids.clone())
+    other = SimpleNamespace()  # the other group's recorder: never called
     calls = []
     with patch.dict(sys.modules, {"deep_gemm": SimpleNamespace()}), patch.multiple(
         mega_moe,
@@ -235,10 +241,13 @@ def test_a_gate_routed_layer_records_through_the_kernel(kernel_counts):
         run_mega_gate=lambda *args, **kwargs: MegaGateRouting(None, None, 1.0, True),
         _mega_moe_mma_type=lambda experts: "fp8xfp4",
         _mega_moe_max_num_sms=lambda: None,
-        get_global_expert_distribution_recorder=lambda: recorder,
+        get_global_expert_distribution_recorder=lambda: other if is_draft else recorder,
+        get_draft_expert_distribution_recorder=lambda: recorder if is_draft else other,
         run_mega_routed_experts=lambda *args, **kwargs: calls.append(kwargs),
     ):
-        mega_moe._run_mega_routed(_moe(recorder), torch.zeros(4, 8), object(), None, 4)
+        mega_moe._run_mega_routed(
+            _moe(recorder, is_draft), torch.zeros(4, 8), object(), None, 4
+        )
     (kwargs,) = calls
     assert kwargs["routing_in_buffer"]
     if kernel_counts:
