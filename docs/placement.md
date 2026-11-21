@@ -26,9 +26,17 @@ them.
 Only workers with a prefill weight above 0 are candidates.
 
 **`cache-first`** (the default without a KV directory). Take the worker with the longest
-cached prefix, unless the workers' active prefill counts are badly imbalanced, in which case take
-the least-loaded one. Below a hit ratio of `--symmetric-pd-cache-threshold` (0.5), take the
-least-loaded worker.
+cached prefix. Below a hit ratio of `--symmetric-pd-cache-threshold` (0.5), take the least-loaded
+worker. `--symmetric-pd-affinity-bound` sets when a cached prompt leaves the worker that holds it:
+- `holder` (the `paper` preset's): never. A moved prompt computes its uncached part again, and
+  that work delays everything queued behind it.
+- `work`: only for a worker with spare capacity for the prompt. That worker's queued uncached
+  tokens are at most the prompt's uncached tokens there, and it finishes the prompt before the
+  holder's queue reaches it.
+- `requests`: whenever the workers' active prefill counts are badly imbalanced
+  (`--symmetric-pd-balance-abs-reqs`, `--symmetric-pd-balance-rel`), the least-loaded worker.
+
+A DP-attention worker's DP controller never moves a cached prompt off the ranks that hold it.
 
 **`cost-function`** (the default with a KV directory and servicers). The placement cost
 function estimates, in tokens of prefill work, when the request would finish on each candidate

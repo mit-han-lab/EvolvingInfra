@@ -58,6 +58,16 @@
 //! 3. else the least-loaded worker.
 //!
 //! "Least-loaded" = min `(active_prefill_reqs, backlog_uncached_tokens, id)`.
+//!
+//! [`AffinityBound::Holder`] (the `paper` preset's) and [`AffinityBound::Work`] replace
+//! step 1: request counts never move a prompt from the worker that holds it. Under `Holder`
+//! a prompt with a hit above `cache_threshold` never leaves its holder. Under `Work` it
+//! leaves only for a worker with spare capacity for it: that worker's uncached backlog is at
+//! most the prompt's uncached tokens there, and it finishes the prompt before the holder's
+//! backlog reaches it. A moved prompt computes its uncached part again, and that work
+//! delays everything queued behind it. On a 6P6D replay of 2,048 sessions the fast path
+//! moved 23% of the prompts and prefix reuse fell to 76% of an ideal 96%; with the DP
+//! ranks' own spare-capacity move, moved turns cached 38% of their prompts.
 //! The D-leg is then chosen by the score restricted to that P
 //! ([`DSelect::Score`]) or by round robin over the decode-capable workers
 //! ([`DSelect::RoundRobin`], `transfer_seed % n` - the runtime mints the seed
@@ -419,6 +429,25 @@ pub enum PSelect {
     CostFunction,
 }
 
+/// When `PSelect::CacheFirst` lets a cached prompt leave the worker that holds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AffinityBound {
+    /// `cache_aware_zmq`: whenever the workers' in-flight P-legs are imbalanced
+    /// (`balance_abs_reqs`, `balance_rel`), every request takes the least-loaded worker.
+    #[default]
+    Requests,
+    /// Only to a worker with spare capacity for the prompt: its uncached backlog is at
+    /// most the prompt's uncached tokens there, and it finishes the prompt before the
+    /// holder's backlog reaches it ([`P_REASON_SPARE`]). A prompt with no hit above
+    /// `cache_threshold` takes the least-loaded worker; request counts never move one.
+    Work,
+    /// Never: a prompt with a hit above `cache_threshold` stays on the least loaded of its
+    /// best holders, whatever the loads. A prompt below the threshold takes the
+    /// least-loaded worker.
+    Holder,
+}
+
 /// How the D-leg is chosen once the P-leg is fixed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -458,6 +487,10 @@ pub struct PlacementConfig {
     /// ... and `max > min * balance_rel` (`--balance-rel-threshold`, 1.1).
     #[serde(default = "default_balance_rel")]
     pub balance_rel: f64,
+    /// `cache_first`: when a cached prompt leaves its holder (the imbalance fast path
+    /// above, or spare capacity only).
+    #[serde(default)]
+    pub affinity_bound: AffinityBound,
     /// Tokens of backlog that count as one unit of `backlog(p)`.
     #[serde(default = "default_backlog_norm_tokens")]
     pub backlog_norm_tokens: u64,
@@ -574,6 +607,7 @@ impl Default for PlacementConfig {
             cache_threshold: default_cache_threshold(),
             balance_abs_reqs: default_balance_abs_reqs(),
             balance_rel: default_balance_rel(),
+            affinity_bound: AffinityBound::default(),
             backlog_norm_tokens: default_backlog_norm_tokens(),
             xfer_norm_tokens: default_xfer_norm_tokens(),
             xfer_fixed_cost: default_xfer_fixed_cost(),
@@ -662,6 +696,8 @@ pub const P_REASON_MIN_LOAD: f64 = 3.0;
 pub const P_REASON_REPLAY: f64 = 4.0;
 /// P-leg reserved by the runtime's placement cost function ([`PSelect::CostFunction`]).
 pub const P_REASON_COST_FUNCTION: f64 = 6.0;
+/// A cached prompt moved to a worker with spare capacity for it ([`AffinityBound::Work`]).
+pub const P_REASON_SPARE: f64 = 7.0;
 pub const D_SELECT_SCORE: f64 = 0.0;
 pub const D_SELECT_ROUND_ROBIN: f64 = 1.0;
 /// D-leg pinned by `PlacementRequest::pin` (decision replay).
@@ -678,8 +714,8 @@ pub const D_SELECT_MIN_LOAD: f64 = 5.0;
 /// `code`: numeric `TERM_P_REASON` value, cast to an integer for lookup.
 ///
 /// # Outputs
-/// A static label (`score`, `cache`, `imbalance`, `min_load`, `replay` or `cost_function`),
-/// or `unknown`.
+/// A static label (`score`, `cache`, `imbalance`, `min_load`, `replay`, `cost_function` or
+/// `spare`), or `unknown`.
 pub fn p_reason_name(code: f64) -> &'static str {
     match code as i64 {
         0 => "score",
@@ -688,6 +724,7 @@ pub fn p_reason_name(code: f64) -> &'static str {
         3 => "min_load",
         4 => "replay",
         6 => "cost_function",
+        7 => "spare",
         _ => "unknown",
     }
 }
@@ -744,11 +781,13 @@ impl<'a> Candidate<'a> {
 
 /// `cache_aware_zmq` prefill selection over the prefill-capable pool
 /// (non-empty). Returns the worker and the `P_REASON_*` code.
-/// Apply imbalance protection, cache affinity, then deterministic least-load selection.
+/// Apply imbalance protection (or the work bound), cache affinity, then deterministic
+/// least-load selection.
 ///
 /// # Inputs
 /// `pool`: nonempty eligible P candidates with precomputed hits/loads; `cfg`: absolute/relative
-/// imbalance and strict cache-hit thresholds.
+/// imbalance, strict cache-hit thresholds and the affinity bound; `prompt_len`: the prompt's
+/// tokens.
 ///
 /// # Outputs
 /// The selected borrowed candidate and numeric P reason. No state changes; an empty pool
@@ -756,6 +795,7 @@ impl<'a> Candidate<'a> {
 fn select_p_cache_first<'a, 'c>(
     pool: &[&'c Candidate<'a>],
     cfg: &PlacementConfig,
+    prompt_len: u64,
 ) -> (&'c Candidate<'a>, f64) {
     let min_load = |cands: &[&'c Candidate<'a>]| -> &'c Candidate<'a> {
         cands
@@ -764,6 +804,9 @@ fn select_p_cache_first<'a, 'c>(
             .min_by_key(|c| c.load_key())
             .expect("non-empty pool")
     };
+    if cfg.affinity_bound != AffinityBound::Requests {
+        return select_p_work_bound(pool, cfg, prompt_len, &min_load);
+    }
     let (min_l, max_l) = pool.iter().fold((u64::MAX, 0u64), |(mn, mx), c| {
         (mn.min(c.active_reqs), mx.max(c.active_reqs))
     });
@@ -783,6 +826,66 @@ fn select_p_cache_first<'a, 'c>(
         return (min_load(&matched), P_REASON_CACHE);
     }
     (min_load(pool), P_REASON_MIN_LOAD)
+}
+
+/// [`AffinityBound::Work`] and [`AffinityBound::Holder`]: a prompt whose best hit exceeds
+/// `cache_threshold` stays on the least-loaded of its best holders. Under `Work` it leaves
+/// them for another worker with spare capacity for it: that worker's uncached backlog is at
+/// most the prompt's uncached tokens there, and it finishes the prompt before the holder's
+/// backlog reaches it. A moved prompt computes its whole uncached part again, work that
+/// delays everything queued behind it. Under `Holder` it never leaves.
+///
+/// # Inputs
+/// `pool`: nonempty eligible P candidates; `cfg`: the cache-hit threshold and the bound;
+/// `prompt_len`: the prompt's tokens; `min_load`: the cache-first least-load choice.
+///
+/// # Outputs
+/// The selected candidate and `P_REASON_CACHE`, `P_REASON_SPARE` or `P_REASON_MIN_LOAD`.
+fn select_p_work_bound<'a, 'c>(
+    pool: &[&'c Candidate<'a>],
+    cfg: &PlacementConfig,
+    prompt_len: u64,
+    min_load: impl Fn(&[&'c Candidate<'a>]) -> &'c Candidate<'a>,
+) -> (&'c Candidate<'a>, f64) {
+    let best_hit = pool.iter().map(|c| c.hit_tokens).fold(0.0_f64, f64::max);
+    let best_gain = pool.iter().map(|c| c.reuse_gain).fold(0.0_f64, f64::max);
+    if !(best_hit > 0.0 && best_gain > cfg.cache_threshold) {
+        return (min_load(pool), P_REASON_MIN_LOAD);
+    }
+    let matched: Vec<&'c Candidate<'a>> = pool
+        .iter()
+        .copied()
+        .filter(|c| c.hit_tokens == best_hit)
+        .collect();
+    let holder = min_load(&matched);
+    if cfg.affinity_bound == AffinityBound::Holder {
+        return (holder, P_REASON_CACHE);
+    }
+    // The worker that would finish this prompt first away from its holder.
+    let spare = pool
+        .iter()
+        .copied()
+        .filter(|c| c.id != holder.id)
+        .min_by_key(|c| (finish_tokens(c, prompt_len), c.id))
+        .filter(|c| {
+            c.backlog_tokens <= uncached_tokens(c, prompt_len)
+                && finish_tokens(c, prompt_len) <= holder.backlog_tokens
+        });
+    match spare {
+        Some(c) => (c, P_REASON_SPARE),
+        None => (holder, P_REASON_CACHE),
+    }
+}
+
+/// The prompt's tokens that `c` would compute: the prompt minus `c`'s usable hit.
+fn uncached_tokens(c: &Candidate<'_>, prompt_len: u64) -> u64 {
+    prompt_len.saturating_sub(c.hit_tokens as u64)
+}
+
+/// `c`'s uncached backlog plus the prompt's uncached tokens there: when `c` would finish it.
+fn finish_tokens(c: &Candidate<'_>, prompt_len: u64) -> u64 {
+    c.backlog_tokens
+        .saturating_add(uncached_tokens(c, prompt_len))
 }
 
 /// Round robin over the decode-capable pool by `seed % n`; under
@@ -961,7 +1064,7 @@ pub fn place_with_cost<C: CostModel + ?Sized>(
         (Some((p, _)), _) => (Some(p), P_REASON_REPLAY),
         (None, PSelect::Score) => (None, P_REASON_SCORE),
         (None, PSelect::CacheFirst) => {
-            let (p, reason) = select_p_cache_first(&p_pool, cfg);
+            let (p, reason) = select_p_cache_first(&p_pool, cfg, req.prompt_len);
             (Some(p), reason)
         }
         // The runtime reserved this P in its cost ledger and left it as the
@@ -1703,6 +1806,81 @@ mod tests {
         let loads = static_loads([95, 100, 100, 100], [0, 0, 0, 0]);
         let pl = place(&req(4096), &hits, &loads, &weights, &cfg).unwrap();
         assert_eq!(pl.p_leg, "p1");
+    }
+
+    #[test]
+    /// Check the work bound keeps a cached prompt on its busy holder however uneven the
+    /// in-flight counts, and moves it only to a worker with spare capacity for it.
+    ///
+    /// # Inputs
+    /// No arguments; the cold-start shape of a 2,048-session replay, then a worker that runs
+    /// out of work, one that does not, and a prompt below the cache threshold.
+    ///
+    /// # Outputs
+    /// No return value; the test asserts this contract and panics on a mismatch.
+    fn work_bound_moves_a_cached_prompt_only_to_spare_capacity() {
+        let (weights, mut cfg) = static_4_plus_4();
+        cfg.affinity_bound = AffinityBound::Work;
+        let mut hits = IndexerHits::new();
+        hits.insert(
+            "p1",
+            HitTokens {
+                gpu: 130_048,
+                host: 0,
+            },
+        );
+        // Every worker holds millions of uncached tokens; p1 has 70 more P-legs in flight.
+        let busy = static_loads([10, 80, 12, 15], [5_000_000, 6_300_000, 5_200_000, 5_500_000]);
+        let pl = place(&req(134_144), &hits, &busy, &weights, &cfg).unwrap();
+        assert_eq!(pl.p_leg, "p1");
+        assert_eq!(pl.term(TERM_P_REASON), Some(P_REASON_CACHE));
+        // p0 runs out of work: it computes the whole prompt before p1's queue reaches it.
+        let idle = static_loads([0, 80, 12, 15], [0, 6_300_000, 5_200_000, 5_500_000]);
+        let pl = place(&req(134_144), &hits, &idle, &weights, &cfg).unwrap();
+        assert_eq!(pl.p_leg, "p0");
+        assert_eq!(pl.term(TERM_P_REASON), Some(P_REASON_SPARE));
+        // p0's queue is longer than the prompt it would compute: the prompt stays.
+        let light = static_loads([5, 80, 12, 15], [200_000, 6_300_000, 5_200_000, 5_500_000]);
+        let pl = place(&req(134_144), &hits, &light, &weights, &cfg).unwrap();
+        assert_eq!(pl.p_leg, "p1");
+        assert_eq!(pl.term(TERM_P_REASON), Some(P_REASON_CACHE));
+        // Below the cache threshold the least-loaded worker takes the prompt.
+        let mut cold = IndexerHits::new();
+        cold.insert("p1", HitTokens { gpu: 4096, host: 0 });
+        let pl = place(&req(134_144), &cold, &light, &weights, &cfg).unwrap();
+        assert_eq!(pl.p_leg, "p0");
+        assert_eq!(pl.term(TERM_P_REASON), Some(P_REASON_MIN_LOAD));
+    }
+
+    #[test]
+    /// Check the holder bound keeps a cached prompt on its holder even when another worker
+    /// is idle, and still places a prompt below the cache threshold by load.
+    ///
+    /// # Inputs
+    /// No arguments; the idle-worker shape of the work-bound test, then a cold prompt.
+    ///
+    /// # Outputs
+    /// No return value; the test asserts this contract and panics on a mismatch.
+    fn holder_bound_keeps_a_cached_prompt_while_another_worker_is_idle() {
+        let (weights, mut cfg) = static_4_plus_4();
+        cfg.affinity_bound = AffinityBound::Holder;
+        let mut hits = IndexerHits::new();
+        hits.insert(
+            "p1",
+            HitTokens {
+                gpu: 130_048,
+                host: 0,
+            },
+        );
+        let idle = static_loads([0, 80, 12, 15], [0, 6_300_000, 5_200_000, 5_500_000]);
+        let pl = place(&req(134_144), &hits, &idle, &weights, &cfg).unwrap();
+        assert_eq!(pl.p_leg, "p1");
+        assert_eq!(pl.term(TERM_P_REASON), Some(P_REASON_CACHE));
+        let mut cold = IndexerHits::new();
+        cold.insert("p1", HitTokens { gpu: 4096, host: 0 });
+        let pl = place(&req(134_144), &cold, &idle, &weights, &cfg).unwrap();
+        assert_eq!(pl.p_leg, "p0");
+        assert_eq!(pl.term(TERM_P_REASON), Some(P_REASON_MIN_LOAD));
     }
 
     #[test]

@@ -17,8 +17,8 @@ use crate::config::{
     KvIndexerEndpointConfig, LogFormat, ModelConfig, ObservabilityConfig, PdDecisionReplayConfig,
     PdDecodePolicy, PdDecodeTokensConfig, PolicyKind, ProxyConfig, ServerConfig,
     StaticUrlsDiscoveryConfig, StickyConfig, SymmetricPdConfig, SymmetricPdCostFunctionConfig,
-    SymmetricPdDSelect, SymmetricPdImportCachePolicy, SymmetricPdPSelect, SymmetricPdPreset,
-    SymmetricPdWorkerSpec, SYMMETRIC_PD_MAX_QUEUE_WAIT_MS_CAP,
+    SymmetricPdAffinityBound, SymmetricPdDSelect, SymmetricPdImportCachePolicy, SymmetricPdPSelect,
+    SymmetricPdPreset, SymmetricPdWorkerSpec, SYMMETRIC_PD_MAX_QUEUE_WAIT_MS_CAP,
 };
 
 const DEFAULT_KV_INDEXER_QUERY_TIMEOUT_MS: u64 = 100;
@@ -516,6 +516,13 @@ pub struct Cli {
     /// (default 1.1, like `--balance-rel-threshold`).
     #[arg(long)]
     pub symmetric_pd_balance_rel: Option<f64>,
+    /// `cache-first`: when a cached prompt may leave the worker that holds it.
+    /// `requests` (default): the imbalance fast path above. `work`: only to a worker
+    /// with spare capacity for the prompt, whose uncached backlog is at most the prompt's
+    /// uncached tokens there and which finishes the prompt before the holder's backlog
+    /// reaches it. `holder`: never. The `paper` preset sets `holder`.
+    #[arg(long, value_enum)]
+    pub symmetric_pd_affinity_bound: Option<SymmetricPdAffinityBound>,
     /// Worth of a host-tier (CPU) indexer hit relative to a GPU-tier hit in
     /// `reuse_gain` (default 1.0). 0 counts the GPU tier only; a value below 1
     /// lets a host-resident prefix compete with, but not outrank, a
@@ -959,6 +966,10 @@ impl Cli {
         self.symmetric_pd_force_split = true;
         self.symmetric_pd_d_select
             .get_or_insert(SymmetricPdDSelect::RoundRobin);
+        // Cache-first P selection (no servicers, or DP-attention workers): no load moves a
+        // cached prompt off its holder, which has the only copy of its prefix.
+        self.symmetric_pd_affinity_bound
+            .get_or_insert(SymmetricPdAffinityBound::Holder);
         self.symmetric_pd_load_poll_ms.get_or_insert(100);
         if self.pd_late_decode.is_none() && self.symmetric_pd_decision_replay.is_none() {
             self.pd_late_decode = Some(LateDecodeMode::Choose);
@@ -1892,6 +1903,9 @@ impl Cli {
             }
             placement.balance_rel = v;
         }
+        if let Some(v) = self.symmetric_pd_affinity_bound {
+            placement.affinity_bound = v.into();
+        }
         if let Some(v) = self.symmetric_pd_host_hit_factor {
             if !v.is_finite() || !(0.0..=1.0).contains(&v) {
                 return Err(anyhow!("--symmetric-pd-host-hit-factor must be in 0..=1"));
@@ -2280,6 +2294,7 @@ mod tests {
             "CacheFirst",
             "no KV directory"
         );
+        assert_eq!(format!("{:?}", spd.placement.affinity_bound), "Holder");
         assert!(spd.cost_function.is_none());
         let late = &c.proxy.late_decode;
         assert_eq!(late.mode, LateDecodeMode::Choose);
@@ -2350,6 +2365,79 @@ mod tests {
         let spd = c.model.symmetric_pd.as_ref().unwrap();
         assert!(!spd.kv_session_retention && !spd.pull_hint);
         assert_eq!(c.proxy.late_decode.mode, LateDecodeMode::Off);
+        assert_eq!(format!("{:?}", spd.placement.affinity_bound), "Requests");
+    }
+
+    /// The `paper` preset with `--symmetric-pd-p-select cache-first`, as DP-attention
+    /// workers run it, keeps a cached prompt on its holder at a replay's cold start: every
+    /// prefill worker holds millions of uncached tokens, and the holder 70 more P-legs in
+    /// flight than another (6P6D DeepSeek-V4.1-Flash at 2,048 sessions moved 23% of the
+    /// prompts there and lost a fifth of its prefix reuse).
+    #[test]
+    fn paper_cache_first_keeps_a_cached_prompt_on_its_busy_holder() {
+        use crate::scheduler::placement::{
+            place, HitTokens, IndexerHits, PlacementRequest, RoleWeight, RoleWeights, WorkerLoad,
+            WorkerLoads,
+        };
+        let (holder, other, decode) = (
+            "http://10.0.0.1:30000",
+            "http://10.0.0.2:30000",
+            "http://10.0.0.3:30000",
+        );
+        let c = into_config_owned(with_model(&[
+            "--policy",
+            "symmetric_pd",
+            "--symmetric-pd-worker",
+            "http://10.0.0.1:30000,8998,1,0",
+            "--symmetric-pd-worker",
+            "http://10.0.0.2:30000,8998,1,0",
+            "--symmetric-pd-worker",
+            "http://10.0.0.3:30000,8998,0,1",
+            "--symmetric-pd-preset",
+            "paper",
+            "--symmetric-pd-p-select",
+            "cache-first",
+        ]))
+        .unwrap();
+        let spd = c.model.symmetric_pd.as_ref().unwrap();
+        let mut weights = RoleWeights::new();
+        weights
+            .insert(holder, RoleWeight::PREFILL_LEANING)
+            .insert(other, RoleWeight::PREFILL_LEANING)
+            .insert(decode, RoleWeight::DECODE_LEANING);
+        let mut hits = IndexerHits::new();
+        hits.insert(
+            holder,
+            HitTokens {
+                gpu: 130_048,
+                host: 0,
+            },
+        );
+        let mut loads = WorkerLoads::new();
+        loads
+            .insert(
+                holder,
+                WorkerLoad {
+                    backlog_uncached_tokens: 6_300_000,
+                    active_prefill_reqs: 80,
+                    ..Default::default()
+                },
+            )
+            .insert(
+                other,
+                WorkerLoad {
+                    backlog_uncached_tokens: 5_000_000,
+                    active_prefill_reqs: 10,
+                    ..Default::default()
+                },
+            );
+        let req = PlacementRequest {
+            prompt_len: 134_144,
+            transfer_seed: 1,
+            ..Default::default()
+        };
+        let pl = place(&req, &hits, &loads, &weights, &spd.placement).unwrap();
+        assert_eq!(pl.p_leg, holder);
     }
 
     fn into_config_owned(args: Vec<String>) -> Result<Config> {

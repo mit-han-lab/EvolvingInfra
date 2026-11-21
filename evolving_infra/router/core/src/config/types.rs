@@ -819,6 +819,31 @@ impl From<SymmetricPdDSelect> for crate::scheduler::placement::DSelect {
     }
 }
 
+/// `--symmetric-pd-affinity-bound`: when `cache-first` P selection lets a cached prompt leave
+/// the worker that holds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum SymmetricPdAffinityBound {
+    /// When the workers' in-flight P-legs are imbalanced (`--symmetric-pd-balance-*`).
+    #[value(name = "requests")]
+    Requests,
+    /// Only to a worker with spare capacity for the prompt.
+    #[value(name = "work")]
+    Work,
+    /// Never.
+    #[value(name = "holder")]
+    Holder,
+}
+
+impl From<SymmetricPdAffinityBound> for crate::scheduler::placement::AffinityBound {
+    fn from(v: SymmetricPdAffinityBound) -> Self {
+        match v {
+            SymmetricPdAffinityBound::Requests => Self::Requests,
+            SymmetricPdAffinityBound::Work => Self::Work,
+            SymmetricPdAffinityBound::Holder => Self::Holder,
+        }
+    }
+}
+
 /// symmetric P/D router configuration. `Some` on
 /// `ModelConfig::symmetric_pd` exactly when `--policy symmetric_pd`.
 #[derive(Debug, Clone, PartialEq)]
