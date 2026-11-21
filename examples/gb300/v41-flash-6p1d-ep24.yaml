@@ -14,12 +14,15 @@ engine_args:
 roles:
   prefill:
     engine_args:
-      - --ep-num-redundant-experts=0       # every worker holds the same 96 experts per GPU
+      # Round config (not for a PR): 96 base rows and 4 runtime redundant rows per GPU, the same in every worker.
+      - --ep-num-redundant-experts=16
+      - --ep-redundant-experts-mode=runtime
   decode:
     hosts_per_worker: 6
     engine_args:
       - --ep-size=24
-      - --ep-num-redundant-experts=0
+      - --ep-num-redundant-experts=16
+      - --ep-redundant-experts-mode=runtime
       - --max-running-requests=3072        # 128 sequences per DP rank, as on an EP4 decode worker
       - --chunked-prefill-size=393216      # 16,384 tokens per DP rank: the decode MegaMoE cap
       # Its first host's frontend serves all 24 ranks: two tokenizer processes per host, the launcher's
