@@ -146,7 +146,17 @@ class Stack:
         if self.planner is not None:
             argv += ["--sched-trace-dir", str(self.dir / "traces" / w.name)]
         role = self.roles.get(w.role) or {}
-        return argv + merge_args(list(cfg.get("engine_args", [])), list(role.get("engine_args", [])))
+        extra = merge_args(list(cfg.get("engine_args", [])), list(role.get("engine_args", [])))
+        if w.nodes > 1:
+            # The first host's frontend takes the requests and the per-step outputs of every DP rank on every host.
+            # One tokenizer manager (a Python process, the engine's default) saturates there: 7 requests/s for a
+            # 24-rank decode worker. Size it by the hosts, two tokenizer workers and one detokenizer worker per host,
+            # unless the config sets them.
+            given = {arg.split("=", 1)[0] for arg in extra if arg.startswith("--")}
+            for option, count in (("--tokenizer-worker-num", 2 * w.nodes), ("--detokenizer-worker-num", w.nodes)):
+                if option not in given:
+                    argv += [option, str(count)]
+        return argv + extra
 
     def engine_env(self, w) -> dict:
         """The variables of every engine, then those of the worker's starting role."""

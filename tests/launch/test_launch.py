@@ -254,6 +254,14 @@ def test_a_decode_worker_over_several_hosts_runs_one_engine_per_host(stack, tmp_
     assert (flag("--nnodes"), flag("--node-rank"), flag("--dist-init-addr")) == ("3", "1", "10.0.0.3:30233")
     assert (flag("--tp-size"), flag("--dp-size"), flag("--base-gpu-id")) == ("12", "12", "0")
     assert "--ep-size=12" in argv and "--nnodes" not in s.engine_argv(s.workers[0], {})
+    # Its frontend serves every rank of the three hosts: two tokenizer and one detokenizer worker per host.
+    assert (flag("--tokenizer-worker-num"), flag("--detokenizer-worker-num")) == ("6", "3")
+    assert "--tokenizer-worker-num" not in s.engine_argv(s.workers[0], {})
+    (tmp_path / "set.yaml").write_text((tmp_path / "w.yaml").read_text().replace(
+        "[--ep-size=12]", "[--ep-size=12, --tokenizer-worker-num=2]"))
+    argv = stack(["--config", str(tmp_path / "set.yaml")], hosts=tuple("abcde")).engine_argv(d, {})
+    assert "--tokenizer-worker-num=2" in argv and "--tokenizer-worker-num" not in argv
+    assert flag("--detokenizer-worker-num") == "3"
     # One KV-directory instance per DP rank, each read from its rank's host.
     hosts = {r: d.rank_ip(r) for _, w, r, _ in s.kv_instances() if w is d}
     assert len(hosts) == 12 and hosts[3] == "10.0.0.3" and hosts[4] == "10.0.0.4" and hosts[11] == "10.0.0.5"
@@ -270,6 +278,8 @@ def test_v41_6p1d_config_is_one_ep24_decode_worker_over_six_nodes(stack):
     assert "--ep-size=4" in p and "--ep-size=24" in d and "--ep-size=4" not in d
     assert "--max-running-requests=3072" in d and "--chunked-prefill-size=393216" in d
     assert d[d.index("--nnodes") + 1] == "6" and "--enable-request-time-stats-logging" in d
+    assert d[d.index("--tokenizer-worker-num") + 1] == "12" and "--stream-interval=16" in d
+    assert "--stream-interval=16" not in p and "--tokenizer-worker-num" not in p
     with pytest.raises(SystemExit):
         stack(["--config", "examples/gb300/v41-flash-6p1d-ep24.yaml", "--planner"])
 
