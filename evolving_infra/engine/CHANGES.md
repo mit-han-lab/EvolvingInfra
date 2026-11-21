@@ -1,7 +1,7 @@
 # Changes from SGLang
 
 The engine is SGLang's `python/sglang` at upstream release v0.5.23 (commit `297e54fd10`), renamed to
-`decoupled_engine`. Of its 6150 files, 88 are new and 159 are modified upstream files; the
+`decoupled_engine`. Of its 6150 files, 88 are new and 162 are modified upstream files; the
 rest differ from upstream only by the rename. Paths below are relative to `decoupled_engine/`.
 [README.md](README.md#relation-to-sglang) says what the changes do.
 
@@ -34,15 +34,16 @@ git grep -l 'Adapted from SGLang' -- evolving_infra/engine/decoupled_engine
 | `srt/sampling/` | `token_blacklist.py` |
 | `srt/speculative/dspark_components/` | `dspark_synthetic_oracle.py` |
 
-## Modified upstream files (159)
+## Modified upstream files (162)
 
 Each carries the header `Adapted from SGLang <upstream path> (commit 297e54fd10)`.
 
 | Directory | Files |
 |---|---|
 | (top level) | `__init__.py`, `launch_server.py` |
+| `kernels/jit/csrc/deepseek_v4/` | `fp4_indexer_rope.cuh` |
 | `kernels/ops/attention/dsa/` | `transform_index.py` |
-| `kernels/ops/attention/dsv4/` | `attn_metadata_kernels.py`, `sparse_prefill_kernels.py` |
+| `kernels/ops/attention/dsv4/` | `attn_metadata_kernels.py`, `fp4_indexer_rope.py`, `sparse_prefill_kernels.py` |
 | `kernels/ops/kvcache/` | `dsa_index_k_cache.py` |
 | `kernels/ops/memory/` | `allocator.py`, `common.py` |
 | `kernels/ops/speculative/dspark/` | `blockwise_rejection.py`, `dspark_accept.py`, `dspark_verify_window.py` |
@@ -67,7 +68,8 @@ Each carries the header `Adapted from SGLang <upstream path> (commit 297e54fd10)
 | `srt/layers/` | `logits_processor.py` |
 | `srt/layers/attention/` | `deepseek_v4_backend.py`, `dsa_backend.py` |
 | `srt/layers/attention/dsa/` | `dsa_indexer.py` |
-| `srt/layers/attention/dsv4/` | `sparse_prefill_utils.py` |
+| `srt/layers/attention/dsv4/` | `dsv41_sparse.py`, `sparse_prefill_utils.py` |
+| `srt/layers/attention/dsv4/v41_indexer/` | `scoring.py` |
 | `srt/layers/moe/` | `hash_topk.py`, `mega_gate.py`, `mega_moe.py`, `topk.py` |
 | `srt/layers/moe/fused_moe_triton/` | `layer.py` |
 | `srt/managers/` | `cache_controller.py`, `data_parallel_controller.py`, `detokenizer_manager.py`, `io_struct.py`, `load_snapshot.py`, `multi_tokenizer_mixin.py`, `schedule_batch.py`, `schedule_policy.py`, `scheduler.py`, `tokenizer_control_mixin.py`, `tokenizer_manager.py`, `tp_worker.py`, `utils.py` |

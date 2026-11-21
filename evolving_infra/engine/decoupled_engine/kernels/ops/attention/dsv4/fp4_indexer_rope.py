@@ -1,3 +1,4 @@
+# Adapted from SGLang python/sglang/kernels/ops/attention/dsv4/fp4_indexer_rope.py (commit 297e54fd10), modified for evolving-infra.
 """Fused RoPE and two-stage fp4 packing for low-ratio index keys and queries.
 
 Keys add RMSNorm and a 68-byte cache store and use the group's first position;
@@ -100,6 +101,10 @@ def index_q_rope_pack_weights(
 
     Head weights match ``head_weights(x).float()``: multiply in fp32,
     round to nearest-even bf16, then widen to fp32.
+
+    :param input: ``[num_tokens, heads, index_head_dim]`` bf16; each token's heads
+                  contiguous, tokens any (even) stride apart, e.g. the indexer's
+                  columns of a merged ``wq_b`` output read in place.
 
     :param head_weights: ``[num_tokens, heads]`` bf16, the raw ``weights_proj``
                          output (before the scale).

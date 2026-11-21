@@ -1,3 +1,4 @@
+// Adapted from SGLang python/sglang/kernels/jit/csrc/deepseek_v4/fp4_indexer_rope.cuh (commit 297e54fd10), modified for evolving-infra.
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
@@ -37,7 +38,7 @@ struct IndexKParams {
 /// Each (token, head) row uses its token's own position, without RMSNorm
 /// or a ratio mask.
 struct IndexQParams {
-  const bf16_t* __restrict__ input;     // [num_tokens, heads, kHeadDim] bf16
+  const bf16_t* __restrict__ input;     // [num_tokens, heads, kHeadDim] bf16, rows input_token_stride apart
   const float* __restrict__ freqs_cis;  // [max_pos, kRopeDim] fp32, real/imag interleaved
   const void* __restrict__ positions;   // [num_tokens] PosT
   int8_t* __restrict__ payload;         // [num_tokens * heads, kHeadDim / 2] int8
@@ -49,6 +50,9 @@ struct IndexQParams {
   float weight_scale;
   uint32_t num_rows;
   uint32_t heads;
+  // Elements from one token's queries to the next: heads * kHeadDim when contiguous, more when the queries are
+  // the indexer's columns of a merged wq_b output.
+  int64_t input_token_stride;
 };
 
 /// One warp owns one row. Chosen from B200 decode measurements, where occupancy
@@ -243,8 +247,8 @@ __global__ __launch_bounds__(kFp4RopeWarpsPerCTA* device::kWarpThreads) void ind
 
 /// \brief One warp per (token, head); grid = ceil(num_rows / kFp4RopeWarpsPerCTA).
 ///
-/// Input is contiguous [num_tokens, heads, kHeadDim]; row r uses token r / heads
-/// and head r % heads.
+/// Input is [num_tokens, heads, kHeadDim], each token's heads contiguous and tokens
+/// `input_token_stride` elements apart; row r uses token r / heads and head r % heads.
 template <bool kUsePDL, int64_t kHeadDim, int64_t kRopeDim, typename PosT, bool kWeights>
 __global__ __launch_bounds__(kFp4RopeWarpsPerCTA* device::kWarpThreads) void index_q_kernel(const IndexQParams params) {
   using namespace device;
@@ -265,12 +269,14 @@ __global__ __launch_bounds__(kFp4RopeWarpsPerCTA* device::kWarpThreads) void ind
   if (row >= params.num_rows) return;
 
   // The position lookup is independent of the PDL producer.
-  const auto position = static_cast<int64_t>(static_cast<const PosT*>(params.positions)[row / params.heads]);
+  const auto token = row / params.heads;
+  const auto position = static_cast<int64_t>(static_cast<const PosT*>(params.positions)[token]);
   PDLWaitPrimary<kUsePDL>();
 
+  const auto input = params.input + token * params.input_token_stride + (row % params.heads) * kHeadDim;
   bf16_vec_t head_in, tail_in;
-  head_in.load(params.input + row * kHeadDim, lane);
-  tail_in.load(params.input + row * kHeadDim, lane + kWarpThreads);
+  head_in.load(input, lane);
+  tail_in.load(input, lane + kWarpThreads);
   fp32_vec_t freq;
   freq.load(params.freqs_cis + position * kRopeDim, lane);
 
@@ -400,10 +406,24 @@ struct IndexQKernel {
     auto N = SymbolicSize{"num_tokens"};
     auto H = SymbolicSize{"heads"};
     auto R = SymbolicSize{"num_rows"};
+    auto S = SymbolicSize{"input_token_stride"};
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLGPU>();
 
-    TensorMatcher({N, H, kHeadDim}).with_dtype<bf16_t>().with_device(device_).verify(input);
+    // Each token's heads are contiguous; tokens may sit further apart (a slice of a wider GEMM output).
+    TensorMatcher({N, H, kHeadDim})
+        .with_strides({S, kHeadDim, 1})
+        .with_dtype<bf16_t>()
+        .with_device(device_)
+        .ensure_alignment(4)
+        .verify(input);
+    RuntimeCheck(
+        N.unwrap() <= 1 || S.unwrap() >= H.unwrap() * kHeadDim,
+        "token stride ",
+        S.unwrap(),
+        " overlaps a token's ",
+        H.unwrap(),
+        " heads");
     // Real/imag interleaved, so the trailing dim is kRopeDim, not kRopeDim / 2.
     TensorMatcher({-1, kRopeDim}).with_dtype<fp32_t>().with_device(device_).verify(freqs_cis);
     auto pos_dtype = SymbolicDType{};
@@ -440,6 +460,7 @@ struct IndexQKernel {
         .weight_scale = weight_scale,
         .num_rows = num_rows,
         .heads = static_cast<uint32_t>(H.unwrap()),
+        .input_token_stride = S.unwrap(),
     };
     const auto i32 = pos_dtype.is_type<int32_t>();
     const auto k = weights ? (i32 ? kernel<int32_t, true> : kernel<int64_t, true>)

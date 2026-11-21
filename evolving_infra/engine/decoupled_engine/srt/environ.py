@@ -3005,6 +3005,10 @@ class Envs:
     SGLANG_OPT_USE_AITER_BATCHED_GEMM = EnvBool(False)
     SGLANG_OPT_BF16_FP32_GEMM_ALGO = EnvStr("cublas")
     SGLANG_OPT_FUSE_WQA_WKV = EnvBool(True)
+    # DeepSeek V4.1 on CUDA: in a MegaAttention layer with a local indexer and no attention TP,
+    # one wq_b GEMM also makes the indexer's queries (its wq_b rows appended at load), as
+    # DeepInfer's q_b_proj does.
+    SGLANG_OPT_DSV41_MERGE_INDEX_Q = EnvBool(False)
     # DSpark decode: build the verify window and the draft anchor column in one
     # launch instead of two adds, assign_extend_cache_locs and a copy.
     SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE = EnvBool(False)

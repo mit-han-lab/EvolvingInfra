@@ -35,6 +35,15 @@ SGLang and keep their own license terms:
   THIRDPARTYNOTICES.txt for the third-party code it includes.
 - Other files keep the copyright and license headers they were imported with.
 
+Parts of evolving_infra/engine/decoupled_engine/ are adapted from DeepInfer, DeepSeek's inference
+framework, licensed under the Apache License, Version 2.0, at commit
+a679bb86ce36e883a98a97733492b686e5b9a08e. Each adapted part says so where it is ("Adapted from
+DeepInfer <path>@a679bb8"):
+
+- The DeepSeek-V4.1 attention's merged query projection (srt/models/deepseek_v4.py,
+  srt/layers/attention/dsv4/dsv41_sparse.py), from
+  deepinfer/model_executor/models/v4_modules/attn.py.
+
 docker/patches/mooncake-rdma-polling-only.patch modifies Mooncake
 (https://github.com/kvcache-ai/Mooncake, Apache License 2.0), which the runtime
 image downloads and builds; no Mooncake source is included.

@@ -196,6 +196,7 @@ from decoupled_engine.srt.runtime_context import (
     get_device,
     get_exec,
     get_forward,
+    get_lora,
     get_parallel,
     get_platform,
 )
@@ -1002,9 +1003,70 @@ bcg_deepseek_v4_exit_late_layer_tail = eager_on_graph(True)(
 )
 
 
+def merged_index_q_rows(
+    config, layer_id: int, compress_ratio: int, attn_tp_size: int, quant_config
+) -> int:
+    """Rows of the V4.1 indexer's query projection that this layer's wq_b also holds, or 0.
+
+    Adapted from DeepInfer deepinfer/model_executor/models/v4_modules/attn.py@a679bb8, whose
+    q_b_proj appends the indexer's q_B rows: both queries project the same q_lora, so one GEMM
+    makes both and the indexer reads its columns of the output. Merged where the layer owns a
+    V4.1 indexer (ratio 1/2, an index source layer) and runs MegaAttention on CUDA, whose
+    FlashMLA kernel reads the queries by token stride, so the attention part needs no copy;
+    without attention TP or CP decode attention TP, which split wq_b's rows over ranks but not
+    the indexer's; with weights whose scales follow the output rows (FP8 block or MXFP8), and
+    without LoRA, which targets the indexer's own wq_b.
+    """
+    parallel = get_parallel()
+    if not (
+        envs.SGLANG_OPT_DSV41_MERGE_INDEX_Q.get()
+        and _is_cuda
+        and getattr(config, "model_type", None) == "deepseek_v41"
+        and compress_ratio in (1, 2)
+        and layer_id in getattr(config, "index_source_layer_ids", ())
+        and attn_tp_size == 1
+        and not (parallel.enable_cp_decode_attn_tp and parallel.attn_cp_size > 1)
+        and get_exec().kernel.dsv4_attn_backend == "flashmla_mega"
+        and (quant_config is None or quant_config.get_name() in ("fp8", "mxfp8"))
+        and not (get_lora().enable_lora or get_lora().lora_paths)
+    ):
+        return 0
+    return config.index_n_heads * config.index_head_dim
+
+
+class MergedIndexQWeights:
+    """Load-time merge of wq_b with the indexer's wq_b in the layers that hold both
+    (merged_index_q_rows): each checkpoint tensor of the pair (the weight, and its scale
+    for a quantized checkpoint) waits for its other half, then the two load as one, the
+    attention's rows first."""
+
+    def __init__(self, layer_prefixes: Iterable[str]):
+        self.layer_prefixes = frozenset(layer_prefixes)  # e.g. "model.layers.2.self_attn"
+        self.pending: dict[str, dict[str, torch.Tensor]] = {}
+
+    def target(self, name: str) -> Optional[Tuple[str, str]]:
+        """(merged parameter, part) for a merged layer's wq_b / indexer.wq_b tensor, else None."""
+        for part, infix in (("index", ".indexer.wq_b."), ("q", ".wq_b.")):
+            prefix, sep, suffix = name.rpartition(infix)
+            if sep and prefix in self.layer_prefixes:
+                return f"{prefix}.wq_b.{suffix}", part
+        return None
+
+    def add(self, param_name: str, part: str, tensor: torch.Tensor) -> Optional[torch.Tensor]:
+        """The merged tensor once both parts of param_name are in, else None."""
+        bucket = self.pending.setdefault(param_name, {})
+        assert part not in bucket, f"duplicate {part} part for {param_name}"
+        bucket[part] = tensor
+        if len(bucket) < 2:
+            return None
+        del self.pending[param_name]
+        return torch.cat([bucket["q"], bucket["index"]], dim=0)
+
+
 class MqaAttentionBase(nn.Module):
-    # Class-level default for subclasses that read it without running __init__.
+    # Class-level defaults for subclasses that read them without running __init__.
     wo_a_fp8: bool = False
+    merged_index_q_rows: int = 0
 
     def __init__(
         self,
@@ -1019,6 +1081,7 @@ class MqaAttentionBase(nn.Module):
         wo_a_keeps_quant_config: Optional[bool] = None,
         wo_b_reduce_results: Optional[bool] = None,
         rope_original_seq_len: Optional[int] = None,
+        merge_index_q: bool = False,
     ) -> None:
         super().__init__()
         self.is_dsv41 = getattr(config, "model_type", None) == "deepseek_v41"
@@ -1116,9 +1179,17 @@ class MqaAttentionBase(nn.Module):
                 prefix=add_prefix("wkv", prefix),
             )
         self.q_norm = RMSNorm(self.q_lora_rank, eps=self.eps)
+        # The local indexer's query rows follow the attention's (merged_index_q_rows).
+        self.merged_index_q_rows: int = (
+            merged_index_q_rows(
+                config, layer_id, self.compress_ratio, self.attn_tp_size, quant_config
+            )
+            if merge_index_q
+            else 0
+        )
         self.wq_b = ColumnParallelLinear(
             self.q_lora_rank,
-            self.n_heads * self.head_dim,
+            self.n_heads * self.head_dim + self.merged_index_q_rows,
             bias=False,
             quant_config=quant_config,
             prefix=add_prefix("wq_b", prefix),
@@ -1387,6 +1458,7 @@ class MQALayer(MqaAttentionBase):
             quant_config,
             prefix,
             compress_ratio=compress_ratio_override,
+            merge_index_q=True,
         )
 
         active_rope_scaling = None
@@ -1495,7 +1567,11 @@ class MQALayer(MqaAttentionBase):
                     head_dim=self.head_dim,
                     quant_config=quant_config,
                     prefix=add_prefix("indexer", prefix),
+                    merged_q=self.merged_index_q_rows > 0,
                 )
+        assert not self.merged_index_q_rows or isinstance(
+            self.indexer, DeepseekV41Indexer
+        ), "a merged wq_b needs the V4.1 indexer that reads its query columns"
 
         self.attn_mqa = RadixAttention(
             self.n_local_heads,
@@ -1512,6 +1588,8 @@ class MQALayer(MqaAttentionBase):
             and _is_cuda
             and get_exec().kernel.dsv4_attn_backend == "flashmla_mega"
         )
+        # MegaAttention reads the merged output's query columns in place.
+        assert not self.merged_index_q_rows or self.use_mega_attention
         self.mega_cos_sin_cache = None
         if self.use_mega_attention:
             from decoupled_engine.kernels.ops.attention.dsv4.rope import (
@@ -1569,10 +1647,13 @@ class MQALayer(MqaAttentionBase):
         )
         if self.mega_wq_b_permuted:
             method = self.wq_b.quant_method
+            # Only the attention's query rows take the kernel's layout; a merged
+            # indexer's rows after them keep the checkpoint order.
+            rows = self.n_local_heads * self.head_dim
             if method.use_mxfp8:
                 for param in (self.wq_b.weight, self.wq_b.weight_scale_inv):
-                    param.data.copy_(
-                        interleave_query_rows(param.data, self.n_local_heads)
+                    param.data[:rows].copy_(
+                        interleave_query_rows(param.data[:rows], self.n_local_heads)
                     )
                 method._process_mxfp8_linear_weight_scale(self.wq_b)
             else:
@@ -1580,13 +1661,16 @@ class MQALayer(MqaAttentionBase):
                 sf = self.wq_b.weight_scale_inv.data.repeat_interleave(
                     block_n // 16, dim=0
                 )
-                sf = (
-                    sf.view(self.n_local_heads, 32, -1)
+                sf[: rows // 16] = (
+                    sf[: rows // 16]
+                    .view(self.n_local_heads, 32, -1)
                     .transpose(0, 1)
-                    .reshape(sf.shape)
+                    .reshape(rows // 16, -1)
                 )
-                self.wq_b.weight.data.copy_(
-                    interleave_query_rows(self.wq_b.weight.data, self.n_local_heads)
+                self.wq_b.weight.data[:rows].copy_(
+                    interleave_query_rows(
+                        self.wq_b.weight.data[:rows], self.n_local_heads
+                    )
                 )
                 self.wq_b.weight_scale_inv.data = sf.contiguous()
                 method.weight_block_size = [16, block_k]
@@ -1824,6 +1908,25 @@ class MQALayer(MqaAttentionBase):
         fused_q_norm_rope(q, q_out, self.eps, self.freqs_cis, positions)
         return q_out
 
+    def _compute_q_b_and_index_q(
+        self,
+        q_for_wqb: torch.Tensor,
+        positions: torch.Tensor,
+        q_out: Optional[torch.Tensor],
+        q_lora: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """The attention's queries, and what the indexer reads where it takes q_lora:
+        q_lora itself, or, with a merged wq_b, the indexer's columns of the same GEMM
+        output (rows a wider stride apart; DeepseekV41Indexer.project_q)."""
+        if not self.merged_index_q_rows:
+            return self._compute_q_b(q_for_wqb, positions, q_out), q_lora
+        q, _ = self.wq_b(q_for_wqb)
+        q, index_q = q.split(
+            [q.shape[-1] - self.merged_index_q_rows, self.merged_index_q_rows], dim=-1
+        )
+        # Merged layers run MegaAttention, which reads the queries in place.
+        return q.view(-1, self.n_local_heads, self.head_dim), index_q
+
     def _compute_kv_to_cache(
         self,
         x: torch.Tensor,
@@ -1994,18 +2097,25 @@ class MQALayer(MqaAttentionBase):
         if self.indexer is not None:
             stream_sources.wait_stream(current_stream)
 
-        q = self._compute_q_b(q_for_wqb, positions, q_out)
+        q, index_q = self._compute_q_b_and_index_q(q_for_wqb, positions, q_out, q_lora)
         if self.indexer is not None:
+            if self.merged_index_q_rows:
+                # Its queries come out of the GEMM just issued: the indexer waits for
+                # it only after issuing its head weights, which overlap it.
+                self.indexer.merged_q_ready = current_stream.record_event()
             # Forked above, right after q_lora; recorded here, after the Q chain.
             with torch.cuda.stream(stream_sources):
                 attn_backend.forward_low_ratio_sources(
                     layer=self,
                     x=x,
-                    q_lora=q_lora,
+                    q_lora=index_q,
                     positions=positions,
                     forward_batch=forward_batch,
                     run_compressor=False,
                 )
+            if self.merged_index_q_rows:
+                # Unused when the sources returned early (an idle batch).
+                self.indexer.merged_q_ready = None
 
         with torch.cuda.stream(stream_kv):
             self._compute_kv_to_cache(
@@ -2478,7 +2588,10 @@ class MQALayer(MqaAttentionBase):
                     self, q_lora, q_for_wqb, positions, q_out, unified, use_cp
                 )
             else:
-                q = self._compute_q_b(q_for_wqb, positions, q_out)
+                # q_lora now feeds only the indexer below.
+                q, q_lora = self._compute_q_b_and_index_q(
+                    q_for_wqb, positions, q_out, q_lora
+                )
                 fuse_q_rope = False
             if unified:
                 # unified_kv prefill: keep bf16 kv; the backend writes
@@ -5331,6 +5444,11 @@ class DeepseekV4ForCausalLM(nn.Module):
 
         fuse_wqa_wkv = envs.SGLANG_OPT_FUSE_WQA_WKV.get()
         cache_wqkv_a_weight: dict[str, dict[str, torch.Tensor]] = {}
+        merged_index_q = MergedIndexQWeights(
+            name
+            for name, module in self.named_modules()
+            if getattr(module, "merged_index_q_rows", 0)
+        )
         skipped_by_group: dict[str, int] = {}
         # V4 checkpoints must load every compressor / indexer tensor.
         is_dsv41 = getattr(self.config, "model_type", None) == "deepseek_v41"
@@ -5617,6 +5735,23 @@ class DeepseekV4ForCausalLM(nn.Module):
                                     )
                                     loaded_params.add(param_name)
                                     cache_wqkv_a_weight.pop(param_name)
+                            elif (target := merged_index_q.target(name)) is not None:
+                                param_name, part = target
+                                fused_weight = merged_index_q.add(
+                                    param_name,
+                                    part,
+                                    _clone_if_runai_streamed_tensor(loaded_weight),
+                                )
+                                if fused_weight is not None:
+                                    param = params_dict[param_name]
+                                    maybe_executor_submit(
+                                        executor=executor,
+                                        futures=futures,
+                                        use_async=use_async_loading,
+                                        func=auto_weight_loader(param),
+                                        func_args=(param, fused_weight),
+                                    )
+                                    loaded_params.add(param_name)
                             else:
                                 if (
                                     "k_scale" in name or "v_scale" in name
@@ -5653,6 +5788,7 @@ class DeepseekV4ForCausalLM(nn.Module):
 
         assert len(cache_compressor_weight) == 0
         assert len(cache_wqkv_a_weight) == 0, cache_wqkv_a_weight.keys()
+        assert not merged_index_q.pending, merged_index_q.pending.keys()
         if skipped_by_group:
             log_info_on_rank0(
                 logger,

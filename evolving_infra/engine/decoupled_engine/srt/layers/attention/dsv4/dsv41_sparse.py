@@ -1,3 +1,4 @@
+# Adapted from SGLang python/sglang/srt/layers/attention/dsv4/dsv41_sparse.py (commit 297e54fd10), modified for evolving-infra.
 """DeepSeek V4.1 ratio-1/2 compressors and indexers.
 
 Only kv_source layers own compressed latents; later layers of the same ratio
@@ -193,6 +194,7 @@ class DeepseekV41Indexer(nn.Module):
         head_dim: int,
         quant_config: Optional[QuantizationConfig],
         prefix: str,
+        merged_q: bool = False,
     ):
         super().__init__()
         self.n_heads = config.index_n_heads
@@ -206,14 +208,21 @@ class DeepseekV41Indexer(nn.Module):
         self.candidate_topk_blocks = config.candidate_topk_blocks
         self.candidate_block_size = config.candidate_block_size
         self.softmax_scale = self.index_head_dim**-0.5
-        self.wq_b = ReplicatedLinear(
-            config.q_lora_rank,
-            self.n_heads * self.index_head_dim,
-            bias=False,
-            quant_config=quant_config,
-            params_dtype=torch.bfloat16,
-            prefix=add_prefix("wq_b", prefix),
-        )
+        # Adapted from DeepInfer deepinfer/model_executor/models/v4_modules/attn.py@a679bb8: with merged_q the
+        # attention's wq_b also holds this projection's rows, so one GEMM over q_lora makes both queries, and the
+        # layer passes this indexer those columns wherever it would pass q_lora (see project_q).
+        self.merged_q = merged_q
+        # An event after the merged GEMM when the layer runs it on another stream; project_q waits on it.
+        self.merged_q_ready: Optional[torch.cuda.Event] = None
+        if not merged_q:
+            self.wq_b = ReplicatedLinear(
+                config.q_lora_rank,
+                self.n_heads * self.index_head_dim,
+                bias=False,
+                quant_config=quant_config,
+                params_dtype=torch.bfloat16,
+                prefix=add_prefix("wq_b", prefix),
+            )
         self.weights_proj = ReplicatedLinear(
             config.hidden_size,
             self.n_heads,
@@ -254,6 +263,19 @@ class DeepseekV41Indexer(nn.Module):
         k = self.k_norm(self.forward_wk(latent))
         return _rope_fq4(k, freqs, self.rope_head_dim)
 
+    def project_q(self, q_lora: torch.Tensor) -> torch.Tensor:
+        """The index queries before RoPE, ``[rows, n_heads * index_head_dim]``: ``wq_b(q_lora)``,
+        or with ``merged_q`` the argument itself, which then holds those columns of the attention's
+        merged ``wq_b`` output (rows a wider stride apart), once that GEMM has run."""
+        if not self.merged_q:
+            q, _ = self.wq_b(q_lora)
+            return q
+        ready, self.merged_q_ready = self.merged_q_ready, None
+        if ready is not None:
+            torch.cuda.current_stream().wait_event(ready)
+        assert q_lora.shape[-1] == self.n_heads * self.index_head_dim, q_lora.shape
+        return q_lora
+
     def queries(
         self,
         q_lora: torch.Tensor,
@@ -262,7 +284,8 @@ class DeepseekV41Indexer(nn.Module):
     ) -> torch.Tensor:
         """freqs per token, or the whole table with positions (gathered inside the
         fused RoPE launch)."""
-        q, _ = self.wq_b(q_lora)
+        # The fused RoPE reads contiguous rows; only merged queries are strided.
+        q = self.project_q(q_lora).contiguous()
         q = q.view(q.shape[0], self.n_local_heads, self.index_head_dim)
         return _rope_fq4(q, freqs, self.rope_head_dim, positions=positions)
 

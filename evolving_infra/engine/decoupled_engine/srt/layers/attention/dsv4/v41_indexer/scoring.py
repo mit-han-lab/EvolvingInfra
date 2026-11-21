@@ -1,3 +1,4 @@
+# Adapted from SGLang python/sglang/srt/layers/attention/dsv4/v41_indexer/scoring.py (commit 297e54fd10), modified for evolving-infra.
 """Index scores shared by the full top-k and both candidate schemes: the DeepGEMM
 operands and flattened-K scores, the torch per-request scores, and the writes of
 a selection back into pool slots."""
@@ -138,12 +139,15 @@ def _index_q_and_weights(
     """fp4 index queries ``[rows, heads, 64]`` int8 with ``[rows, heads]`` packed
     ue8m0 scales, and fp32 head weights ``[rows, heads]``."""
     rows, heads = x.shape[0], indexer.n_local_heads
-    q, _ = indexer.wq_b(q_lora)
+    # The head weights need only x: issued first, they overlap a merged wq_b GEMM
+    # that project_q may wait for on another stream.
+    head_weights = indexer.head_weights_raw(x)
+    q = indexer.project_q(q_lora)
     q_fp4, q_sf, weights = index_q_rope_pack_weights(
         q.view(rows, heads, indexer.index_head_dim),
         torch.view_as_real(freqs_cis).flatten(-2),
         positions,
-        indexer.head_weights_raw(x),
+        head_weights,
         indexer.head_weight_scale,
     )
     return q_fp4.view(rows, heads, 64), q_sf.view(rows, heads), weights
