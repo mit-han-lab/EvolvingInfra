@@ -182,8 +182,11 @@ def _gate_row_masks(moe, num_tokens, bound, image_input_ids, device, forward_bat
 
 
 def run_mega_gate(
-    moe, hidden_states, input_ids, buf=None, forward_batch=None
+    moe, hidden_states, input_ids, buf=None, forward_batch=None, dispatch_map=None
 ) -> Optional[MegaGateRouting]:
+    """``dispatch_map``: replaces the dispatch info's map of logical ids to
+    replicas (``[logical, X]`` int32, the same replicas in another id space, such
+    as a Mega MoE active-slot store's) for routing written into ``buf``."""
     bound, dispatch_info = moe.topk.routing_inputs()
     if dispatch_info is not None and dispatch_info.ep_dispatch_algorithm in (
         "lp",
@@ -226,6 +229,8 @@ def run_mega_gate(
         # NOTE(kpham-sgl): MegaMoE reads physical expert slots from this buffer, so
         # under EPLB the gate must map logical ids in-kernel to stay on this path.
         to_physical_map, logical_count = _physical_dispatch_maps(dispatch_info)
+        if dispatch_map is not None:
+            to_physical_map = dispatch_map
     weights, ids = bf16_mega_gate(
         hidden_states,
         moe.gate.weight,

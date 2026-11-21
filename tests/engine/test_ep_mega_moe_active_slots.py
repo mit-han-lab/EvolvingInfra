@@ -7,6 +7,8 @@ shows the kernel each rank's 17 active slots, copies of its active rows.
 Needs torch and the engine (``decoupled_engine``); skips without them.
 """
 import socket
+import sys
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -18,12 +20,14 @@ pytest.importorskip("decoupled_engine")
 import torch.distributed as dist  # noqa: E402
 
 from decoupled_engine.srt.eplb import eplb_manager  # noqa: E402
+from decoupled_engine.srt.eplb import expert_distribution as ed  # noqa: E402
 from decoupled_engine.srt.eplb import expert_location as el  # noqa: E402
 from decoupled_engine.srt.eplb.expert_location_dispatch import (  # noqa: E402
     ExpertLocationDispatchInfo,
     topk_ids_logical_to_physical,
 )
 from decoupled_engine.srt.layers.moe import mega_moe  # noqa: E402
+from decoupled_engine.srt.layers.moe.mega_gate import MegaGateRouting  # noqa: E402
 from decoupled_engine.srt.runtime_context import (  # noqa: E402
     get_context,
     get_parallel,
@@ -128,7 +132,9 @@ def test_a_switch_copies_the_new_active_rows_in_place(decode_group):
     meta = decode_group
     with _rank(5):
         slots = mega_moe.mega_moe_active_slots(_experts())
-    pointers = [t.data_ptr() for t in slots.tensors["mega_l1_weights"]] + [slots.ids.data_ptr()]
+    pointers = [t.data_ptr() for t in slots.tensors["mega_l1_weights"]] + [
+        slots.ids.data_ptr(), slots.kernel_map.data_ptr()
+    ]
     before = meta.active_slots.clone()
     counts = torch.randint(10, 30, (8, LAYERS, LOGICAL), generator=torch.Generator().manual_seed(2)).float()
     counts[:, :, :16] *= 50  # hot experts: extra replicas move the active rows
@@ -141,11 +147,80 @@ def test_a_switch_copies_the_new_active_rows_in_place(decode_group):
         dist.destroy_process_group()
     assert not torch.equal(before, meta.active_slots)
     # Captured CUDA graphs keep reading the same storage.
-    assert pointers == [t.data_ptr() for t in slots.tensors["mega_l1_weights"]] + [slots.ids.data_ptr()]
+    assert pointers == [t.data_ptr() for t in slots.tensors["mega_l1_weights"]] + [
+        slots.ids.data_ptr(), slots.kernel_map.data_ptr()
+    ]
     _check_store(meta, slots, layer=1, rank=5)
     physical = meta.logical_to_active_physical_map[1]
-    physical = physical[physical >= 0].long()
-    assert bool((slots.ids[physical] >= 0).all())
+    held = physical >= 0
+    assert bool((slots.ids[physical[held].long()] >= 0).all())
+    # The gate's map in the kernel's ids follows the switch.
+    assert torch.equal(slots.kernel_map[held].long(), slots.ids[physical[held].long()])
+    assert bool((slots.kernel_map[~held] == -1).all())
+
+
+def test_the_kernel_counts_slots_and_the_recorder_adds_them_to_their_rows(decode_group):
+    meta = decode_group
+    with patch.object(ed, "get_device", return_value="cpu"):
+        gatherer = ed._MegaMoeSinglePassGatherer(meta, 5)
+    row = gatherer.kernel_count_row(1)
+    assert row.shape == (SLOTS,) and row.dtype == torch.int32
+    assert row.data_ptr() == gatherer.kernel_count_row(1).data_ptr()  # captured graphs keep it
+    rows = meta.active_slots[1, 5]
+    held = rows >= 0
+    counts = torch.arange(1, SLOTS + 1, dtype=torch.int32) * held  # a free slot receives nothing
+    row.add_(counts)
+    physical = gatherer.collect()["global_physical_count"]
+    expected = torch.zeros(EP * ROWS, dtype=physical.dtype)
+    expected[5 * ROWS + rows[held]] = counts[held]
+    assert torch.equal(physical[1], expected) and int(physical[0].sum()) == 0
+    gatherer.reset()
+    assert int(gatherer.kernel_count_row(1).sum()) == 0
+    assert int(gatherer.collect()["global_physical_count"].sum()) == 0
+
+
+@pytest.mark.parametrize("kernel_counts", [True, False])
+def test_the_gate_writes_slot_ids_when_the_kernel_counts(decode_group, kernel_counts):
+    # With the kernel's counts nothing else reads the gate's ids: it writes the
+    # store's slot ids, and no gather translates them. A recorder that counts
+    # selections needs the physical ids, so then the gate writes those.
+    experts = _experts()
+    experts.moe_runner_config = SimpleNamespace(swiglu_limit=None)
+    with _rank(5):
+        slots = mega_moe.mega_moe_active_slots(experts)
+    moe = SimpleNamespace(
+        config=SimpleNamespace(hidden_size=8, moe_intermediate_size=8, num_experts_per_tok=6),
+        experts=experts, num_fused_shared_experts=0, n_shared_experts=1,
+        mega_shared_l1_weights=None, mega_shared_l2_weights=None, is_hash=False,
+        routed_scaling_factor_fused_in_topk=True, routed_scaling_factor=1.0,
+    )
+    row = torch.zeros(SLOTS, dtype=torch.int32)
+    recorder = SimpleNamespace(
+        mega_moe_count_buffer=lambda: row if kernel_counts else None,
+        disable_this_region=nullcontext,
+        on_select_experts=lambda topk_ids: None,
+    )
+    gate_calls, kernel_calls = [], []
+    buf = SimpleNamespace(topk_idx=torch.zeros(4, 6, dtype=torch.int64))
+    with patch.dict(sys.modules, {"deep_gemm": SimpleNamespace()}), patch.multiple(
+        mega_moe,
+        _device_sm=100,
+        _mega_moe_buffer=lambda moe: buf,
+        should_use_mega_gate=lambda *args: True,
+        run_mega_gate=lambda *args, **kwargs: (
+            gate_calls.append(kwargs) or MegaGateRouting(None, None, 1.0, True)
+        ),
+        _mega_moe_mma_type=lambda experts: "fp8xfp4",
+        _mega_moe_max_num_sms=lambda: None,
+        get_global_expert_distribution_recorder=lambda: recorder,
+        run_mega_routed_experts=lambda *args, **kwargs: kernel_calls.append(kwargs),
+    ):
+        mega_moe._run_mega_routed(moe, torch.zeros(4, 8), object(), None, 4)
+    ((gate,), (kernel,)) = gate_calls, kernel_calls
+    assert (gate["dispatch_map"] is slots.kernel_map) == kernel_counts
+    assert gate["dispatch_map"] is None or kernel_counts
+    assert kernel["slot_ids_in_buffer"] == kernel_counts
+    assert kernel["cumulative_local_expert_recv_stats"] is (row if kernel_counts else None)
 
 
 def test_draft_layers_keep_every_row(decode_group):

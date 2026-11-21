@@ -186,16 +186,19 @@ class MegaMoeActiveSlots:
     than a node placement's resident rows over a wide decode group (24 x 96 for
     DeepSeek-V4.1-Flash at EP24). The kernel only needs the active replicas, so it
     addresses ``slots_per_rank`` slots per rank: ``tensors`` hold copies of the
-    rank's active rows, and ``ids`` (this layer's row of the placement's
+    rank's active rows, ``ids`` (this layer's row of the placement's
     ``active_slot_ids``, updated in place) turns an engine physical id into the
-    kernel's. The resident rows stay as they are; a switch of the active set
-    copies the slots again on the rank's own GPU (``refresh``)."""
+    kernel's, and ``kernel_map`` is the layer's active map in the kernel's ids,
+    which the gate dispatches to directly when the kernel counts the experts'
+    loads. The resident rows stay as they are; a switch of the active set copies
+    the slots again on the rank's own GPU (``refresh``)."""
 
     def __init__(self, experts, metadata, ep_rank: int):
         self.layer_id = experts.layer_id
         self.ep_rank = ep_rank
         self.metadata = metadata
         self.ids = metadata.active_slot_ids[self.layer_id]
+        self.kernel_map = metadata.logical_to_active_kernel_map[self.layer_id]
         num_slots = metadata.active_layout.slots_per_rank
 
         def store(tensor):
@@ -509,19 +512,25 @@ def _run_mega_routed(
     # without tokens of its own too, and no rank records what it sends: a pass
     # counts each (token, expert) pair once, where it arrives, however each rank
     # routed (in the buffer, outside it, or not at all). SM90's kernel does not
-    # count, and a recorder without a row records selections on every rank, as
-    # does a layer with an active-slot store, whose kernel experts are its slots
-    # rather than the resident rows of the recorder's row.
+    # count, and a recorder without a row records selections on every rank.
     recorder = get_global_expert_distribution_recorder()
-    expert_counts = (
-        recorder.mega_moe_count_buffer()
-        if _device_sm != 90 and mega_moe_active_slots(moe.experts) is None
-        else None
+    expert_counts = recorder.mega_moe_count_buffer() if _device_sm != 90 else None
+    # Once the kernel counts, nothing else reads the gate's ids, so with an
+    # active-slot store the gate writes the kernel's slot ids into the buffer.
+    slots = mega_moe_active_slots(moe.experts)
+    kernel_map = (
+        slots.kernel_map if slots is not None and expert_counts is not None else None
     )
     with nullcontext() if expert_counts is None else recorder.disable_this_region():
         topk_ids, topk_weights, routed_scaling_factor, routing_in_buffer = (
             _mega_routing(
-                moe, hidden_states, forward_batch, input_ids_global, num_tokens, buf
+                moe,
+                hidden_states,
+                forward_batch,
+                input_ids_global,
+                num_tokens,
+                buf,
+                kernel_map,
             )
         )
     if routing_in_buffer and expert_counts is None:
@@ -546,6 +555,7 @@ def _run_mega_routed(
         routing_in_buffer=routing_in_buffer,
         buf=buf,
         cumulative_local_expert_recv_stats=expert_counts,
+        slot_ids_in_buffer=routing_in_buffer and kernel_map is not None,
     )
 
 
@@ -556,9 +566,11 @@ def _mega_routing(
     input_ids_global: Optional[torch.Tensor],
     num_tokens: int,
     buf,
+    kernel_map: Optional[torch.Tensor] = None,
 ):
     """This rank's routing: (topk ids, topk weights, routed scaling factor, whether
-    the gate wrote it into the Mega MoE buffer)."""
+    the gate wrote it into the Mega MoE buffer). With ``kernel_map`` the gate
+    writes the kernel's expert ids into the buffer instead of physical ids."""
     if should_use_mega_gate(moe, hidden_states, forward_batch):
         import deep_gemm
 
@@ -570,6 +582,7 @@ def _mega_routing(
                 # Only the fp8xfp4 pre-dispatch can skip its top-k copy (kCopyTopk).
                 buf if _mega_moe_mma_type(moe.experts) == "fp8xfp4" else None,
                 forward_batch,
+                dispatch_map=kernel_map,
             )
         if routing is not None:
             return (
@@ -635,10 +648,12 @@ def run_mega_routed_experts(
     routing_in_buffer: bool = False,
     buf: Optional[SymmBuffer] = None,
     cumulative_local_expert_recv_stats: Optional[torch.Tensor] = None,
+    slot_ids_in_buffer: bool = False,
 ) -> torch.Tensor:
     # Rows are this rank's tokens; the returned rows are fully combined.
     # cumulative_local_expert_recv_stats: int32 per local expert of this rank (its
-    # resident rows); the kernel adds the tokens each one receives.
+    # resident rows, or its active slots with a store); the kernel adds the tokens
+    # each one receives. slot_ids_in_buffer: the gate wrote the store's slot ids.
     import deep_gemm
 
     from decoupled_engine.srt.runtime_context import get_parallel
@@ -772,9 +787,10 @@ def run_mega_routed_experts(
 
     l1_weights = _mega_moe_expert_tensor(experts, slots, "mega_l1_weights")
     l2_weights = _mega_moe_expert_tensor(experts, slots, "mega_l2_weights")
-    if slots is not None:
-        # The ids in the buffer are the engine's physical ids, which the gate's
-        # routing and the expert recorder use; the kernel numbers the active slots.
+    if slots is not None and not slot_ids_in_buffer:
+        # Routing outside the gate's slot ids leaves the engine's physical ids in
+        # the buffer (a recorder that counts selections reads those); the kernel
+        # numbers the active slots.
         topk_idx = buf.topk_idx[:num_tokens]
         topk_idx.copy_(slots.ids[topk_idx])
 

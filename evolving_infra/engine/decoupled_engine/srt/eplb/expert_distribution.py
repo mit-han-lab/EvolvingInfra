@@ -674,12 +674,44 @@ class _MegaMoeSinglePassGatherer(_SelectExpertsSinglePassGatherer):
     its own too, and no rank records the selections it sends (``_run_mega_routed``
     in mega_moe.py). Each (token, expert) pair is counted once, where it arrives,
     so the sums over the EP group that EPLB and the balancedness report use are
-    those of the select-based count."""
+    those of the select-based count.
+
+    With an active-slot store (``ActiveLayout.store``) the kernel's local experts
+    are this rank's active slots, so it counts into a row per layer of slots,
+    added to the slots' resident rows when the pass is collected. A switch, the
+    only change of the slots, resets the recorder before it installs them."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        metadata = self._expert_location_metadata
+        self._slot_counts = None
+        if metadata.active_slot_physical_ids is not None:
+            self._slot_counts = torch.zeros(
+                (metadata.num_layers, metadata.active_layout.slots_per_rank),
+                dtype=self._data.dtype,
+                device=self._data.device,
+            )
 
     def kernel_count_row(self, layer_idx: int) -> torch.Tensor:
+        if self._slot_counts is not None:
+            return self._slot_counts[layer_idx]
         num_local = self._expert_location_metadata.num_local_physical_experts
         start = num_local * self._rank
         return self._data[layer_idx, start : start + num_local]
+
+    def reset(self):
+        super().reset()
+        if self._slot_counts is not None:
+            self._slot_counts[...] = 0
+
+    def collect(self) -> Dict:
+        if self._slot_counts is not None:
+            num_slots = self._slot_counts.shape[1]
+            rows = self._expert_location_metadata.active_slot_physical_ids[
+                :, num_slots * self._rank : num_slots * (self._rank + 1)
+            ]
+            self._data.scatter_add_(1, rows, self._slot_counts)
+        return super().collect()
 
 
 class _DeepepNormalSinglePassGatherer(_LayerBasedCpuSinglePassGatherer):

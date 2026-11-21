@@ -20,8 +20,9 @@ rank holds. Any resident replica can be active.
 When the MoE kernel cannot address every resident row (DeepGEMM Mega MoE over
 an EP24 group of 96 rows per rank), it addresses ``slots_per_rank`` *active
 slots* per rank instead: each rank copies its active rows into an active-slot
-store (``layers/moe/mega_moe.py``), and ``active_slot_ids`` numbers the
-kernel's experts (``rank * slots_per_rank + slot``).
+store (``layers/moe/mega_moe.py``), ``active_slot_ids`` numbers the kernel's
+experts (``rank * slots_per_rank + slot``), and ``active_kernel_map`` is the
+active map in those ids, for a gate that dispatches to them directly.
 """
 
 from __future__ import annotations
@@ -145,6 +146,23 @@ def active_slot_ids(slots: torch.Tensor, layout: ActiveLayout, device=None) -> t
     layer, rank, slot = np.nonzero(slots >= 0)
     ids[layer, rank * layout.rows_per_rank + slots[layer, rank, slot]] = rank * per_rank + slot
     ids = torch.from_numpy(ids)
+    return ids if device is None else ids.to(device)
+
+
+def active_kernel_map(active_map: torch.Tensor, slot_ids: torch.Tensor) -> torch.Tensor:
+    """``[layers, logical, X]`` int32: the active map in the kernel's expert ids
+    (``slot_ids`` of ``active_slot_ids``), -1 padded like ``active_map``."""
+    padding = slot_ids.shape[1] - 1  # the -1 entry
+    index = torch.where(active_map >= 0, active_map.long(), padding)
+    return slot_ids.gather(1, index.flatten(1)).view(active_map.shape).to(torch.int32)
+
+
+def active_slot_physical_ids(slots: torch.Tensor, layout: ActiveLayout, device=None) -> torch.Tensor:
+    """``[layers, ep_size * slots_per_rank]`` int64: the physical id of the row in
+    each of the kernel's experts; a free slot names its rank's first row (it
+    receives no tokens, so it counts nothing)."""
+    rank = torch.arange(layout.ep_size).view(1, -1, 1)
+    ids = (rank * layout.rows_per_rank + slots.clamp(min=0)).flatten(1)
     return ids if device is None else ids.to(device)
 
 

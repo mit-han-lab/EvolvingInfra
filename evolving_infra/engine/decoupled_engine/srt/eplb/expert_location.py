@@ -29,7 +29,9 @@ import torch.nn.functional as F
 from decoupled_engine.srt.environ import envs
 from decoupled_engine.srt.eplb.active_replicas import (
     ActiveLayout,
+    active_kernel_map,
     active_slot_ids,
+    active_slot_physical_ids,
     assign_active_slots,
     build_active_map,
     resolve_active_layout,
@@ -113,11 +115,15 @@ class ExpertLocationMetadata:
     logical_to_active_physical_map_num_valid: Optional[torch.Tensor] = None
     active_layout: Optional["ActiveLayout"] = None
     # With active_layout.store: the resident row in each active slot,
-    # (layers, ep_size, slots_per_rank) int64 on the CPU, -1 for a free slot; and
+    # (layers, ep_size, slots_per_rank) int64 on the CPU, -1 for a free slot;
     # physical id -> the MoE kernel's expert id, (layers, num_physical_experts + 1)
-    # int64, -1 for inactive rows and for the last (padding) entry.
+    # int64, -1 for inactive rows and for the last (padding) entry; the active map
+    # in the kernel's expert ids, (layers, num_logical_experts, X) int32; and the
+    # kernel's expert id -> physical id, (layers, ep_size * slots_per_rank) int64.
     active_slots: Optional[torch.Tensor] = None
     active_slot_ids: Optional[torch.Tensor] = None
+    logical_to_active_kernel_map: Optional[torch.Tensor] = None
+    active_slot_physical_ids: Optional[torch.Tensor] = None
 
     # -------------------------------- properties ------------------------------------
 
@@ -371,7 +377,7 @@ class ExpertLocationMetadata:
         )
 
         active_layout = active_map = active_num_valid = None
-        slots = slot_ids = None
+        slots = slot_ids = kernel_map = slot_physical_ids = None
         if get_exec().moe.ep_dispatch_algorithm == "active":
             num_logical_experts = logical_to_all_physical_map.shape[1]
             active_layout = resolve_active_layout(
@@ -391,9 +397,12 @@ class ExpertLocationMetadata:
                 num_extra_replicas=0,
             )
             if active_layout.store:
+                device = physical_to_logical_map.device
                 slots = assign_active_slots(active_map, active_layout)
-                slot_ids = active_slot_ids(
-                    slots, active_layout, device=physical_to_logical_map.device
+                slot_ids = active_slot_ids(slots, active_layout, device=device)
+                kernel_map = active_kernel_map(active_map, slot_ids)
+                slot_physical_ids = active_slot_physical_ids(
+                    slots, active_layout, device=device
                 )
 
         return ExpertLocationMetadata(
@@ -422,6 +431,8 @@ class ExpertLocationMetadata:
             active_layout=active_layout,
             active_slots=slots,
             active_slot_ids=slot_ids,
+            logical_to_active_kernel_map=kernel_map,
+            active_slot_physical_ids=slot_physical_ids,
         )
 
     # -------------------------------- mutation ------------------------------------
@@ -440,6 +451,12 @@ class ExpertLocationMetadata:
             slots = assign_active_slots(active_map, self.active_layout)
             self.active_slots.copy_(slots)
             self.active_slot_ids.copy_(active_slot_ids(slots, self.active_layout))
+            self.logical_to_active_kernel_map.copy_(
+                active_kernel_map(self.logical_to_active_physical_map, self.active_slot_ids)
+            )
+            self.active_slot_physical_ids.copy_(
+                active_slot_physical_ids(slots, self.active_layout)
+            )
 
     def update(
         self,
@@ -462,6 +479,8 @@ class ExpertLocationMetadata:
             "logical_to_active_physical_map_num_valid",
             "active_slots",
             "active_slot_ids",
+            "logical_to_active_kernel_map",
+            "active_slot_physical_ids",
         ]:
             other_field = getattr(other, field)
             self_field = getattr(self, field)

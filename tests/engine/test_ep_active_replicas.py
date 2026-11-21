@@ -137,6 +137,16 @@ def test_active_slots_number_each_ranks_active_rows():
         assert bool((ids[layer, :-1][inactive] == -1).all())
     # The same map gives the same slots on every rank.
     assert torch.equal(ar.assign_active_slots(active.clone(), layout), slots)
+    # The active map in the kernel's ids, and the row each kernel expert copies.
+    kernel_map = ar.active_kernel_map(active, ids)
+    assert kernel_map.dtype == torch.int32 and kernel_map.shape == active.shape
+    assert torch.equal(kernel_map < 0, active < 0)
+    physical_of = ar.active_slot_physical_ids(slots, layout)
+    assert physical_of.shape == (LAYERS, EP * 17)
+    held = active >= 0
+    for layer in range(LAYERS):
+        assert torch.equal(physical_of[layer, kernel_map[layer][held[layer]].long()],
+                           active[layer][held[layer]].long())
 
 
 def test_one_node_runs_each_expert_on_its_only_replica():

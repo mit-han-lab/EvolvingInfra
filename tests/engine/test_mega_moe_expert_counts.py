@@ -186,7 +186,7 @@ def _layer(recorder, rows, gate, received, calls):
         _mega_moe_buffer=lambda moe: buf,
         # As the real predicate: the gate takes no step without tokens.
         should_use_mega_gate=lambda moe, x, forward_batch: gate and x.shape[0] > 0,
-        run_mega_gate=lambda *args: MegaGateRouting(None, None, 1.0, True),
+        run_mega_gate=lambda *args, **kwargs: MegaGateRouting(None, None, 1.0, True),
         _mega_moe_mma_type=lambda experts: "fp8xfp4",
         _mega_moe_max_num_sms=lambda: None,
         get_global_expert_distribution_recorder=lambda: recorder,
@@ -232,7 +232,7 @@ def test_a_gate_routed_layer_records_through_the_kernel(kernel_counts):
         _device_sm=100,
         _mega_moe_buffer=lambda moe: buf,
         should_use_mega_gate=lambda *args: True,
-        run_mega_gate=lambda *args: MegaGateRouting(None, None, 1.0, True),
+        run_mega_gate=lambda *args, **kwargs: MegaGateRouting(None, None, 1.0, True),
         _mega_moe_mma_type=lambda experts: "fp8xfp4",
         _mega_moe_max_num_sms=lambda: None,
         get_global_expert_distribution_recorder=lambda: recorder,
