@@ -167,24 +167,75 @@ def _get_mega_moe_symm_buffer(
     return buf
 
 
-class MegaMoeWindow(NamedTuple):
-    """Under ``--ep-dispatch-algorithm active``, the resident rows of this rank
-    the kernel addresses: rows ``[start, start + size)`` of every rank's weights
-    are its experts, and ``ids`` maps an engine physical id to the kernel's."""
-
-    start: int
-    size: int
-    ids: torch.Tensor
+# The experts' expert-major Mega MoE tensors the active-slot store copies: the
+# weight and scale pairs, and the optional per-expert scales of NVFP4.
+_MEGA_MOE_EXPERT_PAIRS = ("mega_l1_weights", "mega_l2_weights")
+_MEGA_MOE_EXPERT_SCALES = ("mega_l1_alphas", "mega_l2_alphas", "mega_l2_act_scales")
+_MEGA_MOE_ACTIVE_SLOTS: list = []
 
 
-def mega_moe_window(experts) -> Optional[MegaMoeWindow]:
-    """The window of ``experts``, or None when the kernel addresses every row.
+def _as_bytes(tensor: torch.Tensor) -> torch.Tensor:
+    # index_select has no kernel for some 1-byte dtypes (packed FP4).
+    return tensor.view(torch.uint8) if tensor.element_size() == 1 else tensor
 
-    The kernel's expert count is limited (``active_replicas``); with an active
-    placement whose rows exceed it, each rank exposes a window of rows, and the
-    active replicas all lie inside the windows. The views are contiguous, so no
-    weight is copied."""
-    cached = getattr(experts, "_mega_moe_window", False)
+
+class MegaMoeActiveSlots:
+    """This rank's active-slot store for one MoE layer (``ActiveLayout.store``).
+
+    DeepGEMM's Mega MoE addresses at most 2048 experts over the EP group, fewer
+    than a node placement's resident rows over a wide decode group (24 x 96 for
+    DeepSeek-V4.1-Flash at EP24). The kernel only needs the active replicas, so it
+    addresses ``slots_per_rank`` slots per rank: ``tensors`` hold copies of the
+    rank's active rows, and ``ids`` (this layer's row of the placement's
+    ``active_slot_ids``, updated in place) turns an engine physical id into the
+    kernel's. The resident rows stay as they are; a switch of the active set
+    copies the slots again on the rank's own GPU (``refresh``)."""
+
+    def __init__(self, experts, metadata, ep_rank: int):
+        self.layer_id = experts.layer_id
+        self.ep_rank = ep_rank
+        self.metadata = metadata
+        self.ids = metadata.active_slot_ids[self.layer_id]
+        num_slots = metadata.active_layout.slots_per_rank
+
+        def store(tensor):
+            # The same strides as the rows: DeepGEMM's scales are MN-major and TMA aligned.
+            if tensor is None:
+                return None
+            return torch.empty_strided(
+                (num_slots, *tensor.shape[1:]),
+                tensor.stride(),
+                dtype=tensor.dtype,
+                device=tensor.device,
+            )
+
+        self.tensors = {}
+        self._pairs = []
+        for name in _MEGA_MOE_EXPERT_PAIRS + _MEGA_MOE_EXPERT_SCALES:
+            sources = getattr(experts, name, None)
+            pair = isinstance(sources, tuple)
+            copies = tuple(store(t) for t in sources) if pair else store(sources)
+            self.tensors[name] = copies
+            for source, copy in zip(sources, copies) if pair else [(sources, copies)]:
+                if source is not None:
+                    self._pairs.append((_as_bytes(source), _as_bytes(copy)))
+        self.nbytes = sum(copy.nbytes for _, copy in self._pairs)
+        self.refresh()
+
+    def refresh(self) -> None:
+        """Copy the active rows into the slots, stream-ordered with the forward
+        passes; a free slot gets row 0, which no id addresses."""
+        rows = self.metadata.active_slots[self.layer_id, self.ep_rank]
+        index = rows.clamp(min=0).to(self.ids.device)
+        for source, copy in self._pairs:
+            torch.index_select(source, 0, index, out=copy)
+
+
+def mega_moe_active_slots(experts) -> Optional[MegaMoeActiveSlots]:
+    """The active-slot store of ``experts``, or None when the kernel addresses
+    every resident row. Built (and filled) on first use, which
+    ``allocate_mega_moe_buffers`` makes happen before the KV cache is sized."""
+    cached = getattr(experts, "_mega_moe_active_slots", False)
     if cached is not False:
         return cached
     from decoupled_engine.srt.eplb.expert_location import (
@@ -192,44 +243,48 @@ def mega_moe_window(experts) -> Optional[MegaMoeWindow]:
     )
     from decoupled_engine.srt.runtime_context import get_parallel
 
-    window = None
+    slots = None
     metadata = (
         get_global_expert_location_metadata() if experts.uses_expert_location else None
     )
     layout = metadata.active_layout if metadata is not None else None
-    if layout is not None and layout.windowed:
+    if layout is not None and layout.store:
         if experts.num_fused_shared_experts:
             raise ValueError(
-                "A Mega MoE expert window cannot hold the per-rank shared-expert slot "
-                "of --enforce-shared-experts-fusion; DeepGEMM's in-kernel shared expert "
-                "(SGLANG_OPT_DEEPGEMM_MEGA_MOE_FUSE_SHARED_EXPERTS=1) works with it."
+                "The Mega MoE active-slot store cannot hold the per-rank shared-expert "
+                "slot of --enforce-shared-experts-fusion; DeepGEMM's in-kernel shared "
+                "expert (SGLANG_OPT_DEEPGEMM_MEGA_MOE_FUSE_SHARED_EXPERTS=1) works with it."
             )
         if _device_sm == 90:
-            raise ValueError("The Mega MoE expert window needs the SM100 kernel.")
-        window = MegaMoeWindow(
-            start=layout.offsets[get_parallel().moe_ep_rank],
-            size=layout.window,
-            ids=layout.window_ids(device=experts.w13_weight.device),
-        )
-    experts._mega_moe_window = window
-    return window
+            raise ValueError("The Mega MoE active-slot store needs the SM100 kernel.")
+        slots = MegaMoeActiveSlots(experts, metadata, get_parallel().moe_ep_rank)
+        _MEGA_MOE_ACTIVE_SLOTS.append(slots)
+    experts._mega_moe_active_slots = slots
+    return slots
+
+
+def refresh_mega_moe_active_slots() -> None:
+    """After a switch of the active set (``set_active_replicas``): copy every
+    store's new active rows."""
+    for slots in _MEGA_MOE_ACTIVE_SLOTS:
+        slots.refresh()
 
 
 def _mega_moe_num_experts(experts) -> int:
     """The experts of the EP group as the kernel sees them."""
-    window = mega_moe_window(experts)
-    if window is None:
+    slots = mega_moe_active_slots(experts)
+    if slots is None:
         return experts.num_experts
     from decoupled_engine.srt.runtime_context import get_parallel
 
-    return get_parallel().moe_ep_size * window.size
+    return get_parallel().moe_ep_size * slots.metadata.active_layout.slots_per_rank
 
 
-def _window_rows(tensor: Optional[torch.Tensor], window: Optional[MegaMoeWindow]):
-    """The window's rows of an expert-major tensor (a view)."""
-    if tensor is None or window is None:
-        return tensor
-    return tensor[window.start : window.start + window.size]
+def _mega_moe_expert_tensor(experts, slots: Optional[MegaMoeActiveSlots], name: str):
+    """An expert-major Mega MoE tensor (or pair) as the kernel addresses it."""
+    if slots is None:
+        return getattr(experts, name, None)
+    return slots.tensors[name]
 
 
 def is_mega_moe_experts_ready(experts) -> bool:
@@ -345,24 +400,36 @@ def _mega_moe_buffer(moe: DeepseekV2MoE):
 
 
 def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
-    """Allocate the MegaMoE symmetric buffers before the KV cache is sized, so the
-    KV budget charges them like the weights rather than the runtime slack."""
+    """Allocate the MegaMoE symmetric buffers, and the active-slot stores, before
+    the KV cache is sized, so the KV budget charges them like the weights rather
+    than the runtime slack."""
     if not get_moe_a2a_backend().is_megamoe() or _use_amd_flydsl_mega_moe():
         return
     from decoupled_engine.srt.models.deepseek_v2 import DeepseekV2MoE
 
     buffers = {}
+    stores = []
     for module in model.modules():
         if isinstance(module, DeepseekV2MoE) and is_mega_moe_experts_ready(
             module.experts
         ):
             buf = _mega_moe_buffer(module)
             buffers[id(buf)] = buf
+            slots = mega_moe_active_slots(module.experts)
+            if slots is not None:
+                stores.append(slots)
     if buffers:
         logger.info(
             "MegaMoE symmetric buffers resident before KV cache sizing: "
             f"{len(buffers)}, "
             f"{sum(b.buffer.nbytes for b in buffers.values()) / (1 << 30):.2f} GB"
+        )
+    if stores:
+        logger.info(
+            "MegaMoE active-slot stores: %d layers, %d slots per rank, %.2f GB",
+            len(stores),
+            stores[0].metadata.active_layout.slots_per_rank,
+            sum(s.nbytes for s in stores) / (1 << 30),
         )
 
 
@@ -442,9 +509,15 @@ def _run_mega_routed(
     # without tokens of its own too, and no rank records what it sends: a pass
     # counts each (token, expert) pair once, where it arrives, however each rank
     # routed (in the buffer, outside it, or not at all). SM90's kernel does not
-    # count, and a recorder without a row records selections on every rank.
+    # count, and a recorder without a row records selections on every rank, as
+    # does a layer with an active-slot store, whose kernel experts are its slots
+    # rather than the resident rows of the recorder's row.
     recorder = get_global_expert_distribution_recorder()
-    expert_counts = recorder.mega_moe_count_buffer() if _device_sm != 90 else None
+    expert_counts = (
+        recorder.mega_moe_count_buffer()
+        if _device_sm != 90 and mega_moe_active_slots(moe.experts) is None
+        else None
+    )
     with nullcontext() if expert_counts is None else recorder.disable_this_region():
         topk_ids, topk_weights, routed_scaling_factor, routing_in_buffer = (
             _mega_routing(
@@ -570,7 +643,7 @@ def run_mega_routed_experts(
 
     from decoupled_engine.srt.runtime_context import get_parallel
 
-    window = mega_moe_window(experts)
+    slots = mega_moe_active_slots(experts)
     num_max_tokens_per_rank = (
         envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
     )
@@ -642,9 +715,9 @@ def run_mega_routed_experts(
         mega_kwargs = {
             "recipe": (1, 1, 16),
             "use_x_scales": True,
-            "l1_alphas": _window_rows(experts.mega_l1_alphas, window),
-            "l2_alphas": _window_rows(experts.mega_l2_alphas, window),
-            "l2_act_scales": _window_rows(experts.mega_l2_act_scales, window),
+            "l1_alphas": _mega_moe_expert_tensor(experts, slots, "mega_l1_alphas"),
+            "l2_alphas": _mega_moe_expert_tensor(experts, slots, "mega_l2_alphas"),
+            "l2_act_scales": _mega_moe_expert_tensor(experts, slots, "mega_l2_act_scales"),
         }
         if experts._mega_moe_trtllm_layout:
             mega_kwargs["weight_layout"] = "trtllm"
@@ -697,18 +770,13 @@ def run_mega_routed_experts(
                 copy_topk=not routing_in_buffer,
             )
 
-    l1_weights, l2_weights = experts.mega_l1_weights, experts.mega_l2_weights
-    if window is not None:
+    l1_weights = _mega_moe_expert_tensor(experts, slots, "mega_l1_weights")
+    l2_weights = _mega_moe_expert_tensor(experts, slots, "mega_l2_weights")
+    if slots is not None:
         # The ids in the buffer are the engine's physical ids, which the gate's
-        # routing and the expert recorder use; the kernel numbers its experts
-        # within the windows.
+        # routing and the expert recorder use; the kernel numbers the active slots.
         topk_idx = buf.topk_idx[:num_tokens]
-        topk_idx.copy_(window.ids[topk_idx])
-        l1_weights = tuple(_window_rows(t, window) for t in l1_weights)
-        l2_weights = tuple(_window_rows(t, window) for t in l2_weights)
-        cumulative_local_expert_recv_stats = _window_rows(
-            cumulative_local_expert_recv_stats, window
-        )
+        topk_idx.copy_(slots.ids[topk_idx])
 
     # Allocate at least one row so y has a non-null CUDA data_ptr;
     # the DeepGEMM tvm-ffi binding rejects nullptr in convert_to_torch_tensor().

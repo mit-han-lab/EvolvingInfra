@@ -2578,10 +2578,10 @@ class Envs:
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS = EnvInt(2)
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_FUSE_SHARED_EXPERTS = EnvBool(True)
     SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
-    # --ep-dispatch-algorithm active: resident rows per rank the Mega MoE kernel
-    # addresses. 0: all of them while the group stays within 2048 experts and 64
-    # per rank, else 64 (the first rows on even nodes, the last on odd nodes).
-    SGLANG_OPT_DEEPGEMM_MEGA_MOE_EXPERT_WINDOW = EnvInt(0)
+    # --ep-dispatch-algorithm active: the Mega MoE kernel addresses each rank's
+    # active slots (copies of its active rows) instead of its resident rows. Off:
+    # only when the rows exceed the kernel's 2048 experts per group or 512 per rank.
+    SGLANG_OPT_DEEPGEMM_MEGA_MOE_ACTIVE_SLOTS = EnvBool(False)
 
     # ===================================================================
     # Top-k kernels

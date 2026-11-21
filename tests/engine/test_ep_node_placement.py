@@ -137,18 +137,6 @@ def test_a_prefill_node_and_the_decode_group_hold_the_same_rows(v41_counts):
         assert torch.equal(unit, prefill)
 
 
-def test_the_hottest_third_of_a_gpu_sits_in_the_rows_every_node_addresses(v41_counts):
-    placement, load = v41_counts
-    p2l = placement(1)
-    for layer in range(LAYERS):
-        for gpu in range(4):
-            rows = p2l[layer, gpu * 96 : (gpu + 1) * 96]
-            weights = load[layer, rows]
-            assert int(weights[32:64].min()) >= int(torch.cat([weights[:32], weights[64:]]).max())
-            first, last = int(weights[:32].sum()), int(weights[64:].sum())
-            assert abs(first - last) <= int(weights.max())  # dealt alternately: about even
-
-
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 def test_counts_on_the_device_place_one_node_and_repeat_it():
     # The engine moves the counts to its device; DeepSeek's EPLB returns the map on the CPU.

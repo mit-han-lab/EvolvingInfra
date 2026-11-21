@@ -153,7 +153,9 @@ def _moe(recorder=None):
 
     return SimpleNamespace(
         config=SimpleNamespace(hidden_size=8, moe_intermediate_size=8, num_experts_per_tok=3),
-        experts=SimpleNamespace(moe_runner_config=SimpleNamespace(swiglu_limit=None)),
+        experts=SimpleNamespace(
+            moe_runner_config=SimpleNamespace(swiglu_limit=None), uses_expert_location=False
+        ),
         num_fused_shared_experts=0,
         n_shared_experts=1,
         mega_shared_l1_weights=None,

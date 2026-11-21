@@ -232,7 +232,12 @@ class EPLBManager:
         """Choose the active replicas from the window's per-step counts
         (``[steps, layers, logical]``, summed over ranks) and install them in
         place. Rank 0 computes, every rank installs its broadcast, so all ranks
-        dispatch alike. No weight moves."""
+        dispatch alike. No weight moves; with the Mega MoE active-slot store each
+        rank copies its new active rows into the slots on its own GPU."""
+        from decoupled_engine.srt.layers.moe.mega_moe import (
+            refresh_mega_moe_active_slots,
+        )
+
         metadata = get_global_expert_location_metadata()
         active_map = torch.empty_like(metadata.logical_to_active_physical_map)
         num_valid = torch.empty_like(metadata.logical_to_active_physical_map_num_valid)
@@ -253,6 +258,7 @@ class EPLBManager:
         dist.broadcast(active_map, src=0)
         dist.broadcast(num_valid, src=0)
         metadata.set_active_replicas(active_map, num_valid)
+        refresh_mega_moe_active_slots()
         if dist.get_rank() == 0:
             logger.info(
                 "[EPLBManager] active replicas: %s, built in %.3fs",

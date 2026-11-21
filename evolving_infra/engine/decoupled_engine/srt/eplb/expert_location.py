@@ -29,8 +29,9 @@ import torch.nn.functional as F
 from decoupled_engine.srt.environ import envs
 from decoupled_engine.srt.eplb.active_replicas import (
     ActiveLayout,
+    active_slot_ids,
+    assign_active_slots,
     build_active_map,
-    order_rows_by_load,
     resolve_active_layout,
 )
 from decoupled_engine.srt.runtime_context import (
@@ -111,6 +112,12 @@ class ExpertLocationMetadata:
     logical_to_active_physical_map: Optional[torch.Tensor] = None
     logical_to_active_physical_map_num_valid: Optional[torch.Tensor] = None
     active_layout: Optional["ActiveLayout"] = None
+    # With active_layout.store: the resident row in each active slot,
+    # (layers, ep_size, slots_per_rank) int64 on the CPU, -1 for a free slot; and
+    # physical id -> the MoE kernel's expert id, (layers, num_physical_experts + 1)
+    # int64, -1 for inactive rows and for the last (padding) entry.
+    active_slots: Optional[torch.Tensor] = None
+    active_slot_ids: Optional[torch.Tensor] = None
 
     # -------------------------------- properties ------------------------------------
 
@@ -259,11 +266,10 @@ class ExpertLocationMetadata:
             # The same counts give the same rows on a one-node prefill engine and
             # in a decode group over several nodes.
             unit_num_physical_experts = num_physical_experts // num_units
-            rows_per_rank = num_physical_experts // common["ep_size"]
             physical_to_logical_map, _, _ = eplb_algorithms.rebalance_experts(
                 tokens_per_expert=logical_count,
                 num_physical_experts=unit_num_physical_experts,
-                num_local_physical_experts=rows_per_rank,
+                num_local_physical_experts=num_physical_experts // common["ep_size"],
                 num_groups=num_groups,
                 num_nodes=1,
                 algorithm=eplb_algorithms.compute_algorithm(
@@ -271,9 +277,6 @@ class ExpertLocationMetadata:
                     num_groups=num_groups,
                     num_nodes=1,
                 ),
-            )
-            physical_to_logical_map = order_rows_by_load(
-                physical_to_logical_map, logical_count.sum(0), rows_per_rank
             )
             return ExpertLocationMetadata.init_by_mapping(
                 model_config,
@@ -368,16 +371,16 @@ class ExpertLocationMetadata:
         )
 
         active_layout = active_map = active_num_valid = None
+        slots = slot_ids = None
         if get_exec().moe.ep_dispatch_algorithm == "active":
             num_logical_experts = logical_to_all_physical_map.shape[1]
             active_layout = resolve_active_layout(
                 num_logical_experts=num_logical_experts,
                 num_physical_experts=num_physical_experts,
                 ep_size=ep_size,
-                nnodes=get_parallel().nnodes,
                 num_extra_replicas=num_extra_active_replicas(ep_size),
                 mega_moe=get_exec().moe.moe_a2a_backend == "megamoe",
-                window_override=envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_EXPERT_WINDOW.get(),
+                force_store=envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_ACTIVE_SLOTS.get(),
             )
             # A balanced start without statistics; EPLB replaces it.
             active_map, active_num_valid = build_active_map(
@@ -387,6 +390,11 @@ class ExpertLocationMetadata:
                 num_logical_experts,
                 num_extra_replicas=0,
             )
+            if active_layout.store:
+                slots = assign_active_slots(active_map, active_layout)
+                slot_ids = active_slot_ids(
+                    slots, active_layout, device=physical_to_logical_map.device
+                )
 
         return ExpertLocationMetadata(
             physical_to_logical_map=physical_to_logical_map,
@@ -412,6 +420,8 @@ class ExpertLocationMetadata:
             logical_to_active_physical_map=active_map,
             logical_to_active_physical_map_num_valid=active_num_valid,
             active_layout=active_layout,
+            active_slots=slots,
+            active_slot_ids=slot_ids,
         )
 
     # -------------------------------- mutation ------------------------------------
@@ -420,10 +430,16 @@ class ExpertLocationMetadata:
         self, active_map: torch.Tensor, num_valid: torch.Tensor
     ) -> None:
         """Install another active set in place: captured CUDA graphs read the
-        same storage, so the next forward dispatches to the new replicas."""
+        same storage, so the next forward dispatches to the new replicas. With
+        the active-slot store the slots follow; the stores' weights are copied by
+        ``refresh_mega_moe_active_slots``."""
         assert self.logical_to_active_physical_map is not None
         self.logical_to_active_physical_map.copy_(active_map)
         self.logical_to_active_physical_map_num_valid.copy_(num_valid)
+        if self.active_slots is not None:
+            slots = assign_active_slots(active_map, self.active_layout)
+            self.active_slots.copy_(slots)
+            self.active_slot_ids.copy_(active_slot_ids(slots, self.active_layout))
 
     def update(
         self,
@@ -444,6 +460,8 @@ class ExpertLocationMetadata:
             "logical_to_rank_dispatch_physical_map",
             "logical_to_active_physical_map",
             "logical_to_active_physical_map_num_valid",
+            "active_slots",
+            "active_slot_ids",
         ]:
             other_field = getattr(other, field)
             self_field = getattr(self, field)

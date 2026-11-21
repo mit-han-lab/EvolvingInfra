@@ -15,7 +15,13 @@ as DeepSeek's EP decode layout keeps one redundant expert per GPU). The choice
 follows DeepSeek's EPLB rebalancer (replicate the expert whose next replica
 lowers the peak most, assign replicas against the peak rank load), over runs of
 consecutive steps of the statistics window, restricted to the replicas each
-rank holds and its kernel can address.
+rank holds. Any resident replica can be active.
+
+When the MoE kernel cannot address every resident row (DeepGEMM Mega MoE over
+an EP24 group of 96 rows per rank), it addresses ``slots_per_rank`` *active
+slots* per rank instead: each rank copies its active rows into an active-slot
+store (``layers/moe/mega_moe.py``), and ``active_slot_ids`` numbers the
+kernel's experts (``rank * slots_per_rank + slot``).
 """
 
 from __future__ import annotations
@@ -27,12 +33,12 @@ from typing import Optional, Tuple
 import numpy as np
 import torch
 
-# DeepGEMM Mega MoE: the symmetric buffer holds at most this many experts over
-# the EP group (MegaMoESignals::kNumMaxExperts, checked on the host when the
-# buffer is sized), and above this many per rank the kernel gives its epilogue
-# fewer registers (kUseMoreEpilogueRegisters).
+# DeepGEMM Mega MoE: the symmetric buffer's signal block holds per-expert
+# counters for at most this many experts over the EP group, and this many per
+# rank (MegaMoESignals::kNumMaxExperts / kNumMaxExpertsPerRank, asserted on the
+# host when the buffer is sized).
 MEGA_MOE_MAX_EXPERTS = 2048
-MEGA_MOE_MAX_EXPERTS_PER_RANK_FAST = 64
+MEGA_MOE_MAX_EXPERTS_PER_RANK = 512
 # The statistics window's steps are summed into at most this many buckets: the
 # map's cost grows with them, and a rebalance pauses every rank while rank 0
 # computes it.
@@ -41,45 +47,27 @@ MAX_STEP_BUCKETS = 32
 
 @dataclass(frozen=True)
 class ActiveLayout:
-    """Which resident rows each rank's MoE kernel addresses.
+    """What each rank's MoE kernel addresses.
 
-    Rank ``r`` addresses rows ``[offsets[r], offsets[r] + window)`` of its
-    ``rows_per_rank`` resident experts. Every resident row is addressable on at
-    least one rank; the active replicas are chosen among addressable rows.
+    Every resident row (``rows_per_rank`` per rank) can hold an active replica,
+    and every rank runs at most ``slots_per_rank`` of them. With ``store`` the
+    kernel addresses those active slots rather than the resident rows: each rank
+    copies its active rows into ``slots_per_rank`` slots.
     """
 
     ep_size: int
-    ranks_per_node: int
     rows_per_rank: int
-    window: int
-    offsets: Tuple[int, ...]
     slots_per_rank: int
+    store: bool
 
     @property
     def num_physical_experts(self) -> int:
         return self.ep_size * self.rows_per_rank
 
     @property
-    def windowed(self) -> bool:
-        return self.window < self.rows_per_rank
-
-    def addressable(self, device=None) -> torch.Tensor:
-        """``[num_physical_experts]`` bool: the slots inside their rank's window."""
-        rows = torch.arange(self.rows_per_rank, device=device)
-        offsets = torch.tensor(self.offsets, device=device).unsqueeze(1)
-        return ((rows >= offsets) & (rows < offsets + self.window)).flatten()
-
-    def window_ids(self, device=None) -> torch.Tensor:
-        """``[num_physical_experts + 1]`` int64: physical slot -> id in the
-        windowed expert space (``rank * window + row - offset``), -1 outside the
-        windows. The extra last entry is -1, so a padded ``-1`` id stays -1."""
-        slots = torch.arange(self.num_physical_experts, device=device)
-        rank, row = slots // self.rows_per_rank, slots % self.rows_per_rank
-        offsets = torch.tensor(self.offsets, device=device)[rank]
-        ids = torch.where(
-            self.addressable(device), rank * self.window + row - offsets, -1
-        )
-        return torch.cat([ids, ids.new_full((1,), -1)])
+    def kernel_experts_per_rank(self) -> int:
+        """The experts per rank the MoE kernel addresses."""
+        return self.slots_per_rank if self.store else self.rows_per_rank
 
 
 def resolve_active_layout(
@@ -87,99 +75,77 @@ def resolve_active_layout(
     num_logical_experts: int,
     num_physical_experts: int,
     ep_size: int,
-    nnodes: int,
     num_extra_replicas: int,
     mega_moe: bool,
-    window_override: int = 0,
+    force_store: bool = False,
 ) -> ActiveLayout:
-    """The windows and the active slots per rank for one placement.
+    """The active slots per rank of one placement, and whether the kernel needs
+    the active-slot store.
 
-    Without a kernel limit every row is addressable. With DeepGEMM Mega MoE
-    (``mega_moe``) the window keeps the group within the kernel's expert limit,
-    and within its fast epilogue where two nodes or more can still reach every
-    row: rank ``r`` on an even node addresses rows ``[0, window)``, on an odd
-    node ``[rows - window, rows)``, so two nodes reach every row when
-    ``2 * window >= rows``. One node addresses all its rows, as without a node
-    placement. ``window_override`` > 0 replaces the computed window.
+    A rank runs ``ceil((logical + extra) / ep_size)`` active replicas at most.
+    DeepGEMM Mega MoE (``mega_moe``) addresses at most ``MEGA_MOE_MAX_EXPERTS``
+    experts over the group and ``MEGA_MOE_MAX_EXPERTS_PER_RANK`` per rank; when
+    the resident rows exceed either, it addresses the active slots (the store).
+    ``force_store`` uses the store whenever the slots are fewer than the rows.
     """
     if num_physical_experts % ep_size != 0:
         raise ValueError(f"{num_physical_experts=} is not a multiple of {ep_size=}")
     rows = num_physical_experts // ep_size
-    ranks_per_node = ep_size // nnodes
-    fast = MEGA_MOE_MAX_EXPERTS_PER_RANK_FAST
-    if window_override > 0:
-        window = min(window_override, rows)
-    elif mega_moe:
-        window = min(rows, MEGA_MOE_MAX_EXPERTS // ep_size)
-        if nnodes >= 2 and window > fast and 2 * fast >= rows:
-            window = fast
-    else:
-        window = rows
-    if mega_moe and ep_size * window > MEGA_MOE_MAX_EXPERTS:
-        raise ValueError(
-            f"Mega MoE addresses at most {MEGA_MOE_MAX_EXPERTS} experts per EP group; "
-            f"{ep_size} ranks x {window} rows is more"
+    slots = math.ceil((num_logical_experts + num_extra_replicas) / ep_size)
+    store = False
+    if mega_moe:
+        too_many = (
+            ep_size * rows > MEGA_MOE_MAX_EXPERTS or rows > MEGA_MOE_MAX_EXPERTS_PER_RANK
         )
-    if window == rows:
-        offsets = (0,) * ep_size
-    elif nnodes < 2 or 2 * window < rows:
-        raise ValueError(
-            f"A Mega MoE window of {window} of {rows} resident rows per rank leaves "
-            f"rows no rank can address (needs 2 nodes or more and a window of at "
-            f"least {math.ceil(rows / 2)})"
-        )
-    else:
-        offsets = tuple(
-            0 if (rank // ranks_per_node) % 2 == 0 else rows - window
-            for rank in range(ep_size)
-        )
-    slots_per_rank = math.ceil((num_logical_experts + num_extra_replicas) / ep_size)
+        store = (too_many or force_store) and slots < rows
+        addressed = slots if store else rows
+        if ep_size * addressed > MEGA_MOE_MAX_EXPERTS or addressed > MEGA_MOE_MAX_EXPERTS_PER_RANK:
+            raise ValueError(
+                f"Mega MoE addresses at most {MEGA_MOE_MAX_EXPERTS} experts per EP group and "
+                f"{MEGA_MOE_MAX_EXPERTS_PER_RANK} per rank; {ep_size} ranks x {addressed} is more"
+            )
     return ActiveLayout(
         ep_size=ep_size,
-        ranks_per_node=ranks_per_node,
         rows_per_rank=rows,
-        window=window,
-        offsets=offsets,
-        slots_per_rank=slots_per_rank,
+        slots_per_rank=min(slots, rows) if store else slots,
+        store=store,
     )
 
 
-def order_rows_by_load(
-    physical_to_logical_map: torch.Tensor, load: torch.Tensor, rows_per_rank: int
-) -> torch.Tensor:
-    """Each rank's rows ordered for the Mega MoE windows of ``resolve_active_layout``.
+def assign_active_slots(active_map: torch.Tensor, layout: ActiveLayout) -> torch.Tensor:
+    """``[layers, ep_size, slots_per_rank]`` int64 on the CPU: the resident row
+    each active slot of each rank holds, the rank's active rows in increasing
+    order, then -1 for free slots. A pure function of the active map, so every
+    rank computes the same slots.
 
-    The most loaded third of a rank's experts goes to the middle rows, which the
-    windows of every node address, so the hottest experts can take an extra active
-    replica on any node. The rest is dealt between the first and the last third
-    (first, last, last, first, ...), which the even and the odd nodes address, so
-    both sides carry about the same load. The order depends only on the placement
-    and the counts: engines given the same counts hold the same rows.
+    ``active_map``: ``[layers, logical, X]`` physical ids, -1 padded."""
+    active = active_map.detach().to("cpu", torch.int64).numpy()
+    num_layers = active.shape[0]
+    ep_size, rows, slots = layout.ep_size, layout.rows_per_rank, layout.slots_per_rank
+    held = np.zeros((num_layers, ep_size, rows), dtype=bool)
+    layer, _, _ = np.nonzero(active >= 0)
+    physical = active[active >= 0]
+    held[layer, physical // rows, physical % rows] = True
+    if int(held.sum(-1).max(initial=0)) > slots:
+        raise ValueError(f"A rank runs more active replicas than its {slots} active slots")
+    out = np.full((num_layers, ep_size, slots), -1, dtype=np.int64)
+    layer, rank, row = np.nonzero(held)  # rows in increasing order per (layer, rank)
+    slot = np.cumsum(held, axis=-1)[layer, rank, row] - 1
+    out[layer, rank, slot] = row
+    return torch.from_numpy(out)
 
-    ``physical_to_logical_map``: ``[layers, physical]``; ``load``: ``[layers, logical]``,
-    on any device (the result is on the map's).
-    """
-    third = rows_per_rank // 3
-    if third == 0:
-        return physical_to_logical_map
-    load = load.to(physical_to_logical_map.device)
-    out = physical_to_logical_map.clone()
-    num_layers, num_physical = physical_to_logical_map.shape
-    rest = rows_per_rank - third
-    first = [i for i in range(rest) if i % 4 in (0, 3)]
-    last = [i for i in range(rest) if i % 4 in (1, 2)]
-    for layer in range(num_layers):
-        for start in range(0, num_physical, rows_per_rank):
-            experts = physical_to_logical_map[layer, start : start + rows_per_rank]
-            order = torch.argsort(
-                load[layer, experts.long()], descending=True, stable=True
-            )
-            ranked = experts[order]
-            others = ranked[third:]
-            out[layer, start : start + rows_per_rank] = torch.cat(
-                [others[first], ranked[:third], others[last]]
-            )
-    return out
+
+def active_slot_ids(slots: torch.Tensor, layout: ActiveLayout, device=None) -> torch.Tensor:
+    """``[layers, num_physical_experts + 1]`` int64: physical id -> the kernel's
+    expert id (``rank * slots_per_rank + slot``) for an active row, -1 for the
+    others. The extra last entry is -1, so a padded ``-1`` id stays -1."""
+    slots = slots.numpy()
+    num_layers, ep_size, per_rank = slots.shape
+    ids = np.full((num_layers, layout.num_physical_experts + 1), -1, dtype=np.int64)
+    layer, rank, slot = np.nonzero(slots >= 0)
+    ids[layer, rank * layout.rows_per_rank + slots[layer, rank, slot]] = rank * per_rank + slot
+    ids = torch.from_numpy(ids)
+    return ids if device is None else ids.to(device)
 
 
 def bucket_steps(tokens_per_expert: torch.Tensor, max_buckets: int = MAX_STEP_BUCKETS) -> torch.Tensor:
@@ -196,16 +162,15 @@ def bucket_steps(tokens_per_expert: torch.Tensor, max_buckets: int = MAX_STEP_BU
 def _candidate_slots(
     physical_to_logical_map: torch.Tensor, layout: ActiveLayout, num_logical: int
 ) -> np.ndarray:
-    """``[layers, logical, ranks]``: the addressable slot of each logical expert
-    on each rank (its first one), -1 where the rank has none."""
+    """``[layers, logical, ranks]``: the resident slot of each logical expert on
+    each rank (its first one), -1 where the rank has none."""
     p2l = physical_to_logical_map.detach().to("cpu", torch.int64)
     num_layers, num_physical = p2l.shape
     ranks = layout.ep_size
     slot = torch.arange(num_physical).expand(num_layers, -1)
     key = (torch.arange(num_layers).unsqueeze(1) * num_logical + p2l) * ranks + slot // layout.rows_per_rank
-    keep = layout.addressable(device="cpu").expand(num_layers, -1)
     first = torch.full((num_layers * num_logical * ranks,), num_physical, dtype=torch.int64)
-    first.scatter_reduce_(0, key[keep], slot[keep], reduce="amin")
+    first.scatter_reduce_(0, key.flatten(), slot.flatten(), reduce="amin")
     first[first == num_physical] = -1
     return first.view(num_layers, num_logical, ranks).numpy()
 
@@ -220,7 +185,7 @@ class _Assignment:
         self.slots, self.vectors, self.capacity = slots, vectors, capacity
         self.candidate = slots >= 0
         max_replicas = int(self.candidate.sum(-1).max())
-        # The ranks that address each expert, in rank order, -1 padded: the only
+        # The ranks that hold each expert, in rank order, -1 padded: the only
         # ranks a replica can go to.
         order = np.argsort(~self.candidate, axis=-1, kind="stable")[..., :max_replicas]
         self.ranks = np.where(np.take_along_axis(self.candidate, order, -1), order, -1)
@@ -233,8 +198,8 @@ class _Assignment:
         self.active = np.full((num_layers, num_logical, max_replicas), -1, dtype=np.int64)
 
     def room(self) -> np.ndarray:
-        """``[layers, logical]``: a rank that addresses the expert, does not run
-        it yet and has a free slot."""
+        """``[layers, logical]``: a rank that holds the expert, does not run it
+        yet and has a free slot."""
         free = (self.occupancy < self.capacity)[:, None, :]
         return (self.candidate & ~self.holds & free).any(-1)
 
@@ -298,7 +263,7 @@ def build_active_map(
     Returns ``(active_map [layers, logical, max_replicas], num_valid [layers,
     logical])``, int32 on the device of ``physical_to_logical_map``, -1 padded.
     First every logical expert gets one replica, the experts with the fewest
-    addressable ranks first, then the heaviest. Then each extra replica goes, as
+    ranks holding them first, then the heaviest. Then each extra replica goes, as
     in DeepSeek's EPLB, to the expert whose next replica lowers the per-bucket
     maximum per-replica load the most, among the experts that still have a rank
     with room. Runs on the CPU.
@@ -308,7 +273,7 @@ def build_active_map(
     slots = _candidate_slots(physical_to_logical_map, layout, num_logical_experts)
     num_candidates = (slots >= 0).sum(-1)
     if not (num_candidates > 0).all():
-        raise ValueError("Some logical experts are on no rank's addressable rows")
+        raise ValueError("Some logical experts are on no rank's resident rows")
     if tokens_per_expert is None:
         tokens = np.ones((1, num_layers, num_logical_experts))
         num_extra_replicas = 0
@@ -333,7 +298,7 @@ def build_active_map(
             left = layers[~placed]
             if not state.place(left, experts[left], vectors[left, experts[left]]).all():
                 raise ValueError(
-                    f"No addressable rank has room for a logical expert: "
+                    f"No rank holding a logical expert has room for it: "
                     f"{layout.slots_per_rank} active experts per rank are too few"
                 )
     state.capacity = layout.slots_per_rank
@@ -390,9 +355,10 @@ def describe_active_replicas(
     rank_load.scatter_add_(1, ranks.flatten(1), replica_load.flatten(1))
     balance = (rank_load.max(-1).values / rank_load.mean(-1).clamp(min=1e-6)).mean()
     extra = int(num_valid.sum()) - num_valid.numel()
+    kernel = f"{layout.slots_per_rank} active slots" if layout.store else "all rows"
     return (
         f"experts/rank {int(per_rank.min())}-{int(per_rank.max())} "
-        f"(window {layout.window} of {layout.rows_per_rank} rows), "
+        f"of {layout.rows_per_rank} rows (kernel: {kernel}), "
         f"extra replicas {extra / num_layers:.1f}/layer, "
         f"rank load max/mean {float(balance):.3f}"
     )
