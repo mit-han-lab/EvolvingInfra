@@ -39,6 +39,10 @@ ones and the upstream fixes backported after v0.5.23. The main changes:
   node (`--ep-placement-scope node`), so a node holds the same weights in any EP group, and
   single-active-replica dispatch over it (`--ep-dispatch-algorithm active`): every expert runs
   on one shared replica plus extras for hot experts, rebalanced by EPLB without moving weights.
+  With `--ep-redundant-experts-mode runtime` every GPU also holds redundant rows that a one-node
+  engine's EPLB rewrites from the live load, copying base rows between the node's GPUs only
+  (DeepInfer's planner and in-node shuffle); `--eplb-algorithm deepinfer_global` is DeepInfer's
+  placement algorithm.
 - **Model support**: DeepSeek-V4 attention and memory layout, plus speculative decoding and
   multimodal fixes for the tested models.
 
