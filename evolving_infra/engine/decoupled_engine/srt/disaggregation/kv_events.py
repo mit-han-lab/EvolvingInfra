@@ -547,6 +547,74 @@ def split_event_by_blocks(
         n_parts = min(n_blocks, n_parts + max(1, n_parts // 4))
 
 
+# Bounds of an event's encoded size, used to cut capped messages without
+# encoding the events first: a block hash is an int64 (at most 9 msgpack
+# bytes), a token id a vocabulary id below 2**32 (at most 5), a bigram token a
+# pair of them (11). The fixed part is measured once per event with its arrays
+# empty, plus slack for two array headers growing to array32 and a parent hash
+# that is set on a piece. A message is checked after its one encode and cut by
+# its encoded size where a bound did not hold.
+_HASH_BOUND = 9
+_TOKEN_BOUND = 5
+_PAIR_BOUND = 1 + 2 * _TOKEN_BOUND
+_FIXED_SLACK = 2 * 4 + _HASH_BOUND
+
+
+def _bounded_pieces(
+    event: Any, budget: int, encode: Callable[[Any], bytes]
+) -> list[tuple[Any, int]]:
+    """``event`` as consecutive events of its kind, cut at block boundaries as
+    ``split_event_by_blocks`` cuts them, but by encoded-size bounds instead of
+    encoding every candidate piece: [(event, size bound)]. An event that fits
+    or cannot be cut comes back whole."""
+    stored = isinstance(event, _STORED_EVENT_TYPES)
+    if not stored and not isinstance(event, _REMOVED_EVENT_TYPES):
+        return [(event, len(encode(event)))]
+    hashes = event.block_hashes
+    n_blocks = len(hashes)
+    if stored:
+        tokens = event.token_ids
+        empty = _with_fields(event, block_hashes=[], token_ids=[])
+        per_token = (
+            _PAIR_BOUND
+            if tokens and isinstance(tokens[0], (tuple, list))
+            else _TOKEN_BOUND
+        )
+        block_size = event.block_size
+        per_block = _HASH_BOUND + per_token * block_size
+        variable = _HASH_BOUND * n_blocks + per_token * len(tokens)
+    else:
+        empty = _with_fields(event, block_hashes=[])
+        per_block = _HASH_BOUND
+        variable = _HASH_BOUND * n_blocks
+    fixed = len(encode(empty)) + _FIXED_SLACK
+    if (
+        fixed + variable <= budget
+        or n_blocks < 2
+        or (stored and len(tokens) != n_blocks * block_size)
+    ):
+        return [(event, fixed + variable)]
+    per_piece = max(1, (budget - fixed) // per_block)
+    pieces = []
+    parent = event.parent_block_hash if stored else None
+    for start in range(0, n_blocks, per_piece):
+        piece_hashes = hashes[start : start + per_piece]
+        if stored:
+            piece = _with_fields(
+                event,
+                block_hashes=piece_hashes,
+                parent_block_hash=parent,
+                token_ids=tokens[
+                    start * block_size : (start + len(piece_hashes)) * block_size
+                ],
+            )
+            parent = piece_hashes[-1]
+        else:
+            piece = _with_fields(event, block_hashes=piece_hashes)
+        pieces.append((piece, fixed + per_block * len(piece_hashes)))
+    return pieces
+
+
 def cap_event_batch(
     batch: EventBatch,
     max_bytes: int,
@@ -556,12 +624,71 @@ def cap_event_batch(
     """The encoded messages that carry ``batch`` within the caps, and the
     number of its events that were split (SGLANG_KV_EVENTS_BATCH_PUBLISH).
 
-    A batch within the caps is one message, encoded as before. Otherwise its
-    events go out in order, as many per message as fit, every message with
-    the batch's ts and attn_dp_rank. Each event keeps its bytes, except one
-    that alone exceeds the byte budget: it is split at block boundaries
-    (``split_event_by_blocks``). A message exceeds ``max_bytes`` only when a
+    Events go out in order, as many per message as fit by their encoded-size
+    bounds, every message with the batch's ts and attn_dp_rank, and each
+    message is encoded once. A batch whose bound fits is one message, encoded
+    as before. An event whose bound alone exceeds the byte budget is split at
+    block boundaries (``_bounded_pieces``). A message that comes out above
+    ``max_bytes`` anyway (a bound did not hold) is cut by its encoded size
+    (``_cap_event_batch_exact``). A message exceeds ``max_bytes`` only when a
     single block does."""
+    events = batch.events
+
+    def make(group: list) -> EventBatch:
+        return type(batch)(ts=batch.ts, events=group, attn_dp_rank=batch.attn_dp_rank)
+
+    if max_bytes <= 0:
+        if max_events <= 0 or len(events) <= max_events:
+            return [encode(batch)], 0
+        return [
+            encode(make(events[start : start + max_events]))
+            for start in range(0, len(events), max_events)
+        ], 0
+    budget = max(1, max_bytes - len(encode(make([]))) - _ARRAY_HEADER_SLACK)
+    pieces: list[tuple[Any, int]] = []
+    n_split = 0
+    for event in events:
+        parts = _bounded_pieces(event, budget, encode)
+        if len(parts) > 1:
+            n_split += 1
+        pieces.extend(parts)
+    if len(pieces) == len(events) and sum(bound for _, bound in pieces) <= budget:
+        if max_events <= 0 or len(events) <= max_events:
+            return [encode(batch)], 0
+    messages: list[bytes] = []
+    group: list = []
+    group_bound = 0
+    for event, bound in pieces + [(None, 0)]:
+        if group and (
+            event is None
+            or group_bound + bound > budget
+            or (max_events > 0 and len(group) >= max_events)
+        ):
+            payload = encode(make(group))
+            if len(payload) > max_bytes:
+                parts, n = _cap_event_batch_exact(
+                    make(group), max_bytes, max_events, encode
+                )
+                messages.extend(parts)
+                n_split += n
+            else:
+                messages.append(payload)
+            group, group_bound = [], 0
+        if event is not None:
+            group.append(event)
+            group_bound += bound
+    return messages, n_split
+
+
+def _cap_event_batch_exact(
+    batch: EventBatch,
+    max_bytes: int,
+    max_events: int,
+    encode: Callable[[Any], bytes],
+) -> tuple[list[bytes], int]:
+    """``cap_event_batch`` by encoded sizes: each event and candidate piece is
+    encoded to measure it (``split_event_by_blocks``). The fallback for a
+    message whose bounds did not hold."""
     payload = encode(batch)
     events = batch.events
     if (max_bytes <= 0 or len(payload) <= max_bytes) and (
