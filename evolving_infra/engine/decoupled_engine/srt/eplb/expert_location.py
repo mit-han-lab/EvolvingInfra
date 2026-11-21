@@ -36,6 +36,7 @@ from decoupled_engine.srt.eplb.active_replicas import (
     assign_active_slots,
     bucket_steps,
     build_active_map,
+    replicas_by_expert,
     resolve_active_layout,
 )
 from decoupled_engine.srt.runtime_context import (
@@ -594,11 +595,18 @@ class ExpertLocationMetadata:
             ep_size=self.ep_size,
             moe_ep_rank=self.moe_ep_rank,
         )
-        self.logical_to_all_physical_map_cpu.copy_(all_physical)
-        self.logical_to_all_physical_map.copy_(all_physical, non_blocking=True)
-        self.logical_to_all_physical_map_num_valid.copy_(
-            (all_physical != -1).sum(-1), non_blocking=True
+        num_valid = (all_physical != -1).sum(-1)
+        # Every entry past the longest list, before and after, stays -1: copy only
+        # the columns that can change (an expert has a few replicas, the lists are
+        # as wide as the physical slots).
+        width = max(
+            int(num_valid.max()), int(self.logical_to_all_physical_map_num_valid.max())
         )
+        self.logical_to_all_physical_map_cpu[..., :width].copy_(all_physical[..., :width])
+        self.logical_to_all_physical_map[..., :width].copy_(
+            all_physical[..., :width], non_blocking=True
+        )
+        self.logical_to_all_physical_map_num_valid.copy_(num_valid, non_blocking=True)
         if self.logical_to_active_physical_map is not None:
             active_map, num_valid = all_replicas_active_map(
                 new_cpu,
@@ -992,32 +1000,29 @@ def logical_to_all_physical_map_vectorized(
     CPU without Python loops: each expert's slots in order, replaced with an
     a2a backend by the nearest one (this GPU's, else this node's when that
     narrows the choice)."""
-    p2l = physical_to_logical_map.to("cpu", torch.int64)
-    num_layers, num_physical = p2l.shape
-    slots = torch.arange(num_physical)
-    holds = p2l.unsqueeze(1) == torch.arange(num_logical_experts).view(1, -1, 1)
-    keyed = torch.where(holds, slots, num_physical)
-    ordered = keyed.sort(-1).values
-    out = torch.where(ordered < num_physical, ordered, -1)
-    if moe_ep_rank is None or get_exec().moe.moe_a2a_backend == "none":
-        return out
-    per_gpu = num_physical // ep_size
-    num_all = holds.sum(-1)
-    first_gpu = torch.where(
-        holds & (slots // per_gpu == moe_ep_rank), slots, num_physical
-    ).min(-1).values
-    pick = torch.where((num_all > 1) & (first_gpu < num_physical), first_gpu, -1)
-    if _prefer_same_node_experts():
-        gpus_per_node = get_parallel().ep_size // get_parallel().nnodes
-        per_node = per_gpu * gpus_per_node
-        on_node = holds & (slots // per_node == moe_ep_rank // gpus_per_node)
-        num_node = on_node.sum(-1)
-        first_node = torch.where(on_node, slots, num_physical).min(-1).values
-        narrows = (num_all > 1) & (pick < 0) & (num_node > 0) & (num_node < num_all)
-        pick = torch.where(narrows, first_node, pick)
-    collapsed = pick >= 0
-    out[collapsed] = -1
-    out[..., 0] = torch.where(collapsed, pick, out[..., 0])
+    num_physical = physical_to_logical_map.shape[1]
+    slots, num_all = replicas_by_expert(physical_to_logical_map, num_logical_experts)
+    out = torch.full((*num_all.shape, num_physical), -1, dtype=torch.int64)
+    if moe_ep_rank is not None and get_exec().moe.moe_a2a_backend != "none":
+        valid = slots >= 0
+        per_gpu = num_physical // ep_size
+        first_gpu = torch.where(
+            valid & (slots // per_gpu == moe_ep_rank), slots, num_physical
+        ).min(-1).values
+        pick = torch.where((num_all > 1) & (first_gpu < num_physical), first_gpu, -1)
+        if _prefer_same_node_experts():
+            gpus_per_node = get_parallel().ep_size // get_parallel().nnodes
+            on_node = valid & (
+                slots // (per_gpu * gpus_per_node) == moe_ep_rank // gpus_per_node
+            )
+            num_node = on_node.sum(-1)
+            first_node = torch.where(on_node, slots, num_physical).min(-1).values
+            narrows = (num_all > 1) & (pick < 0) & (num_node > 0) & (num_node < num_all)
+            pick = torch.where(narrows, first_node, pick)
+        collapsed = pick >= 0
+        slots[collapsed] = -1
+        slots[..., 0] = torch.where(collapsed, pick, slots[..., 0])
+    out[..., : slots.shape[-1]] = slots
     return out
 
 

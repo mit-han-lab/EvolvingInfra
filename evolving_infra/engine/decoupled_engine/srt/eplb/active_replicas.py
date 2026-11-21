@@ -166,24 +166,44 @@ def active_slot_physical_ids(slots: torch.Tensor, layout: ActiveLayout, device=N
     return ids if device is None else ids.to(device)
 
 
+def replicas_by_expert(
+    physical_to_logical_map: torch.Tensor, num_logical_experts: int
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Each logical expert's slots in slot order: ``(slots [layers, logical,
+    most replicas], counts [layers, logical])``, int64 on the CPU, -1 padded.
+    One stable sort per layer: O(layers x slots)."""
+    p2l = physical_to_logical_map.to("cpu", torch.int64)
+    num_layers, num_physical = p2l.shape
+    order = torch.argsort(p2l, dim=1, stable=True)
+    experts = torch.gather(p2l, 1, order)
+    counts = torch.zeros(num_layers, num_logical_experts, dtype=torch.int64)
+    counts.scatter_add_(1, p2l, torch.ones_like(p2l))
+    starts = counts.cumsum(1) - counts
+    position = torch.arange(num_physical).expand(num_layers, -1) - torch.gather(
+        starts, 1, experts
+    )
+    slots = torch.full(
+        (num_layers, num_logical_experts, int(counts.max())), -1, dtype=torch.int64
+    )
+    rows = torch.arange(num_layers).unsqueeze(1).expand(-1, num_physical)
+    slots[rows, experts, position] = order
+    return slots, counts
+
+
 def all_replicas_active_map(
     physical_to_logical_map: torch.Tensor, num_logical_experts: int, width: int
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Every replica active: ``(active_map [layers, logical, width], num_valid
     [layers, logical])``, int32 on the CPU, each expert's slots in order, -1
     padded. ``width`` bounds the replicas of an expert (one per GPU of a node)."""
-    p2l = physical_to_logical_map.to("cpu", torch.int64)
-    num_physical = p2l.shape[1]
-    holds = p2l.unsqueeze(1) == torch.arange(num_logical_experts).view(1, -1, 1)
-    num_valid = holds.sum(-1)
-    if int(num_valid.max()) > width:
+    slots, counts = replicas_by_expert(physical_to_logical_map, num_logical_experts)
+    if slots.shape[-1] > width:
         raise ValueError(
-            f"An expert has {int(num_valid.max())} replicas; the active map holds {width}"
+            f"An expert has {slots.shape[-1]} replicas; the active map holds {width}"
         )
-    slots = torch.where(holds, torch.arange(num_physical), num_physical)
-    ordered = slots.sort(-1).values[..., :width]
-    active = torch.where(ordered < num_physical, ordered, -1)
-    return active.to(torch.int32), num_valid.to(torch.int32)
+    active = torch.full((*counts.shape, width), -1, dtype=torch.int32)
+    active[..., : slots.shape[-1]] = slots.to(torch.int32)
+    return active, counts.to(torch.int32)
 
 
 def bucket_steps(tokens_per_expert: torch.Tensor, max_buckets: int = MAX_STEP_BUCKETS) -> torch.Tensor:
