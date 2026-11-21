@@ -1743,7 +1743,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         glue_route = (
             self._metadata_glue is not None
             and not self._metadata_glue.disabled
-            and raw_bs == bs
+            and (raw_bs == bs or self._glues_padded_replay(forward_batch, raw_bs))
             and not self.enable_two_batch_overlap
             and not self.enable_pdmux
             and self.model_runner.lora_manager is None
@@ -1802,7 +1802,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 cast(ForwardBatch, fb_view)
             )
         if glue_key is not None:
-            self._glue_draft_inputs(fb_view)
+            self._glue_draft_inputs(fb_view, num_tokens=num_tokens)
             with self._prep_attention_variant(attention_variant):
                 self._metadata_glue.run(attn_backend, fb_view, glue_key)
         else:
@@ -1964,13 +1964,32 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 glue.eager,
             )
 
-    def _glue_draft_inputs(self, fb_view) -> None:
+    def _glues_padded_replay(self, forward_batch: ForwardBatch, raw_bs: int) -> bool:
+        """Whether a padded replay (DP attention pads every rank's batch to the group's
+        bucket) also runs its metadata prep through the glue graph: the DSpark draft
+        prep, whose inputs then all have the padded batch's shapes. fill_from resets
+        the padded rows of its slots to the values the eager prep pads with (slot 0,
+        the sequence-length sentinel), so one graph per padded batch size serves every
+        raw batch size below it."""
+        out_cache_loc = forward_batch.out_cache_loc
+        return (
+            self._draft_metadata_glue
+            and raw_bs > 0
+            and not forward_batch.forward_mode.is_idle()
+            and out_cache_loc is not None
+            and out_cache_loc.shape[0] == raw_bs * self.captured_req_width
+        )
+
+    def _glue_draft_inputs(self, fb_view, *, num_tokens: int) -> None:
         """The draft glue graph reads its inputs by address: out_cache_loc from the
-        registry slot fill_from just wrote, not the step's own (fresh) tensor."""
+        registry slot fill_from just wrote, not the step's own (fresh) tensor; a
+        padded replay reads the padded rows too (``num_tokens``, reset by fill_from)."""
         if (
             self._draft_metadata_glue or self._target_metadata_glue
         ) and fb_view.out_cache_loc is not None:
             n = fb_view.out_cache_loc.shape[0]
+            if fb_view.num_padding:
+                n = num_tokens
             fb_view.out_cache_loc = self.buffers.out_cache_loc[:n]
 
     def _ragged_graph_num_tokens(self, total_verify_tokens: int) -> int:
