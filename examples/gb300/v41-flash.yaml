@@ -52,6 +52,9 @@ roles:
       - --chunked-prefill-size=65536      # a decode worker prefills only a failed import's fallback
     engine_env:
       SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK: 16384  # smaller MegaMoE buffers, more KV
+      # A finished request's write-through to the host tier with SM kernels: the staged path copies the small
+      # per-page rows of the DSv4 pools with one cudaMemcpyAsync each, on the scheduler thread of a lockstep rank.
+      SGLANG_HICACHE_WRITE_BACK_SM_COPY: 1
 router_args:
   - --pd-late-decode=off                   # late decode choice needs single-engine workers (no DP attention)
   - --symmetric-pd-p-select=cache-first    # the cost function reads single-DP-rank load snapshots

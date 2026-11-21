@@ -238,6 +238,9 @@ def test_v41_6p6d_config_is_a_static_dp4_split(stack):
     assert all("--enable-request-time-stats-logging" in argv and "--speculative-algorithm=DSPARK" in argv
                for argv in (p, d))
     assert all("--enable-dp-attention-local-control-broadcast" in argv for argv in (p, d))
+    prefill_env, decode_env = (s.engine_env(w) for w in s.workers)
+    assert decode_env["SGLANG_HICACHE_WRITE_BACK_SM_COPY"] == "1"
+    assert "SGLANG_HICACHE_WRITE_BACK_SM_COPY" not in prefill_env
     with pytest.raises(SystemExit):
         stack(["--config", "examples/gb300/v41-flash-6p6d-ep4.yaml", "--planner"])
 

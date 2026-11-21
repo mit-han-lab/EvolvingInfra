@@ -46,7 +46,10 @@ and score it with `benchmarks/replay/score.py <dir> --skip-s 1800 --window-s 360
 [`v41-flash.yaml`](v41-flash.yaml) serves DeepSeek-V4.1-Flash with one worker per 4-GPU node:
 DP attention over the node's 4 GPUs, experts over the same 4 GPUs (EP4, DeepGEMM Mega MoE),
 DSpark speculative decoding with 5 drafts, and DeepSeek's EPLB values for each starting role
-(`roles`). [`v41-flash-6p6d-ep4.yaml`](v41-flash-6p6d-ep4.yaml) is a static split on 12 nodes,
+(`roles`). A decode worker writes a finished request's KV through to its host tier with SM
+kernels (`SGLANG_HICACHE_WRITE_BACK_SM_COPY`): the staged copy-engine path issues one copy per
+small page of the DSv4 pools on the scheduler thread, which every DP rank of the worker waits
+for. [`v41-flash-6p6d-ep4.yaml`](v41-flash-6p6d-ep4.yaml) is a static split on 12 nodes,
 6 prefill and 6 decode workers, with the EOS masked for trace replay. Its engines log a
 `ReqTimeStats` line per finished request: on a prefill worker the request's prefill leg ends
 when its prefill completes, so its entry time plus its queue and forward durations is the time
