@@ -278,8 +278,7 @@ def test_v41_6p1d_config_is_one_ep24_decode_worker_over_six_nodes(stack):
     assert "--ep-size=4" in p and "--ep-size=24" in d and "--ep-size=4" not in d
     assert "--max-running-requests=3072" in d and "--chunked-prefill-size=393216" in d
     assert d[d.index("--nnodes") + 1] == "6" and "--enable-request-time-stats-logging" in d
-    assert d[d.index("--tokenizer-worker-num") + 1] == "12" and "--stream-interval=16" in d
-    assert "--stream-interval=16" not in p and "--tokenizer-worker-num" not in p
+    assert d[d.index("--tokenizer-worker-num") + 1] == "12" and "--tokenizer-worker-num" not in p
     with pytest.raises(SystemExit):
         stack(["--config", "examples/gb300/v41-flash-6p1d-ep24.yaml", "--planner"])
 
