@@ -80,14 +80,28 @@ def test_a_turn_stays_on_its_rank_when_that_rank_has_the_longest_queue():
     assert placement.place(prompt + list(range(9000, 9064)), {"transfer_id": 2}, None) == holder
 
 
-def test_ranks_imbalanced_by_requests_take_the_least_loaded_rank():
-    # The router's imbalance fast path: more than 32 requests apart and more than 1.1 times the least loaded.
+def test_a_turn_stays_on_its_rank_while_every_rank_is_busy_even_with_far_more_requests_there():
+    # A replay's cold start at c=2048: every rank holds millions of queued tokens, and the holder 70 more requests
+    # than each other rank.
+    placement = SymmetricDpPlacement(dp_size=4, page_size=PAGE)
+    prompt = list(range(4096))
+    holder = placement.place(prompt, {"transfer_id": 1}, None)
+    placement.update_loads([snapshot(r, 6_349_056 if r == holder else 4_989_056, 2.0, waiting=80 if r == holder else 10)
+                            for r in range(4)])
+    assert placement.place(prompt + list(range(9000, 9064)), {"transfer_id": 2}, None) == holder
+
+
+def test_a_turn_stays_on_its_rank_when_another_rank_is_idle():
+    # The holder has more queued tokens than the whole prompt and 80 requests; another rank has nothing. There the
+    # turn would compute its prompt again: in the 6P6D replay at c=2048, turns moved like this cached 37.5% of their
+    # prompts, against 97% on their own rank.
     placement = SymmetricDpPlacement(dp_size=4, page_size=PAGE)
     prompt = list(range(64))
     holder = placement.place(prompt, {"transfer_id": 1}, None)
-    other = (holder + 1) % 4
-    placement.update_loads([snapshot(r, 0, 2.0, waiting=10 if r == other else 80) for r in range(4)])
-    assert placement.place(prompt + [1, 2, 3, 4], {"transfer_id": 2}, None) == other
+    idle = (holder + 1) % 4
+    placement.update_loads([snapshot(r, 0 if r == idle else 10_000, 2.0, waiting=0 if r == idle else 80)
+                            for r in range(4)])
+    assert placement.place(prompt + [1, 2, 3, 4], {"transfer_id": 2}, None) == holder
 
 
 def test_stale_snapshots_keep_the_queue_estimate():

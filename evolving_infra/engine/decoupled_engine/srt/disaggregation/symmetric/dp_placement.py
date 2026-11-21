@@ -9,27 +9,25 @@ router addresses whole workers. The worker's DP controller places requests:
   ``planes.import_dp_rank(transfer_id)``. The prefill leg's owner computes the
   same rank and sends its publications there, so the two legs meet without a
   message between the workers.
-- Every other request (prefill legs, local requests) is placed by the router's
-  cache-first prefill selection (``select_p_cache_first`` in
-  ``router/core/src/scheduler/placement.rs``), applied to the worker's DP ranks
-  with the router's default thresholds:
-  1. if the ranks' requests are imbalanced (the most loaded rank has more
-     than ``BALANCE_ABS_REQS`` more requests and more than ``BALANCE_REL``
-     times the least loaded rank's), the least-loaded rank;
-  2. else, if the ranks holding the longest prefix of the prompt hold more
-     than ``CACHE_THRESHOLD`` of it, the least loaded of them;
-  3. else the least-loaded rank.
+- Every other request (prefill legs, local requests) is placed by cache
+  affinity:
+  1. if the ranks holding the longest prefix of the prompt hold more than
+     ``CACHE_THRESHOLD`` of it, the least loaded of them;
+  2. else the least-loaded rank.
 
   Least loaded means fewest requests, then fewest queued uncached tokens.
   A rank's load comes from its last load snapshot (waiting and running
   requests, ``num_waiting_uncached_tokens``), plus the requests placed since.
   What a rank holds is what this controller sent it: a chained hash per prompt
   page records the ranks that received that page. A conversation's next turn
-  therefore returns to the rank that holds its previous turn, also when that
-  rank's queue is longer, while a prefix that every rank holds (a shared
-  system prompt) prefers no rank. Queued tokens do not outweigh a hit: on a
-  saturated worker the ranks' queues differ by more than a whole prompt, and a
-  turn sent away from its rank computes its whole prompt again.
+  therefore returns to the rank that holds its previous turn, while a prefix
+  that every rank holds (a shared system prompt) prefers no rank.
+
+  No load state moves a cached prompt off the ranks that hold it: not more
+  requests, a longer queue, or an idle rank. A rank cannot read another
+  rank's KV, so a moved turn computes its whole prompt again, and the ranks
+  of a DP-attention worker step together, so that work delays every rank.
+  Sessions spread over the ranks through their first, uncached prompts.
 """
 
 from __future__ import annotations
@@ -39,10 +37,8 @@ from typing import Any, List, Mapping, Optional, Sequence
 
 from decoupled_engine.srt.disaggregation.symmetric.planes import import_dp_rank
 
-# The router's cache-first defaults (placement.rs: default_balance_abs_reqs,
-# default_balance_rel, default_cache_threshold).
-BALANCE_ABS_REQS = 32
-BALANCE_REL = 1.1
+# The share of a prompt a rank must hold to win on cache, as the router's
+# cache-first default (placement.rs: default_cache_threshold).
 CACHE_THRESHOLD = 0.5
 # Pages whose ranks are remembered; the least recently placed are dropped
 # first. A worker needs the pages of the prompts of the conversations it
@@ -107,9 +103,6 @@ class SymmetricDpPlacement:
         def least_loaded(candidates) -> int:
             return min(candidates, key=lambda r: (self._reqs[r], self._queued[r], r))
 
-        low, high = min(self._reqs), max(self._reqs)
-        if high - low > BALANCE_ABS_REQS and high > low * BALANCE_REL:
-            return least_loaded(ranks)
         best = max(held)
         if best > 0 and best * self.page_size > CACHE_THRESHOLD * prompt_len:
             return least_loaded([r for r in ranks if held[r] == best])
