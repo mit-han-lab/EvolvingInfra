@@ -473,7 +473,8 @@ class KVCacheEventRecorder:
         # for lower-tier insertions (e.g. StorageMedium.CPU for host/L2 cache).
         # ``lazy`` (host->device load-back): with SGLANG_KV_EVENTS_LAZY_LOAD_BACK
         # the events are built at take(); otherwise (or for unigram bigram
-        # pages, whose variant bookkeeping must happen now) as below.
+        # pages, whose variant bookkeeping must happen now) as below, merged
+        # in one pass with SGLANG_KV_EVENTS_LAZY_FAST_BUILD.
         gate = self.d_role_gate
         if gate is not None and not gate.allow_store(node):
             return
@@ -517,6 +518,27 @@ class KVCacheEventRecorder:
             self._lazy_n[0] += 1
             self._lazy_tick()
             return
+        if self.lazy_fast and not unigram:
+            # The per-page events below coalesce among themselves into one event for
+            # the full pages and one for a short last page; build those directly. A
+            # long node (a finished decode leg's prompt, its host copy) would otherwise
+            # build one event and one token list per page on the scheduler thread.
+            events = self._merged_store_events(
+                node.key.token_ids,
+                len(node.key),
+                is_bigram,
+                node.key.cache_salt,
+                event_hash_values,
+                parent_block_hash,
+                medium,
+                namespace_seed,
+                session_id,
+                lora_name,
+            )
+            if events is not None:
+                for event in events:
+                    self.enqueue(event)
+                return
 
         page_index = 0
         logical_len = len(node.key)
@@ -653,29 +675,55 @@ class KVCacheEventRecorder:
         queue tail then gives what coalescing the pages one by one gives.
         Returns None (use the per-page path) if the entry is shorter than its
         pages need, where the per-page path would raise."""
-        raw, n, ps = entry.raw, entry.logical_len, self.page_size
+        return self._merged_store_events(
+            entry.raw,
+            entry.logical_len,
+            entry.is_bigram,
+            entry.cache_salt,
+            entry.hash_values,
+            entry.parent_block_hash,
+            entry.medium,
+            entry.namespace_seed,
+            entry.session_id,
+            entry.lora_name,
+        )
+
+    def _merged_store_events(
+        self,
+        raw,
+        n,
+        is_bigram,
+        cache_salt,
+        hash_values,
+        parent_block_hash,
+        medium,
+        namespace_seed,
+        session_id,
+        lora_name,
+    ) -> Optional[list]:
+        """A node's per-page store events coalesced among themselves, built
+        without per-page objects (see ``_lazy_events_merged``). None where the
+        per-page path would raise."""
+        ps = self.page_size
         if n <= 0:
             return []
-        if entry.is_bigram:
+        if is_bigram:
             tokens = list(zip(raw[0:n], raw[1 : n + 1]))
         else:
             tokens = list(raw[0:n])
         n_pages = (n + ps - 1) // ps
-        if len(tokens) != n or len(entry.hash_values) < n_pages:
+        if len(tokens) != n or len(hash_values) < n_pages:
             return None
-        seed = entry.namespace_seed
         hashes = [
-            namespaced_block_hash(hash_str_to_int64(h), namespace_seed=seed)
-            for h in entry.hash_values[:n_pages]
+            namespaced_block_hash(hash_str_to_int64(h), namespace_seed=namespace_seed)
+            for h in hash_values[:n_pages]
         ]
         full = n // ps
         segments = []
         if full:
-            segments.append(
-                (hashes[:full], entry.parent_block_hash, tokens[: full * ps], ps)
-            )
+            segments.append((hashes[:full], parent_block_hash, tokens[: full * ps], ps))
         if n > full * ps:
-            parent = hashes[full - 1] if full else entry.parent_block_hash
+            parent = hashes[full - 1] if full else parent_block_hash
             segments.append(
                 ([hashes[full]], parent, tokens[full * ps :], n - full * ps)
             )
@@ -688,10 +736,10 @@ class KVCacheEventRecorder:
                     token_ids=token_ids,
                     block_size=size,
                     lora_id=None,
-                    medium=entry.medium,
-                    cache_salt=entry.cache_salt,
-                    session_id=entry.session_id,
-                    lora_name=entry.lora_name,
+                    medium=medium,
+                    cache_salt=cache_salt,
+                    session_id=session_id,
+                    lora_name=lora_name,
                 )
             )
         return events

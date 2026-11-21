@@ -1236,6 +1236,10 @@ class Envs:
     # the P result path. With SGLANG_KV_EVENTS_LAZY_LOAD_BACK_CHECK on, the
     # commit-time events are still published, and the merged build is also
     # compared with the per-page build (fast_build counters in the 6f line).
+    # The eager stores (a finished request's insert, a write-through's host
+    # copy) are built the same way at record time: on a decode worker a
+    # finished 150K-token request otherwise builds ~600 per-page events twice
+    # on the scheduler thread.
     SGLANG_KV_EVENTS_LAZY_FAST_BUILD = EnvBool(False)
     # Batched KV-event publication, one flush per scheduler pass. Each
     # publish_kv_events() call of the result path (report_prefill_stats,
