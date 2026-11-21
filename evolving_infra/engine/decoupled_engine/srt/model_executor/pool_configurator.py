@@ -1269,10 +1269,12 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             if not self.paged_draft_layers:
                 self.swa_ratio = 0
         self.swa_prefix_tails = self._resolve_swa_prefix_tails()
-        # Without --swa-prefix-tails, calculate_pool_sizes raises the tail count to one
-        # per prefill chunk of the full pool once the available bytes are known.
+        # --swa-prefix-tails-from-pool without --swa-prefix-tails: calculate_pool_sizes
+        # raises the tail count to one per prefill chunk of the full pool once the
+        # available bytes are known.
         self._swa_tails_follow_pool = (
-            get_schedule().swa_prefix_tails is None
+            bool(getattr(get_schedule(), "swa_prefix_tails_from_pool", False))
+            and get_schedule().swa_prefix_tails is None
             and self.swa_prefix_tails > 0
             and not self.encoder_replay
         )

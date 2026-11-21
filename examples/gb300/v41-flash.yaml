@@ -44,6 +44,7 @@ roles:
       - --ep-num-redundant-experts=16
       - --expert-distribution-recorder-buffer-size=100
       - --eplb-rebalance-num-iterations=1000
+      - --swa-prefix-tails-from-pool      # one SWA tail per prefill chunk of the full pool: cached prompts stay reusable
   decode:
     engine_args:
       - --max-running-requests=512
