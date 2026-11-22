@@ -1755,6 +1755,39 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             return original
         return self.forward_mode
 
+    def _materialize_idle_extend(self, num_tokens: int) -> None:
+        """Fabricate one dummy request of ``num_tokens`` rows on an empty (idle)
+        rank of a MAX_LEN step (see prepare_mlp_sync_batch).
+
+        Its device fields are filled on the device. A tensor built from a host
+        list is a pageable host-to-device copy, which holds the scheduler thread
+        until the stream drains. Here that is the previous forward, and under
+        MegaMoE that forward waits for every DP rank's launches. So an idle
+        rank could start launching only after the whole previous step had
+        finished, which left the GPUs idle at every step boundary."""
+        dev = self.seq_lens.device
+        self.extend_num_tokens = num_tokens
+        self.extend_seq_lens = torch.full(
+            (1,), num_tokens, dtype=torch.int32, device=dev
+        )
+        self.extend_prefix_lens = torch.zeros(1, dtype=self.seq_lens.dtype, device=dev)
+        self.extend_start_loc = torch.zeros(1, dtype=torch.int32, device=dev)
+        self.seq_lens = torch.full(
+            (1,), num_tokens, dtype=self.seq_lens.dtype, device=dev
+        )
+        # orig_seq_lens is not padded by _pad_inputs_to_size, so fabricate it to
+        # match the dummy request (the breakable prefill CUDA graph runner reads
+        # it).
+        self.orig_seq_lens = torch.full(
+            (1,), num_tokens, dtype=self.orig_seq_lens.dtype, device=dev
+        )
+        self.seq_lens_sum = int(num_tokens)
+        if self.seq_lens_cpu is not None:
+            self.seq_lens_cpu = torch.tensor([num_tokens], dtype=self.seq_lens.dtype)
+        self.extend_prefix_lens_cpu = [0]
+        self.extend_seq_lens_cpu = [int(num_tokens)]
+        self.extend_logprob_start_lens_cpu = [0]
+
     def prepare_mlp_sync_batch(self, model_runner: ModelRunner):
         from decoupled_engine.srt.batch_overlap.two_batch_overlap import TboForwardBatchPreparer
 
@@ -1885,34 +1918,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 # attention runs them as real 1-token extends, while the mamba
                 # layers read back through the relabel via logical_forward_mode.
                 if self.seq_lens.shape[0] == 0:
-                    dev = self.seq_lens.device
-                    self.extend_num_tokens = num_tokens
-                    self.extend_seq_lens = torch.tensor(
-                        [num_tokens], dtype=torch.int32, device=dev
-                    )
-                    self.extend_prefix_lens = torch.zeros(
-                        1, dtype=self.seq_lens.dtype, device=dev
-                    )
-                    self.extend_start_loc = torch.zeros(
-                        1, dtype=torch.int32, device=dev
-                    )
-                    self.seq_lens = torch.tensor(
-                        [num_tokens], dtype=self.seq_lens.dtype, device=dev
-                    )
-                    # orig_seq_lens is not padded by _pad_inputs_to_size, so
-                    # fabricate it to match the dummy request (the breakable
-                    # prefill CUDA graph runner reads it).
-                    self.orig_seq_lens = torch.tensor(
-                        [num_tokens], dtype=self.orig_seq_lens.dtype, device=dev
-                    )
-                    self.seq_lens_sum = int(num_tokens)
-                    if self.seq_lens_cpu is not None:
-                        self.seq_lens_cpu = torch.tensor(
-                            [num_tokens], dtype=self.seq_lens.dtype
-                        )
-                    self.extend_prefix_lens_cpu = [0]
-                    self.extend_seq_lens_cpu = [int(num_tokens)]
-                    self.extend_logprob_start_lens_cpu = [0]
+                    self._materialize_idle_extend(num_tokens)
                     bs = self.batch_size = 1
                     # Keep idle fabricated rows masked. Bump the GLOBAL scalar;
                     # the LOCAL count is derived from it downstream.
