@@ -1148,9 +1148,13 @@ class SchedulerSymmetricMixin:
             # An admitted chunk must continue even when prefill admission is
             # full; retain its slot until its final chunk joins the batch.
             occupied += 1
-        ready, failed = self.import_queue.pop_ready(
-            max_ready=max(0, capacity - occupied)
-        )
+        max_ready = max(0, capacity - occupied)
+        sync_ahead_cap = getattr(self, "_sync_ahead_cap", None)
+        if sync_ahead_cap is not None:
+            # SGLANG_DP_SYNC_AHEAD: this pass runs on the rows this rank sent one
+            # pass ago; its batch must fit the request count it sent.
+            max_ready = min(max_ready, max(0, sync_ahead_cap - occupied))
+        ready, failed = self.import_queue.pop_ready(max_ready=max_ready)
         with phase("sym.import.fallback"):
             for req, reason in failed:
                 self._symmetric_import_fallback(req, reason)

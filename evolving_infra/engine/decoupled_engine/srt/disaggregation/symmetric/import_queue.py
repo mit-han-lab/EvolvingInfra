@@ -1785,6 +1785,17 @@ class ImportQueue:
 
     # -- progress -------------------------------------------------------
     @timed_phase("sym_pop_ready")
+    def ready_count(self) -> int:
+        """Active imports whose transfer has landed: what the next pop_ready
+        may merge (SGLANG_DP_SYNC_AHEAD sizes a rank's next batch with it). Polls
+        only; commits nothing."""
+        return sum(
+            1
+            for transfer_id, entry in self.active.items()
+            if self.reader_plane.poll(transfer_id) == TransferState.READY
+            and not self._host_load_pending(entry)
+        )
+
     def pop_ready(
         self, *, max_ready: Optional[int] = None
     ) -> Tuple[List[Req], List[Tuple[Req, str]]]:

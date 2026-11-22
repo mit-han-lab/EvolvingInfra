@@ -958,6 +958,11 @@ class Envs:
     SGLANG_EMPTY_CACHE_INTERVAL = EnvFloat(-1)
     SGLANG_SCHEDULER_MAX_RECV_PER_POLL = EnvInt(-1)
     SGLANG_SCHEDULER_SKIP_ALL_GATHER = EnvBool(False)
+    # DP attention with the overlap scheduler: a decode pass's MLP-sync rows are
+    # gathered one pass ahead (an asynchronous gloo all-gather started when the
+    # previous pass is formed), so no rank's launch waits for another rank's
+    # host work (scheduler_components/dp_sync_ahead.py).
+    SGLANG_DP_SYNC_AHEAD = EnvBool(False)
     SGLANG_SCHEDULER_DECREASE_PREFILL_IDLE = EnvBool(False)
     SGLANG_KILLPG_ON_SCHEDULER_EXCEPTION = EnvBool(False)
     SGLANG_REQ_WAITING_TIMEOUT = EnvFloat(-1)  # in seconds

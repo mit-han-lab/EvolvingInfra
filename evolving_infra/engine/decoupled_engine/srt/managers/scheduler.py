@@ -2418,6 +2418,14 @@ class Scheduler(
         # once, after that result and the launch, ahead of the routing sample
         # and the state push. None when off (no call).
         kv_events_end_pass = kv_events_end_pass_hook(self)
+        # SGLANG_DP_SYNC_AHEAD: each decode pass's MLP-sync rows are gathered one
+        # pass ahead, off this thread (scheduler_components/dp_sync_ahead.py).
+        # Every rank arms it here. None when off.
+        from decoupled_engine.srt.managers.scheduler_components.dp_sync_ahead import (
+            DPSyncAhead,
+        )
+
+        self.dp_sync_ahead = DPSyncAhead.for_loop(self)
         # SGLANG_SCHED_PHASE_TIMERS: loop steps as loop.* phases (launch gap
         # attribution); off: one local bool test per step.
         timers_on = PHASES.enabled
@@ -4997,6 +5005,29 @@ class Scheduler(
         self.process_pending_chunked_abort()
         self._process_hicache_events()
 
+        # SGLANG_DP_SYNC_AHEAD (scheduler_components/dp_sync_ahead.py): every
+        # rank's rows for this pass, sent at the previous formation. Rows that
+        # allow it run this pass without a sync; the same rows are on every
+        # rank, so every rank decides alike. None: sync as before.
+        sync_ahead = getattr(self, "dp_sync_ahead", None)
+        ahead = sync_ahead.take() if sync_ahead is not None else None
+        if ahead is not None:
+            from decoupled_engine.srt.managers.scheduler_components.dp_sync_ahead import (
+                rows_allow_pass_ahead,
+            )
+
+            rows = ahead[0]
+            # What the sync would have told the prefill skip below (DPPrefillWork).
+            self.dp_attn_adapter.peer_prefill_work.any_rank = bool(
+                rows.reshape(rows.shape[0], -1)[:, 11].any()
+            )
+            if rows_allow_pass_ahead(rows):
+                sync_ahead.passes_ahead += 1
+            else:
+                sync_ahead.passes_synced += 1
+                ahead = None
+        self._sync_ahead_cap = ahead[1] if ahead is not None else None
+
         if self.dllm_config is not None:
             self.dllm_manager.filter_finished_reqs()
 
@@ -5086,6 +5117,12 @@ class Scheduler(
         )
         if self.dllm_config is not None:
             new_batch = self.get_new_batch_dllm(running_batch)
+        elif ahead is not None:
+            # No rank had prefill work when the rows were sent: a decode pass,
+            # no admission and no sync on it (prefill work since then waits for
+            # the next pass, whose rows report it).
+            new_batch = None
+            prefill_sync = False
         elif self._should_defer_prefill(running_batch):
             new_batch = None
         elif prefill_sync and not self.dp_attn_adapter.peer_prefill_work.any_rank:
@@ -5127,9 +5164,19 @@ class Scheduler(
                 ret = None
 
         # Handle DP attention and log stats
-        ret = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(
-            ret, need_sync=need_mlp_sync, prefill_work=self._has_prefill_work()
-        )
+        if ahead is not None:
+            if ret is not None and ret.batch_size() > ahead[1]:
+                raise RuntimeError(
+                    f"DP sync ahead: batch of {ret.batch_size()} requests over the "
+                    f"{ahead[1]} this rank sent"
+                )
+            ret = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(
+                ret, prefill_work=self._has_prefill_work(), gathered=ahead[0]
+            )
+        else:
+            ret = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(
+                ret, need_sync=need_mlp_sync, prefill_work=self._has_prefill_work()
+            )
         # Decode->extend conversion keeps a heterogeneous dp step replayable.
         # A converted running batch stays the running batch; next step it comes
         # back as last_batch and is filtered in place, not merged with itself.
@@ -5144,7 +5191,27 @@ class Scheduler(
         if ret:
             set_schedule_time_batch(ret)
 
+        if sync_ahead is not None and ret is not None and not ret.is_extend_in_batch:
+            # The next pass's rows, sent now. Every rank sends after the same
+            # passes: a batch on any rank and the extend flag come from gathered
+            # rows.
+            self._send_sync_ahead(running_batch)
+
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
+
+    def _send_sync_ahead(self, running_batch: ScheduleBatch) -> None:
+        """SGLANG_DP_SYNC_AHEAD: this rank's row for its next pass. At most the
+        requests that continue plus the imports that landed may run then
+        (finishes and retractions only remove requests; the merge is capped)."""
+        bound = running_batch.batch_size()
+        import_queue = getattr(self, "import_queue", None)
+        if import_queue is not None:
+            bound += import_queue.ready_count()
+        bound = min(bound, self.req_to_token_pool.size, self.max_running_requests)
+        row = self.dp_attn_adapter.sync_ahead_row(
+            running_batch, bound, prefill_work=self._has_prefill_work()
+        )
+        self.dp_sync_ahead.send(row, bound)
 
     def get_num_allocatable_reqs(
         self,

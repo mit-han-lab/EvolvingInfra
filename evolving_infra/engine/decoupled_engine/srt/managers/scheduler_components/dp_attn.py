@@ -241,14 +241,7 @@ class MLPSyncBatchInfo:
         local_info_tensor = self._get_local_tensor(device=device)
         fallback_tensor = self._get_fallback_tensor(device=device)
         info_width = local_info_tensor.numel()
-        # Inactive max_world_size slots must decode as IDLE. repeat() (not
-        # expand().contiguous()) so the buffer never aliases fallback_tensor:
-        # at world size 1 the expanded view is already contiguous, contiguous()
-        # is a no-op, and the masked fallback writes below would then read and
-        # write the same storage.
-        global_info_tensor = fallback_tensor.repeat(
-            self.num_dp_ranks, self.tp_size * self.cp_size, 1
-        )
+        global_info_tensor = self.empty_global_info(device)
 
         if use_all_reduce:
             # Admission can expose different WORLD sizes; use fixed global slots.
@@ -270,7 +263,26 @@ class MLPSyncBatchInfo:
                 local_info_tensor,
                 group=group,
             )
+        self.absorb(global_info_tensor, device, sync_start)
 
+    def empty_global_info(self, device) -> torch.Tensor:
+        """The gather buffer: one row per rank, filled with the IDLE fallback row."""
+        # Inactive max_world_size slots must decode as IDLE. repeat() (not
+        # expand().contiguous()) so the buffer never aliases fallback_tensor:
+        # at world size 1 the expanded view is already contiguous, contiguous()
+        # is a no-op, and the masked fallback writes below would then read and
+        # write the same storage.
+        return self._get_fallback_tensor(device=device).repeat(
+            self.num_dp_ranks, self.tp_size * self.cp_size, 1
+        )
+
+    def absorb(
+        self, global_info_tensor: torch.Tensor, device, sync_start: float
+    ) -> None:
+        """Derive the gathered fields from every rank's row (``all_gather``'s
+        result, or rows gathered ahead by dp_sync_ahead.py)."""
+        fallback_tensor = self._get_fallback_tensor(device=device)
+        info_width = fallback_tensor.numel()
         tp_info = global_info_tensor.view(
             self.num_dp_ranks * self.tp_size * self.cp_size, info_width
         )
@@ -555,6 +567,64 @@ class DPPrefillWork:
         self.any_rank = True
 
 
+def sync_ahead_row(
+    running_batch: Optional[ScheduleBatch],
+    bound: int,
+    model_runner: ModelRunner,
+    disable_cuda_graph: bool,
+    prefill_work: bool,
+) -> torch.Tensor:
+    """This rank's MLP-sync row for its next pass, built right after a decode
+    launch (dp_sync_ahead.py): a decode batch of at most ``bound`` requests (the
+    batch as launched plus the imports it may merge), or an idle rank when
+    ``bound`` is 0. Each column is what prepare_mlp_sync_batch_raw reports for
+    such a batch; the token counts are ``bound``. The next pass merges no more
+    than ``bound`` and admits no prefill, so its batch fits the row; a pass whose
+    gathered rows show prefill work or a health check syncs as before."""
+    parallel = get_parallel()
+    vote_batch = None
+    if (
+        bound > 0
+        and running_batch is not None
+        and not running_batch.is_empty()
+        and running_batch.forward_mode.is_decode()
+    ):
+        vote_batch = running_batch
+    breakable_prefill = check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE)
+    full_prefill = check_cuda_graph_backend(Phase.PREFILL, Backend.FULL)
+    coordinated_prefill = breakable_prefill or full_prefill
+    info = MLPSyncBatchInfo(
+        num_dp_ranks=parallel.num_dp_ranks,
+        tp_size=parallel.attn_tp_size,
+        cp_size=parallel.attn_cp_size,
+        num_tokens=bound,
+        num_tokens_for_logprob=bound,
+        can_run_decode_cuda_graph=not disable_cuda_graph,
+        can_run_draft_cuda_graph=_spec_input_cuda_graph_compatible(vote_batch),
+        can_run_prefill_cuda_graph=_local_prefill_cuda_graph_vote(
+            local_batch=vote_batch,
+            num_tokens=bound,
+            prefill_graph_runner=(
+                model_runner.prefill_cuda_graph_runner if coordinated_prefill else None
+            ),
+            coordinated_prefill=coordinated_prefill,
+            breakable_prefill=breakable_prefill,
+            spec_algorithm=model_runner.spec_algorithm,
+            model_config=model_runner.model_config,
+        ),
+        is_extend_in_batch=False,
+        local_can_run_tbo=False,
+        local_forward_mode=(ForwardMode.DECODE if bound > 0 else ForwardMode.IDLE).value,
+        is_health_check=bool(
+            vote_batch is not None
+            and all(is_health_check_generate_req(req) for req in vote_batch.reqs)
+        ),
+        attention_pairs=_local_attention_pairs(vote_batch),
+        prefill_work=prefill_work,
+    )
+    return info._get_local_tensor(device="cpu")
+
+
 def prepare_mlp_sync_batch_raw(
     local_batch: ScheduleBatch,
     model_runner: ModelRunner,
@@ -568,7 +638,11 @@ def prepare_mlp_sync_batch_raw(
     sync_wait_carry: Optional[DPSyncWaitCarry] = None,
     prefill_work: bool = True,
     peer_prefill_work: Optional[DPPrefillWork] = None,
+    gathered: Optional[torch.Tensor] = None,
 ):
+    """``gathered``: every rank's row for this pass, gathered ahead
+    (dp_sync_ahead.py; CPU, [ranks, 1, width]). The pass then runs no
+    collective; this rank's row in it bounds its local batch from above."""
     parallel = get_parallel()
     num_dp_ranks = parallel.num_dp_ranks
     attn_tp_size = parallel.attn_tp_size
@@ -688,6 +762,8 @@ def prepare_mlp_sync_batch_raw(
 
     if num_dp_ranks == 1:
         mlp_sync_info.finalize_local()
+    elif gathered is not None:
+        mlp_sync_info.absorb(gathered, "cpu", time.perf_counter())
     elif not skip_all_gather:
         mlp_sync_info.all_gather(
             device=device,
@@ -783,8 +859,26 @@ class SchedulerDPAttnAdapter:
         """The iteration produced no batch, so its gather waits have no step to land on."""
         self.sync_wait_carry.seconds = 0.0
 
+    def sync_ahead_row(
+        self,
+        running_batch: Optional[ScheduleBatch],
+        bound: int,
+        prefill_work: bool,
+    ) -> torch.Tensor:
+        """This rank's row for its next pass, sent ahead (dp_sync_ahead.py)."""
+        return sync_ahead_row(
+            running_batch,
+            bound,
+            model_runner=self.model_runner,
+            disable_cuda_graph=cuda_graph_fully_disabled(),
+            prefill_work=prefill_work,
+        )
+
     def prepare_mlp_sync_batch(
-        self, local_batch: ScheduleBatch, prefill_work: bool = True
+        self,
+        local_batch: ScheduleBatch,
+        prefill_work: bool = True,
+        gathered: Optional[torch.Tensor] = None,
     ):
         draft_require_mlp_tp_gather = None
         if self.spec_algorithm.is_eagle() or self.spec_algorithm.is_standalone():
@@ -808,6 +902,7 @@ class SchedulerDPAttnAdapter:
             sync_wait_carry=self.sync_wait_carry,
             prefill_work=prefill_work,
             peer_prefill_work=self.peer_prefill_work,
+            gathered=gathered,
         )
 
     def maybe_prepare_mlp_sync_batch(
@@ -815,6 +910,7 @@ class SchedulerDPAttnAdapter:
         batch: Optional[ScheduleBatch],
         need_sync: Optional[bool] = None,
         prefill_work: bool = True,
+        gathered: Optional[torch.Tensor] = None,
     ) -> Optional[ScheduleBatch]:
         """
         Helper to prepare MLP sync batch for DP attention.
@@ -825,7 +921,13 @@ class SchedulerDPAttnAdapter:
             need_sync: If specified, overrides self.get_require_mlp_sync() for prepare_mlp_sync_batch decision
             prefill_work: This rank holds work its next prefill admission could
                 schedule (gathered into peer_prefill_work)
+            gathered: Every rank's row for this pass, gathered ahead
+                (dp_sync_ahead.py): applied without a collective.
         """
+        if gathered is not None:
+            return self.prepare_mlp_sync_batch(
+                batch, prefill_work=prefill_work, gathered=gathered
+            )
         if need_sync if need_sync is not None else self.get_require_mlp_sync():
             batch = self.prepare_mlp_sync_batch(batch, prefill_work=prefill_work)
         return batch
