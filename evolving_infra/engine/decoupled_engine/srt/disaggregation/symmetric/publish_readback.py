@@ -37,16 +37,25 @@ values; only the reads change.
   allocator's page-generation counters that holds those pages. Only
   copy-engine DMAs run, so a read does not queue for SMs behind the forward.
   The pinned buffers are sized once at install (a request row; the counters).
+- DeepSeek-V4 (paged FULL and SWA sub-allocators, not the per-request SWA
+  ring): the compressed pools take the FULL pages and generations, as in
+  ``pool_pages_for_range``. The SWA page of each SWA-page start at or above
+  ``swa_skip_before`` comes from the pool's ``full_to_swa_index_mapping``. That
+  mapping holds one entry per FULL token (tens of millions), so its positions
+  are read as spans of nearby entries, one DMA each; the SWA generations come
+  from a span of the SWA allocator's counters.
 - ``wrap_generation_of(inner)`` (3 and 4): the owner plane's Lease calls it on
-  the scheduler thread; FULL-pool pages get the same span copy after E. Other
-  threads, pools and shapes call ``inner``.
+  the scheduler thread; FULL, compressed and SWA pages get the same span copy
+  after E (-1 reads as generation 0, as ``make_generation_of``). Other threads,
+  pools and shapes call ``inner``.
 - Row guard (the 6b rule, ``prefill_loop_unserialize.KvPageIdReader``): a
   request row written through the pool's ``write`` after E's snapshot takes
   the legacy read on the current stream, which is ordered after that write.
   The symmetric worker's pool is ``DecodeReqToTokenPool`` (decode role); it and
   ``ReqToTokenPool`` keep the same row-write sequence.
 - A shape this reader does not cover returns None, and ``_make_chunk`` runs
-  the flag-off path: SWA pools, DSv4 pools, M4 Q4 CPU rows (already
+  the flag-off path: SWA pools other than DeepSeek-V4's, a DeepSeek-V4 pool
+  without the hybrid allocator or with the SWA ring, M4 Q4 CPU rows (already
   sync-free), virtual-id pools (``translate_kv_indices_for_transfer``
   overridden), allocators other than the plain paged one, a request pool
   without the row-write sequence, another thread, no mark yet.
@@ -88,6 +97,14 @@ published page is held by its export from allocation until the reader's
 release (request-held, never in the tree), and its last bump came from the
 previous owner's free, which preceded the allocation in stream order. The CHECK
 smoke must show zero "check mismatch" ERROR lines on every rank.
+
+M (DeepSeek-V4 SWA mapping). The mapping entries a publication reads, those of
+the range's SWA-page starts at or above ``swa_skip_before``, were written when
+the range's pages were allocated (admission, before E). They change only when
+SWA pages are freed. An exporting request's own SWA is freed below the floor
+the caller passes (out-of-window frees, during scheduling, before the next
+mark). Its other pages stay held by the export, as in G. The CHECK smoke covers
+the SWA pool too.
 
 KV. Unchanged: the result's ``copy_done`` was synchronized before the
 publication (``process_batch_result_prefill``), as with the flag off.
@@ -146,6 +163,9 @@ logger = logging.getLogger(__name__)
 
 # Reads whose host wait exceeds this count as slow.
 SLOW_READ_MS = 5.0
+# DeepSeek-V4's full->SWA mapping has one entry per FULL token. Positions closer
+# than this many entries share one span copy (at most 64 KiB of int64 per gap).
+MAPPING_SPAN_GAP = 8192
 LOG_EVERY_S = 60.0
 _SEED_STATS_MODULE = "decoupled_engine.srt.managers.scheduler_components.batch_result_processor"
 
@@ -157,7 +177,6 @@ def unsupported_reason(req_to_token_pool: Any, allocator: Any) -> Optional[str]:
 
     from decoupled_engine.srt.disaggregation.symmetric.export_table import _is_dsv4_pool
     from decoupled_engine.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
-    from decoupled_engine.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
     from decoupled_engine.srt.mem_cache.cpu_page_book import cpu_rows_of
 
     if cpu_rows_of(req_to_token_pool) is not None:
@@ -171,22 +190,82 @@ def unsupported_reason(req_to_token_pool: Any, allocator: Any) -> Optional[str]:
         # No row-write sequence: the row guard cannot work.
         return "rows"
     if hasattr(allocator, "swa_attn_allocator"):
-        return "swa_pool"
-    get_kvcache = getattr(allocator, "get_kvcache", None)
-    if callable(get_kvcache) and _is_dsv4_pool(get_kvcache()):
-        return "dsv4_pool"
+        why = _hybrid_swa_reason(allocator)
+        if why is not None:
+            return why
+        full = allocator.full_attn_allocator
+    else:
+        get_kvcache = getattr(allocator, "get_kvcache", None)
+        if callable(get_kvcache) and _is_dsv4_pool(get_kvcache()):
+            return "dsv4_pool"
+        full = allocator
     if (
         type(allocator).translate_kv_indices_for_transfer
         is not BaseTokenToKVPoolAllocator.translate_kv_indices_for_transfer
     ):
         return "virtual_ids"
-    if (
-        not isinstance(allocator, PagedTokenToKVPoolAllocator)
-        or type(allocator).generation_of
-        is not PagedTokenToKVPoolAllocator.generation_of
-        or not isinstance(getattr(allocator, "_page_gen", None), torch.Tensor)
-    ):
+    if not _plain_paged(full):
         return "generations"
+    return None
+
+
+def _plain_paged(allocator: Any) -> bool:
+    """A paged allocator whose page generations are ``_page_gen[page]``
+    (``PagedTokenToKVPoolAllocator.generation_of``), so a span copy of
+    ``_page_gen`` reads them."""
+    import torch
+
+    from decoupled_engine.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
+
+    return (
+        isinstance(allocator, PagedTokenToKVPoolAllocator)
+        and type(allocator).generation_of is PagedTokenToKVPoolAllocator.generation_of
+        and isinstance(getattr(allocator, "_page_gen", None), torch.Tensor)
+    )
+
+
+# The full->SWA translations pool_pages_for_range goes through for DeepSeek-V4:
+# the hybrid allocator delegates to its pool, which gathers its mapping row.
+_SWA_ALLOCATOR_TRANSLATE = "SWATokenToKVPoolAllocator.translate_loc_from_full_to_swa"
+_DSV4_POOL_TRANSLATE = "DeepSeekV4TokenToKVPool.translate_loc_from_full_to_swa"
+
+
+def _hybrid_swa_reason(allocator: Any) -> Optional[str]:
+    """Why the reader cannot serve this hybrid SWA allocator (None: it can).
+
+    Covered: DeepSeek-V4's paged FULL and SWA sub-allocators. Its compressed
+    pools are addressed by the FULL page ids and carry their generations, and
+    SWA pages come from the pool's full->SWA mapping (``pool_pages_for_range``).
+    Not covered: other SWA pools, the per-request SWA ring, and translations
+    other than the plain mapping gather."""
+    import torch
+
+    from decoupled_engine.srt.disaggregation.symmetric.export_table import (
+        _is_dsv4_pool,
+        _is_unified_kv,
+    )
+
+    get_kvcache = getattr(allocator, "get_kvcache", None)
+    kvcache = get_kvcache() if callable(get_kvcache) else None
+    if kvcache is None or not _is_dsv4_pool(kvcache):
+        return "swa_pool"
+    if getattr(allocator, "swa_req_ring", False):
+        return "swa_ring"
+    if not _plain_paged(allocator.swa_attn_allocator):
+        return "generations"
+    if _is_unified_kv(kvcache):
+        # SWA lives in a per-request ring there: no SWA pages to read.
+        return None
+    mapping = getattr(kvcache, "full_to_swa_index_mapping", None)
+    if (
+        not isinstance(mapping, torch.Tensor)
+        or mapping.dim() != 1
+        or type(allocator).translate_loc_from_full_to_swa.__qualname__
+        != _SWA_ALLOCATOR_TRANSLATE
+        or type(kvcache).translate_loc_from_full_to_swa.__qualname__
+        != _DSV4_POOL_TRANSLATE
+    ):
+        return "swa_mapping"
     return None
 
 
@@ -298,6 +377,7 @@ class ExportPageReader:
                 enable()
         self._ids_host = None
         self._gens_host = None
+        self._map_host = None
         self._presize_host_buffers()
         self.stats: collections.Counter = collections.Counter()
         self.wait_ms_total = 0.0
@@ -335,6 +415,9 @@ class ExportPageReader:
         from decoupled_engine.srt.disaggregation.pull.api import PoolPages
         from decoupled_engine.srt.disaggregation.symmetric.export_table import (
             POOL_FULL,
+            _dsv4_page_pools,
+            _is_unified_kv,
+            _sub_allocators,
             pool_pages_for_range,
         )
 
@@ -364,15 +447,37 @@ class ExportPageReader:
         src = req_to_token_pool.req_to_token[row, token_start:token_end]
         ids_host = self._host_buffer("_ids_host", src)
         self._copy_and_wait(ids_host, src)
-        pages = np.floor_divide(ids_host.numpy()[::page_size], page_size)
-        gens = self._generations(token_to_kv_pool_allocator, pages)
+        ids = ids_host.numpy()
+        full_alloc, swa_alloc = _sub_allocators(token_to_kv_pool_allocator)
+        pages = np.floor_divide(ids[::page_size], page_size)
+        gens = self._generations(full_alloc, pages)
         if gens is None:
             # Not a valid page id: the flag-off read fails or succeeds as it
             # always did.
             self.stats["legacy_out_of_range"] += 1
             return pool_pages_for_range(**legacy_kwargs)
+        full_pages = pages.tolist()
+        pools = [PoolPages(pool=POOL_FULL, page_indices=full_pages, generations=gens)]
+        if swa_alloc is not None:
+            # DeepSeek-V4 (unsupported_reason admits no other hybrid pool): its
+            # SWA pages, then the compressed pools on the FULL page ids, in
+            # pool_pages_for_range's order.
+            kvcache = token_to_kv_pool_allocator.get_kvcache()
+            if not _is_unified_kv(kvcache):
+                swa = self._swa_pool_pages(
+                    kvcache, swa_alloc, ids, token_start, page_size, swa_skip_before
+                )
+                if swa is None:
+                    self.stats["legacy_out_of_range"] += 1
+                    return pool_pages_for_range(**legacy_kwargs)
+                pools.append(swa)
+            for pool in _dsv4_page_pools(kvcache):
+                pools.append(
+                    PoolPages(
+                        pool=pool, page_indices=list(full_pages), generations=list(gens)
+                    )
+                )
         self._note_wait(t0, "reads")
-        pools = [PoolPages(pool=POOL_FULL, page_indices=pages.tolist(), generations=gens)]
         if self.check:
             ref = pool_pages_for_range(**legacy_kwargs)
             pools = self._checked(
@@ -389,9 +494,10 @@ class ExportPageReader:
         self, inner: Callable[[str, Sequence[int]], List[int]]
     ) -> Callable[[str, Sequence[int]], List[int]]:
         """``GpuLeaseTable.wrap_generation_of`` hook: ``pin`` (CHUNK_READY) and
-        ``current_generations`` (FINAL) on the scheduler thread read FULL-pool
-        generations with one span copy after the newest mark; anything else
-        calls ``inner`` (``export_table.make_generation_of``)."""
+        ``current_generations`` (FINAL) on the scheduler thread read the FULL,
+        compressed and SWA pools' generations with one span copy after the
+        newest mark; anything else calls ``inner``
+        (``export_table.make_generation_of``)."""
 
         def generation_of(pool: str, page_indices: Sequence[int]) -> List[int]:
             gens = self._lease_generations(pool, page_indices)
@@ -408,27 +514,51 @@ class ExportPageReader:
     def _lease_generations(
         self, pool: str, page_indices: Sequence[int]
     ) -> Optional[List[int]]:
-        from decoupled_engine.srt.disaggregation.symmetric.export_table import POOL_FULL
+        """``export_table.make_generation_of`` from span copies: the FULL pool
+        and the compressed pools on the FULL allocator, the SWA pool on the SWA
+        allocator (per its allocator page); -1 ("no page on this side") reads
+        as generation 0."""
+        from decoupled_engine.srt.disaggregation.symmetric.export_table import (
+            COMPRESSED_POOLS,
+            POOL_FULL,
+            POOL_SWA,
+            _sub_allocators,
+            _swa_pages_per_page,
+        )
 
-        if pool != POOL_FULL:
+        full_alloc, swa_alloc = _sub_allocators(self.allocator)
+        ratio = 1
+        if pool == POOL_FULL or pool in COMPRESSED_POOLS.values():
+            alloc = full_alloc
+        elif pool == POOL_SWA and swa_alloc is not None:
+            alloc = swa_alloc
+        else:
+            # State rows (generation 0 in the inner callback) and unknown pools.
             self.stats["lease_inner_pool"] += 1
             return None
         why = self._unsupported(self.pool, self.allocator)
         if why is not None:
             self.stats["lease_inner_" + why] += 1
             return None
-        pages = np.asarray([int(p) for p in page_indices], dtype=np.int64)
-        if pages.size == 0:
-            return []
+        if alloc is swa_alloc:
+            ratio = _swa_pages_per_page(self.allocator.get_kvcache(), full_alloc.page_size)
+        pages = [int(p) for p in page_indices]
+        live = np.asarray([p // ratio for p in pages if p >= 0], dtype=np.int64)
+        if live.size == 0:
+            return [0] * len(pages)
         t0 = time.perf_counter()
         self._note_gate()
-        gens = self._generations(self.allocator, pages)
+        gens = self._generations(alloc, live)
         if gens is None:
-            # -1 ("no page on this side") or an id outside the pool.
+            # An id outside the pool: the inner read fails or succeeds as it
+            # always did.
             self.stats["lease_inner_out_of_range"] += 1
             return None
         self._note_wait(t0, "lease_reads")
         self._maybe_log()
+        if live.size != len(pages):
+            it = iter(gens)
+            gens = [next(it) if p >= 0 else 0 for p in pages]
         return gens
 
     # -- helpers -----------------------------------------------------------
@@ -459,23 +589,110 @@ class ExportPageReader:
         self._copy_and_wait(gens_host, span)
         return gens_host.numpy()[pages - lo].tolist()
 
+    def _swa_pool_pages(
+        self,
+        kvcache: Any,
+        swa_alloc: Any,
+        ids: np.ndarray,
+        token_start: int,
+        page_size: int,
+        swa_skip_before: int,
+    ) -> Optional[Any]:
+        """The SWA entry of ``pool_pages_for_range`` for a DeepSeek-V4 pool from
+        host copies: the first token of each SWA page from ``cut`` on maps
+        through ``full_to_swa_index_mapping`` (the pool's
+        ``translate_loc_from_full_to_swa``) to its SWA page; pages below
+        ``swa_skip_before`` read as -1 with generation 0. None if a position or
+        page is outside its table."""
+        from decoupled_engine.srt.disaggregation.pull.api import PoolPages
+        from decoupled_engine.srt.disaggregation.symmetric.export_table import (
+            POOL_SWA,
+            _swa_pages_per_page,
+        )
+
+        swa_ratio = _swa_pages_per_page(kvcache, page_size)
+        swa_page_tokens = page_size // swa_ratio
+        n = int(ids.shape[0])
+        cut = min(max(int(swa_skip_before) - token_start, 0), n)
+        cut -= cut % swa_page_tokens
+        mapped = self._mapping_at(
+            kvcache.full_to_swa_index_mapping,
+            ids[cut::swa_page_tokens].astype(np.int64),
+        )
+        if mapped is None:
+            return None
+        swa_pages = [-1] * (cut // swa_page_tokens) + np.floor_divide(
+            mapped, swa_page_tokens
+        ).tolist()
+        live = [p for p in swa_pages if p >= 0]
+        live_gens: List[int] = []
+        if live:
+            live_gens = self._generations(
+                swa_alloc, np.asarray([p // swa_ratio for p in live], dtype=np.int64)
+            )
+            if live_gens is None:
+                return None
+        return PoolPages(
+            pool=POOL_SWA,
+            page_indices=swa_pages,
+            generations=[0] * (len(swa_pages) - len(live)) + live_gens,
+        )
+
+    def _mapping_at(self, mapping: Any, positions: np.ndarray) -> Optional[np.ndarray]:
+        """``mapping[positions]`` on the host. The mapping spans the whole FULL
+        pool (tens of millions of entries for DeepSeek-V4), so the positions are
+        merged into spans of nearby ones (gaps up to MAPPING_SPAN_GAP entries)
+        and each span is one DMA; None if a position is out of range."""
+        if positions.size == 0:
+            return np.zeros(0, dtype=np.int64)
+        if int(positions.min()) < 0 or int(positions.max()) >= int(mapping.shape[0]):
+            return None
+        order = np.unique(positions)
+        starts, ends = [int(order[0])], []
+        for prev, cur in zip(order[:-1].tolist(), order[1:].tolist()):
+            if cur - prev > MAPPING_SPAN_GAP:
+                ends.append(prev)
+                starts.append(cur)
+        ends.append(int(order[-1]))
+        lengths = [e - s + 1 for s, e in zip(starts, ends)]
+        host = self._host_buffer("_map_host", mapping[: sum(lengths)])
+        offsets = np.cumsum([0] + lengths[:-1])
+        self._copy_all_and_wait(
+            [host[o : o + k] for o, k in zip(offsets.tolist(), lengths)],
+            [mapping[s : e + 1] for s, e in zip(starts, ends)],
+        )
+        span = np.searchsorted(np.asarray(starts), positions, side="right") - 1
+        return host.numpy()[offsets[span] + positions - np.asarray(starts)[span]].astype(
+            np.int64
+        )
+
     def _presize_host_buffers(self) -> None:
         """Size the host buffers once: a whole request row and all
-        page-generation counters, so no read allocates (pinned when the source
-        is on the GPU)."""
+        page-generation counters (FULL and SWA), so no read allocates (pinned
+        when the source is on the GPU). The mapping buffer starts small and
+        grows to the largest set of spans read."""
         import torch
 
-        for name, src in (
-            ("_ids_host", getattr(self.pool, "req_to_token", None)),
-            ("_gens_host", getattr(self.allocator, "_page_gen", None)),
-        ):
-            if not isinstance(src, torch.Tensor) or src.dim() < 1:
-                continue
-            n = int(src.shape[-1]) if name == "_ids_host" else int(src.shape[0])
-            setattr(
-                self,
-                name,
-                torch.empty(n, dtype=src.dtype, pin_memory=bool(src.is_cuda)),
+        from decoupled_engine.srt.disaggregation.symmetric.export_table import (
+            _sub_allocators,
+        )
+
+        rows = getattr(self.pool, "req_to_token", None)
+        if isinstance(rows, torch.Tensor) and rows.dim() >= 1:
+            self._ids_host = torch.empty(
+                int(rows.shape[-1]), dtype=rows.dtype, pin_memory=bool(rows.is_cuda)
+            )
+        gens = [
+            getattr(a, "_page_gen", None)
+            for a in _sub_allocators(self.allocator)
+            if a is not None
+        ]
+        gens = [g for g in gens if isinstance(g, torch.Tensor) and g.dim() == 1]
+        if gens:
+            self._gens_host = torch.empty(
+                max(int(g.shape[0]) for g in gens),
+                dtype=gens[0].dtype,
+                pin_memory=bool(gens[0].is_cuda),
             )
 
     def _host_buffer(self, name: str, like: Any) -> Any:
@@ -497,9 +714,15 @@ class ExportPageReader:
     def _copy_and_wait(self, dst: Any, src: Any) -> None:
         """One DMA on the side stream, ordered after the newest mark, then a
         host wait for it alone."""
+        self._copy_all_and_wait([dst], [src])
+
+    def _copy_all_and_wait(self, dsts: List[Any], srcs: List[Any]) -> None:
+        """DMAs on the side stream, ordered after the newest mark, then one
+        host wait for them."""
         self.stream.wait_event(self.event)
         with self.dm.stream(self.stream):
-            dst.copy_(src, non_blocking=True)
+            for dst, src in zip(dsts, srcs):
+                dst.copy_(src, non_blocking=True)
             done = self.dm.Event()
             done.record(self.stream)
         done.synchronize()
