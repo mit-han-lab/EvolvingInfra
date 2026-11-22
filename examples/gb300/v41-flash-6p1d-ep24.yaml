@@ -22,5 +22,7 @@ roles:
       - --ep-num-redundant-experts=0
       - --max-running-requests=3072        # 128 sequences per DP rank, as on an EP4 decode worker
       - --chunked-prefill-size=393216      # 16,384 tokens per DP rank: the decode MegaMoE cap
-      # The launcher gives this worker 12 tokenizer and 6 detokenizer processes (two and one per host):
-      # its first host's frontend serves all 24 ranks.
+      # Its first host's frontend serves all 24 ranks: two tokenizer processes per host, the launcher's
+      # count for a worker over several hosts, in place of the base's 4 for a one-host decode worker.
+      # The launcher adds one detokenizer process per host (6).
+      - --tokenizer-worker-num=12

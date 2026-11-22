@@ -284,7 +284,10 @@ def test_v41_6p1d_config_is_one_ep24_decode_worker_over_six_nodes(stack):
     assert "--ep-size=4" in p and "--ep-size=24" in d and "--ep-size=4" not in d
     assert "--max-running-requests=3072" in d and "--chunked-prefill-size=393216" in d
     assert d[d.index("--nnodes") + 1] == "6" and "--enable-request-time-stats-logging" in d
-    assert d[d.index("--tokenizer-worker-num") + 1] == "12" and "--tokenizer-worker-num" not in p
+    # The base's decode role sets 4 tokenizer workers, for a one-host decode worker. This worker spans 6 hosts and sets
+    # the launcher's count for it, two per host; the launcher still adds one detokenizer worker per host.
+    assert "--tokenizer-worker-num=12" in d and not any(a.startswith("--tokenizer-worker-num") for a in p)
+    assert d[d.index("--detokenizer-worker-num") + 1] == "6"
     with pytest.raises(SystemExit):
         stack(["--config", "examples/gb300/v41-flash-6p1d-ep24.yaml", "--planner"])
 
