@@ -79,19 +79,22 @@ class OpenAIServingCompletion(OpenAIServingBase):
         elif not prompt or (isinstance(prompt, list) and all(not p for p in prompt)):
             return "Prompt cannot be empty"
 
-        prompt_is_token_authoritative = (
+        # These walk every prompt token and only the audit reads them: a decode
+        # worker gets every request's whole prompt.
+        audit = request.strict_replay_deadline_audit
+        prompt_is_token_authoritative = audit and (
             packed is None
             and isinstance(request.prompt, list)
             and bool(request.prompt)
             and all(type(token) is int for token in request.prompt)
         )
-        forced_ids_are_authoritative = (
+        forced_ids_are_authoritative = audit and (
             isinstance(request.forced_output_token_ids, list)
             and bool(request.forced_output_token_ids)
             and all(type(token) is int for token in request.forced_output_token_ids)
             and request.max_tokens == len(request.forced_output_token_ids)
         )
-        if request.strict_replay_deadline_audit and (
+        if audit and (
             request.stream is not True
             or not prompt_is_token_authoritative
             or not forced_ids_are_authoritative
