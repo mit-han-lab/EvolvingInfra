@@ -236,6 +236,10 @@ def test_v41_6p6d_config_is_a_static_dp4_split(stack):
     p, d = (s.engine_argv(w, {}) for w in s.workers)
     assert "--ep-num-redundant-experts=16" in p and "--eplb-rebalance-num-iterations=1000" in p
     assert "--ep-num-redundant-experts=4" in d and "--eplb-rebalance-num-iterations=10000" in d
+    # Prefill steps up to 8,192 tokens per rank replay breakable graphs; the decode role keeps the engine default.
+    assert "--cuda-graph-backend-prefill=breakable" in p and "--cuda-graph-max-bs-prefill=8192" in p
+    assert not any(a.startswith("--cuda-graph-backend-prefill") or a.startswith("--cuda-graph-max-bs-prefill")
+                   for a in d)
     assert "--dp-size" in p and "--enable-dp-attention" in d
     assert all("--enable-request-time-stats-logging" in argv and "--speculative-algorithm=DSPARK" in argv
                for argv in (p, d))
@@ -283,6 +287,7 @@ def test_v41_6p1d_config_is_one_ep24_decode_worker_over_six_nodes(stack):
     assert all("--ep-placement-scope=node" in argv and "--ep-num-redundant-experts=0" in argv for argv in (p, d))
     assert "--ep-size=4" in p and "--ep-size=24" in d and "--ep-size=4" not in d
     assert "--max-running-requests=3072" in d and "--chunked-prefill-size=393216" in d
+    assert "--cuda-graph-backend-prefill=breakable" in p and "--cuda-graph-backend-prefill=breakable" not in d
     assert d[d.index("--nnodes") + 1] == "6" and "--enable-request-time-stats-logging" in d
     # The base's decode role sets 4 tokenizer workers, for a one-host decode worker. This worker spans 6 hosts and sets
     # the launcher's count for it, two per host; the launcher still adds one detokenizer worker per host.
