@@ -490,7 +490,14 @@ class ORJSONRoute(APIRoute):
         original_handler = super().get_route_handler()
 
         async def custom_handler(request: Request):
-            return await original_handler(ORJSONRequest(request.scope, request.receive))
+            orjson_request = ORJSONRequest(request.scope, request.receive)
+            try:
+                return await original_handler(orjson_request)
+            finally:
+                # The endpoint's arguments are built. A streamed response keeps the
+                # request until its last chunk, and with it this parse: for a token
+                # prompt, a Python list of every prompt id.
+                orjson_request.__dict__.pop("_json", None)
 
         return custom_handler
 
