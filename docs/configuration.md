@@ -42,6 +42,7 @@ them in one `Symmetric features:` line at startup.
 |---|---|
 | `--sched-trace-dir DIR` | Write scheduler step traces for the [planner](dynamic-pd.md). |
 | `--hicache-ratio R` | Host tier size as a multiple of the GPU cache. |
+| `--cuda-graph-backend-prefill breakable`, `--cuda-graph-max-bs-prefill N` | Replay prefill steps of up to N tokens per DP rank from breakable CUDA graphs; larger steps run eagerly. DeepSeek-V4 leaves these graphs off unless the backend is set, because the default capture list runs to the whole chunk. `examples/gb300/v41-flash.yaml` sets `breakable` and 8,192 on the prefill role: ~7.8 GB per GPU, captured after the KV pool is sized. |
 
 ### Expert placement over several nodes
 
