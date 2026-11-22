@@ -51,11 +51,14 @@ roles:
       - --eplb-rebalance-num-iterations=1000
       - --swa-prefix-tails-from-pool      # one SWA tail per prefill chunk of the full pool: cached prompts stay reusable
       # Prefill steps of up to 8,192 tokens per DP rank replay breakable CUDA graphs. Their eager forward is
-      # bound by the host launching ~1,100 kernels (~140 ms a step, against ~35 ms replayed). Larger steps are
-      # GPU-bound and stay eager. The engine leaves these graphs off for DeepSeek-V4 unless asked; up to 8,192
-      # tokens they take ~7.8 GB per GPU.
+      # bound by the host launching ~1,100 kernels (~140 ms a step, against ~35 ms replayed). The engine leaves
+      # these graphs off for DeepSeek-V4 unless asked; up to 8,192 tokens they take ~7.8 GB per GPU.
       - --cuda-graph-backend-prefill=breakable
       - --cuda-graph-max-bs-prefill=8192
+      # Prefill chunks of 8,192 tokens per DP rank, so every prefill step replays from those graphs. The DP ranks
+      # step together, so an eager 32K chunk on one rank (~400 ms) would hold the prompts of every other rank for
+      # its whole step. An 8K chunk replays in ~80 ms at about the same GPU time per token.
+      - --chunked-prefill-size=32768
     engine_env:
       # An exported chunk's page ids and generations are read on a copy-engine side stream after the last
       # pre-WAR mark. The scheduler thread then does not wait for the forward it has just launched. Only a

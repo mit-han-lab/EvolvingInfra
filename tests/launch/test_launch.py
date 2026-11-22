@@ -240,6 +240,11 @@ def test_v41_6p6d_config_is_a_static_dp4_split(stack):
     assert "--cuda-graph-backend-prefill=breakable" in p and "--cuda-graph-max-bs-prefill=8192" in p
     assert not any(a.startswith("--cuda-graph-backend-prefill") or a.startswith("--cuda-graph-max-bs-prefill")
                    for a in d)
+    # Every prefill step fits those graphs: the DP ranks step together, so one rank's eager chunk would hold the
+    # prompts of the other ranks for its whole step.
+    value = lambda argv, name: int([a.split("=", 1)[1] for a in argv if a.startswith(name + "=")][-1])  # noqa: E731
+    per_rank_chunk = value(p, "--chunked-prefill-size") // int(p[p.index("--dp-size") + 1])
+    assert per_rank_chunk <= value(p, "--cuda-graph-max-bs-prefill")
     assert "--dp-size" in p and "--enable-dp-attention" in d
     assert all("--enable-request-time-stats-logging" in argv and "--speculative-algorithm=DSPARK" in argv
                for argv in (p, d))
