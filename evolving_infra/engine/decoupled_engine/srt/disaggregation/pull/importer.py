@@ -14,9 +14,11 @@ worker: ImportMark.owner_addr starts as that worker's rank-0 channel, the
 first publication's ``owner_addr`` names the owner rank and the import moves
 to it, and an ABORT before any publication goes to every owner rank (as many
 as the owner's registration names). The owner sends its publications to the
-rank of this worker that its own DP size names; with ``import_channel`` a rank
-passes a publication for an import that another rank holds on to that rank's
-channel, which may be on another host.
+rank of this worker's first host that its own DP size names, while the DP
+controller puts the import on a rank by load. With ``claim_channels`` (the
+first host's ranks) the rank that begins an import sends them CLAIM, and the
+rank that receives the publications passes them on to it, with any that came
+before the claim. The holder may be on another host.
 
 Threading: the scheduler thread calls begin_import / poll / final_meta /
 failure_reason / abort_import. One daemon IO thread owns the ZMQ sockets and
@@ -77,6 +79,10 @@ _MAX_EARLY_MSGS_PER_TRANSFER = 4096
 # history. No timer releases resources: eviction only ends late-message
 # suppression, and an unknown transfer still cannot issue a READ.
 _MAX_TERMINAL_ATTEMPTS = 4096
+# Claims a first-host rank remembers (transfer_id -> the holder's channel). One
+# is dropped after the import's waiting timeout, or first when there are more:
+# a transfer's publications arrive within that timeout.
+_MAX_CLAIMS = 1 << 17
 
 REASON_TIMEOUT = "timeout"
 REASON_OWNER_EVICTED = "owner_evicted"
@@ -185,16 +191,20 @@ class ReaderPlane:
         worker_name: str = "",
         send_begin: Optional[bool] = None,
         owner_ranks: int = 1,
-        import_channel: Optional[Callable[[int], Optional[str]]] = None,
+        claim_channels: Optional[Sequence[str]] = None,
     ) -> None:
         self._registration = registration
         self._engine = read_engine
         # DP attention: the owner of an import is one of `owner_ranks` ranks of
         # the prefill worker, named by its first publication (module docstring).
         self._owner_ranks = max(1, int(owner_ranks))
-        # DP attention: transfer_id -> the reader channel of the rank of this
-        # worker that holds its import, None for this rank (module docstring).
-        self._import_channel = import_channel
+        # DP attention: the reader channels of the other ranks of this worker's
+        # first host, which begin_import claims the transfer at; and, on such a
+        # rank, transfer_id -> (holder channel, monotonic time) of the claims
+        # it received (guarded by _mutex; module docstring).
+        self._claim_channels: List[str] = list(claim_channels or ())
+        self._claims: OrderedDict[int, Tuple[str, float]] = OrderedDict()
+        self.stats_claims = 0
         self.stats_forwarded = 0
         # Reader-first exports (SGLANG_SYMMETRIC_PD_EXPORT_AWAIT_READER): tell the
         # owner when the scheduler admitted the import (wire BEGIN).
@@ -302,6 +312,11 @@ class ReaderPlane:
             if early is not None:
                 self._bind_early_attempt(mark.transfer_id, early[1])
             attempt = self._gate.attempt_of(mark.transfer_id)
+        # The owner sends this transfer's publications to a rank of this
+        # worker's first host; claim it there so that rank passes them on.
+        claim = wire.make_claim(transfer_id=mark.transfer_id, reader_addr=self.advertised_addr)
+        for channel in self._claim_channels:
+            self._send(channel, claim)
         if self._send_begin:
             # The destination pages are allocated: the owner may queue the
             # P-leg now (reader-first exports).
@@ -606,6 +621,7 @@ class ReaderPlane:
                 "admit_dropped": self.stats_admit_dropped,
                 "fail_forwarded": self.stats_fail_forwarded,
                 "forwarded_to_import_rank": self.stats_forwarded,
+                "claims_received": self.stats_claims,
                 "history": history,
             }
         return out
@@ -891,6 +907,7 @@ class ReaderPlane:
                 self._request_registrations(now)
                 self._expire_imports(now)
                 self._expire_early(now)
+                self._expire_claims(now)
                 self._drain_replay()
                 self._flush_outbound(pushes)
                 if not poller.poll(_POLL_INTERVAL_MS):
@@ -957,10 +974,14 @@ class ReaderPlane:
         except wire.ProtocolError as e:
             logger.warning("pull reader: bad message: %s", e)
             return
-        if msg.type in _PUBLICATIONS and self._import_channel is not None:
-            target = self._import_channel(msg.transfer_id)
-            if target is not None:
-                self._forward(target, raw)
+        if msg.type == wire.MSG_CLAIM:
+            self._on_claim(msg)
+            return
+        if msg.type in _PUBLICATIONS:
+            with self._mutex:
+                claim = self._claims.get(msg.transfer_id)
+            if claim is not None:
+                self._forward(claim[0], raw)
                 return
         if msg.type == wire.MSG_REGISTER:
             self._on_register(msg)
@@ -973,6 +994,31 @@ class ReaderPlane:
         if msg.type == wire.MSG_ABORT:
             self._forward_owner_abort(msg)
         self._dispatch(msg)
+
+    def _on_claim(self, msg: wire.Message) -> None:
+        """Another rank of this worker holds the transfer's import: pass the
+        transfer's publications on to it, starting with any parked here before
+        the claim (IO thread)."""
+        holder = msg.reader_addr
+        if not holder or holder == self.advertised_addr:
+            return
+        with self._mutex:
+            self.stats_claims += 1
+            self._claims[msg.transfer_id] = (holder, time.monotonic())
+            self._claims.move_to_end(msg.transfer_id)
+            while len(self._claims) > _MAX_CLAIMS:
+                self._claims.popitem(last=False)
+            early = self._early.pop(msg.transfer_id, None)
+        for parked in early[1] if early is not None else ():
+            self._forward(holder, wire.encode(parked))
+
+    def _expire_claims(self, now: float) -> None:
+        with self._mutex:
+            while self._claims:
+                _, since = next(iter(self._claims.values()))
+                if now - since <= self._timeout_s:
+                    return
+                self._claims.popitem(last=False)
 
     def _late_control(self, kind: str, msg: wire.Message) -> Any:
         # Imported here: late_d needs the scheduler-side modules, the plane

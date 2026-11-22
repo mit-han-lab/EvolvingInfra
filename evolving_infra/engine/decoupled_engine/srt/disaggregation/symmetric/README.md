@@ -51,8 +51,11 @@ With `--enable-dp-attention` and attention TP 1 (for example `--tp-size 4 --dp-s
 of a worker has its own requests, radix tree and host tier, and the router addresses the worker as
 a whole. The worker's DP controller places the legs (`dp_placement.py`):
 
-- A decode leg goes to `planes.import_dp_rank(transfer_id)`. The prefill leg's owner computes the
-  same rank and sends its CHUNK_READY, FINAL and ABORT to that reader rank.
+- A decode leg goes to the rank that keeps the decode load most even: sequences (running, waiting
+  and importing) and their context tokens, from each rank's load snapshot plus the legs placed
+  since. The leg goes where both, after it, deviate least from their averages in squared relative
+  terms; this is the DeepInfer baseline's decode balancer. The ranks step together and every rank's
+  decode graph runs at the busiest rank's batch, so an even load is a shorter step.
 - A prefill leg whose longest held prefix covers more than half of its prompt goes to the least
   loaded of the ranks holding that prefix; any other prefill leg goes to the least-loaded rank.
   Least loaded means fewest requests, then fewest queued uncached tokens. The controller tracks
@@ -67,12 +70,14 @@ owner rank on the first one, and until then sends an ABORT to every rank of the 
 a request's KV a rank holds, 0 for every rank here) instead of `tp_rank`. The peer KV servicer is
 off under DP attention.
 
-The owner computes the reader rank with its own DP size and addresses it at the reader worker's
-first host. A decode worker with more DP ranks, or with ranks on several hosts (`--nnodes`), gets
-some publications on another rank than the one that holds the import: that rank passes them on to
-the right rank's channel, gathered from every rank at startup (`planes.import_channels`). The
-owner's DP size must therefore not exceed the reader worker's DP ranks on its first host, which
-holds for prefill workers of one node and a decode worker of one or more such nodes.
+The owner sends its CHUNK_READY, FINAL and ABORT to the reader rank its own DP size names
+(`planes.import_dp_rank(transfer_id)`), at the reader worker's first host. The rank that holds the
+import is usually another one, possibly on another host (`--nnodes`). When it begins the import it
+sends CLAIM to the other ranks of its worker's first host (channels gathered from every rank at
+startup, `planes.claim_channels`). The rank that gets the publications passes them on to the holder,
+together with any that arrived before the claim. The owner's DP size must therefore not exceed the
+reader worker's DP ranks on its first host. That holds for prefill workers of one node and a decode
+worker of one or more such nodes.
 
 ## Known gaps (bookkept TODOs)
 

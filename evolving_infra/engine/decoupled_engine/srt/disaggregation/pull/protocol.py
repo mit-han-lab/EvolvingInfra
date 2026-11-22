@@ -22,11 +22,20 @@ Under DP attention (attention TP 1) each DP rank holds whole requests, so an
 owner rank pairs with any reader rank of the same layout: CHUNK_READY, FINAL
 and ABORT carry the owner's channel (``owner_addr``), and the reader sends its
 later messages there (pull/importer.py). Registrations then match on the
-attention-TP rank (check_compatible). A reader rank passes a publication for an
-import that another rank of its worker holds on to that rank, so the owner's
-worker may have fewer DP ranks than the reader's, and the reader's ranks may
-run on several hosts. A registration names its worker's DP size (``dp_size``):
-a reader's notice before the first publication goes to that many owner ranks.
+attention-TP rank (check_compatible). The owner sends a transfer's publications
+to one rank on the reader worker's first host (symmetric/planes.py
+import_dp_rank). The import itself sits on the rank the reader worker's DP
+controller chose by load, which may be another rank, on another host. When that
+rank begins the import it sends CLAIM {reader_addr} to the ranks of its worker's
+first host:
+
+    holder ---- CLAIM {reader_addr} ----> first-host reader ranks (same worker)
+
+A rank passes a claimed transfer's publications on to the holder, with any that
+arrived before the claim. So the owner's worker may have fewer DP ranks than the
+reader's, and the reader's ranks may run on several hosts. A registration names
+its worker's DP size (``dp_size``): a reader's notice before the first
+publication goes to that many owner ranks.
 
 With SGLANG_SYMMETRIC_PD_EXPORT_AWAIT_READER the reader also sends BEGIN {} when the
 scheduler admits the import (pages allocated); the owner queues the P-leg for
@@ -72,12 +81,16 @@ MSG_BEGIN = "BEGIN"  # reader -> owner: import admitted (reader-first exports)
 MSG_ADMIT = "ADMIT"  # owner rank 0 -> reader rank 0: late D, allocate now
 # owner rank 0 -> reader rank 0: late D stage 2, another candidate won (409)
 MSG_RELEASE = "RELEASE"
+# reader rank -> the first-host reader ranks of its worker (DP attention): this
+# rank holds the transfer's import
+MSG_CLAIM = "CLAIM"
 
 OWNER_TO_READER = frozenset(
     {MSG_REGISTER, MSG_CHUNK_READY, MSG_FINAL, MSG_ABORT, MSG_ADMIT, MSG_RELEASE}
 )
 READER_TO_OWNER = frozenset({MSG_REGISTER_REQ, MSG_DONE, MSG_ABORT, MSG_BEGIN})
-ALL_TYPES = OWNER_TO_READER | READER_TO_OWNER
+READER_TO_READER = frozenset({MSG_CLAIM})
+ALL_TYPES = OWNER_TO_READER | READER_TO_OWNER | READER_TO_READER
 
 # REGISTER_REQ / REGISTER belong to an (owner, reader, rank) pair, not a transfer.
 REGISTRATION_TRANSFER_ID = 0
@@ -586,9 +599,9 @@ def _validate(msg: Message) -> None:
     elif msg.type == MSG_REGISTER:
         if "reg" not in p or "owner_addr" not in p:
             raise ProtocolError("REGISTER missing reg/owner_addr")
-    elif msg.type == MSG_REGISTER_REQ:
+    elif msg.type in (MSG_REGISTER_REQ, MSG_CLAIM):
         if "reader_addr" not in p:
-            raise ProtocolError("REGISTER_REQ missing reader_addr")
+            raise ProtocolError(f"{msg.type} missing reader_addr")
     elif msg.type in (MSG_ADMIT, MSG_RELEASE):
         seq = p.get("seq")
         if isinstance(seq, bool) or not isinstance(seq, int) or seq < 0:
@@ -609,6 +622,16 @@ def make_register_req(
             "tp_rank": int(tp_rank),
             "worker": reader_worker,
         },
+    )
+
+
+def make_claim(*, transfer_id: int, reader_addr: str) -> Message:
+    """The rank whose channel is ``reader_addr`` holds ``transfer_id``'s import."""
+    return Message(
+        type=MSG_CLAIM,
+        transfer_id=int(transfer_id),
+        attempt_id=0,
+        payload={"reader_addr": str(reader_addr)},
     )
 
 

@@ -305,6 +305,10 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
     # num_total_tokens minus tokens still awaiting a KV transfer (equal to it
     # outside disaggregated decode).
     num_active_tokens: int = 0
+    # The sequence lengths of the running and waiting requests, each counted
+    # whole (num_used_tokens counts a shared prefix once): a rank's decode
+    # attention work. Symmetric DP placement balances decode legs by it.
+    num_context_tokens: int = 0
     num_prealloc_ready_tokens: int = 0
     max_total_num_tokens: int = 0
     max_running_requests: int = 0

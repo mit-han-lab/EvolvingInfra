@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import TYPE_CHECKING, Any, Callable, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, List, Optional, Sequence, Tuple
 
 import msgspec
 
@@ -188,13 +188,17 @@ def _mix64(x: int) -> int:
 
 
 def import_dp_rank(transfer_id: int, dp_size: int) -> int:
-    """DP rank of the decode leg of ``transfer_id`` under DP attention.
+    """The DP rank that the prefill leg's owner sends ``transfer_id``'s
+    publications to under DP attention, given the owner's own DP size: a rank
+    of the reader worker's first host (launch/layout.py keeps an owner's DP
+    size within it).
 
-    The decode worker's DP controller places the leg there, and the prefill
-    leg's owner sends its publications there, so both sides agree without
-    asking each other. The prefill leg's own DP rank is free (prefix
-    affinity); the reader learns it from the owner's first publication
-    (``owner_addr`` in CHUNK_READY, FINAL and ABORT)."""
+    The owner computes it alone. The decode leg sits on the rank the decode
+    worker's DP controller chose by load (dp_placement.py), which claims the
+    transfer at the first host's ranks, and this rank passes the publications
+    on to it (``claim_channels``). The prefill leg's own DP rank is free
+    (prefix affinity); the reader learns it from the owner's first
+    publication (``owner_addr`` in CHUNK_READY, FINAL and ABORT)."""
     return _mix64(int(transfer_id)) % max(1, int(dp_size))
 
 
@@ -209,33 +213,28 @@ def dp_pairing(parallel: Any) -> bool:
     )
 
 
-def import_channels(reader_addr: str, parallel: Any) -> Callable[[int], Optional[str]]:
-    """DP attention: transfer_id -> the reader channel of the DP rank of this
-    worker that holds the import (``import_dp_rank``), None for this rank.
+def claim_channels(reader_addr: str, parallel: Any) -> List[str]:
+    """DP attention: the reader channels of the other ranks of this worker's
+    first host, where owners send their publications (``import_dp_rank``).
 
-    An owner sends its publications to the reader rank that its own DP size
-    names, at the reader worker's first host; when the reader worker has more
-    DP ranks, or ranks on other hosts, that is another rank, which passes them
-    on (pull/importer.py). Every rank's channel, at its own host's address, is
-    gathered once over the TP group (rank = DP rank under DP pairing)."""
+    The rank that begins an import claims the transfer there, and the rank that
+    receives its publications passes them on (pull/importer.py). Every rank's
+    channel, at its own host's address, is gathered once over the TP group
+    (rank = DP rank under DP pairing)."""
     import torch.distributed as dist
 
     from decoupled_engine.srt.distributed.parallel_state import get_tp_group
 
     channels: List[Optional[str]] = [None] * parallel.tp_size
     dist.all_gather_object(channels, reader_addr, group=get_tp_group().cpu_group)
-    return rank_router(channels, parallel.attn_dp_rank)
+    per_host = parallel.tp_size // max(1, int(parallel.nnodes))
+    return first_host_peers(channels, per_host, parallel.attn_dp_rank)
 
 
-def rank_router(channels: Sequence[str], dp_rank: int) -> Callable[[int], Optional[str]]:
-    """See import_channels: ``channels[r]`` is DP rank r's reader channel."""
-    channels = list(channels)
-
-    def route(transfer_id: int) -> Optional[str]:
-        target = import_dp_rank(transfer_id, len(channels))
-        return None if target == dp_rank else channels[target]
-
-    return route
+def first_host_peers(channels: Sequence[str], ranks_per_host: int, dp_rank: int) -> List[str]:
+    """See claim_channels: ``channels[r]`` is DP rank r's reader channel, and
+    the first ``ranks_per_host`` ranks run on the worker's first host."""
+    return [channels[r] for r in range(min(int(ranks_per_host), len(channels))) if r != dp_rank]
 
 
 def rank_addr(base_addr: str, tp_rank: int) -> str:
@@ -341,7 +340,7 @@ def _build_real_planes(ctx: PlaneBuildContext) -> Tuple[OwnerPlane, ReaderPlane]
         # DP attention: an import's owner is any DP rank of the prefill worker,
         # and publications reach the rank that holds the import.
         owner_ranks=parallel.attn_dp_size if pairing else 1,
-        import_channel=import_channels(reader_addr, parallel) if pairing else None,
+        claim_channels=claim_channels(reader_addr, parallel) if pairing else None,
     )
     logger.info(
         "symmetric-pd planes bound: owner=%s reader=%s session=%s",

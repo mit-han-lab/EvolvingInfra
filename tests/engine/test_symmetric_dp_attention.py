@@ -20,8 +20,8 @@ from decoupled_engine.srt.disaggregation.symmetric.dp_placement import (  # noqa
 )
 from decoupled_engine.srt.disaggregation.symmetric.planes import (  # noqa: E402
     dp_pairing,
+    first_host_peers,
     import_dp_rank,
-    rank_router,
 )
 
 PAGE = 4
@@ -32,18 +32,80 @@ def snapshot(rank, queued, stamp, waiting=0):
                            num_running_reqs=0, timestamp=stamp)
 
 
+def decode_snapshot(rank, stamp, running, context, importing=0, import_tokens=0):
+    sym = SimpleNamespace(import_deferred_reqs=0, import_deferred_tokens=0, import_bound_reqs=importing,
+                          import_bound_tokens=import_tokens, import_active_reqs=0, import_active_tokens=0)
+    return SimpleNamespace(dp_rank=rank, timestamp=stamp, num_running_reqs=running, num_waiting_reqs=0,
+                           num_waiting_uncached_tokens=0, num_context_tokens=context, symmetric=sym)
+
+
 def test_dp_pairing_needs_attention_tp_one_and_several_dp_ranks():
     assert dp_pairing(SimpleNamespace(attn_dp_size=4, attn_tp_size=1, attn_cp_size=1))
     assert not dp_pairing(SimpleNamespace(attn_dp_size=1, attn_tp_size=4, attn_cp_size=1))
     assert not dp_pairing(SimpleNamespace(attn_dp_size=2, attn_tp_size=2, attn_cp_size=1))
 
 
-def test_a_decode_leg_goes_where_its_owner_sends():
+def test_a_decode_leg_goes_to_the_rank_that_keeps_the_load_even():
     placement = SymmetricDpPlacement(dp_size=4, page_size=PAGE)
-    ranks = [placement.place([1] * 64, None, {"transfer_id": t}) for t in range(400)]
-    assert ranks == [import_dp_rank(t, 4) for t in range(400)]
-    # Consecutive transfer ids (the router's counter) still reach every rank evenly.
-    assert all(80 <= ranks.count(r) <= 120 for r in range(4))
+    # Rank 1 has the fewest sequences but long ones; rank 2 has more, shorter ones. Rank 3 is importing two legs.
+    placement.update_loads([decode_snapshot(0, 1.0, 10, 1_000_000), decode_snapshot(1, 1.0, 6, 1_400_000),
+                            decode_snapshot(2, 1.0, 9, 500_000), decode_snapshot(3, 1.0, 5, 600_000, 2, 300_000)],
+                           now=1.0)
+    assert placement._seqs == [10, 6, 9, 7] and placement._ctx == [1_000_000, 1_400_000, 500_000, 900_000]
+    # A short leg goes to the rank with the fewest sequences, a long one to the rank with the least context.
+    assert placement.place([1] * 1_000, None, {"transfer_id": 1}) == 1
+    assert placement.place([1] * 200_000, None, {"transfer_id": 2}) == 2
+    assert placement._seqs == [10, 7, 10, 7] and placement._ctx[2] == 700_000
+
+
+def test_decode_legs_placed_after_a_snapshot_count_until_the_next_one():
+    placement = SymmetricDpPlacement(dp_size=2, page_size=PAGE)
+    placement.update_loads([decode_snapshot(r, 1.0, 4, 400_000) for r in range(2)], now=1.0)
+    assert placement.decode_rank(100_000, now=10.0) == 0
+    # A snapshot taken just after the leg left may not show it yet; one taken later does.
+    placement.update_loads([decode_snapshot(0, 10.01, 4, 400_000)], now=10.02)
+    assert (placement._seqs[0], placement._ctx[0]) == (5, 500_000)
+    placement.update_loads([decode_snapshot(0, 10.2, 5, 500_000)], now=10.2)
+    assert (placement._seqs[0], placement._ctx[0]) == (5, 500_000)
+    assert placement.decode_rank(100_000, now=10.3) == 1
+
+
+def _replay_decode(choose, dp_size, placement=None, steps=6000, seed=7):
+    """A decode worker under a steady load: each step one leg arrives (context 20k-260k tokens) and, once 30 legs
+    per rank are running, a random running leg finishes; every 15 steps each rank reports a snapshot to
+    ``placement``. Returns the mean over steps, after warm-up, of the busiest rank's sequences over the mean."""
+    import random
+
+    rng = random.Random(seed)
+    ranks = [[] for _ in range(dp_size)]
+    ratios = []
+    for step in range(steps):
+        now = 100.0 + step * 0.1
+        if placement is not None and step % 15 == 0:
+            placement.update_loads([decode_snapshot(r, now, len(legs), sum(legs)) for r, legs in enumerate(ranks)],
+                                   now=now)
+        tokens = rng.randrange(20_000, 260_000)
+        ranks[choose(tokens, now, step)].append(tokens)
+        total = sum(map(len, ranks))
+        if total > 30 * dp_size:  # every running leg is as likely to finish
+            pick = rng.randrange(total)
+            for legs in ranks:
+                if pick < len(legs):
+                    legs.pop(pick)
+                    break
+                pick -= len(legs)
+        if step > steps // 3:
+            sizes = [len(legs) for legs in ranks]
+            ratios.append(max(sizes) * dp_size / sum(sizes))
+    return sum(ratios) / len(ratios)
+
+
+def test_the_balance_keeps_the_busiest_decode_rank_near_the_mean():
+    placement = SymmetricDpPlacement(dp_size=24, page_size=PAGE)
+    balanced = _replay_decode(lambda tokens, now, step: placement.decode_rank(tokens, now=now), 24, placement)
+    hashed = _replay_decode(lambda tokens, now, step: import_dp_rank(step, 24), 24)
+    # The transfer-id hash leaves the busiest of 24 ranks well above the mean; the balance keeps it close.
+    assert hashed > 1.3 and balanced < 1.15, (hashed, balanced)
 
 
 def test_the_next_turn_returns_to_the_rank_that_holds_the_conversation():
@@ -204,50 +266,74 @@ def test_registrations_name_their_worker_dp_size():
     assert wire.check_compatible(local=registration(5, 24), remote=registration(2, 4)) is None
 
 
-def test_publications_reach_the_rank_that_holds_the_import():
-    for tid in range(200):
-        # The owner (DP4) sends to the rank its own DP size names, on the reader's first host.
-        first, holder = import_dp_rank(tid, 4), import_dp_rank(tid, 24)
-        assert WIDE[first].startswith("tcp://d0:")
-        assert rank_router(WIDE, first)(tid) == (None if holder == first else WIDE[holder])
-        assert rank_router(WIDE, holder)(tid) is None, "the holder keeps it"
-    # Equal DP sizes: the owner already names the holder, nothing is passed on.
-    assert all(rank_router(WIDE[:4], import_dp_rank(t, 4))(t) is None for t in range(200))
+def test_a_rank_claims_its_imports_at_the_other_ranks_of_its_first_host():
+    # The owner (DP4) sends to the rank its own DP size names, which is on the reader worker's first host.
+    assert all(WIDE[import_dp_rank(t, 4)].startswith("tcp://d0:") for t in range(200))
+    assert first_host_peers(WIDE, 4, 13) == WIDE[:4]
+    assert first_host_peers(WIDE, 4, 1) == [WIDE[0], WIDE[2], WIDE[3]]
+    assert first_host_peers(WIDE[:4], 4, 2) == [WIDE[0], WIDE[1], WIDE[3]]
+    claim = wire.decode(wire.encode(wire.make_claim(transfer_id=9, reader_addr=WIDE[13])))
+    assert (claim.type, claim.transfer_id, claim.reader_addr) == (wire.MSG_CLAIM, 9, WIDE[13])
+    with pytest.raises(wire.ProtocolError):
+        wire.decode(wire.encode(wire.Message(type=wire.MSG_CLAIM, transfer_id=9, attempt_id=0)))
+
+
+def wide_plane(rank):
+    """DP rank `rank` of the six-host decode worker."""
+    return ReaderPlane(registration=registration(rank), read_engine=mock.Mock(),
+                       bind_addr=f"inproc://test-wide-reader-{rank}", advertised_addr=WIDE[rank], owner_ranks=24,
+                       waiting_timeout_s=30, claim_channels=first_host_peers(WIDE, 4, rank))
 
 
 @pytest.fixture
 def wide_reader():
-    """DP rank 1 of the six-host decode worker."""
-    plane = ReaderPlane(registration=registration(1), read_engine=mock.Mock(),
-                        bind_addr="inproc://test-wide-reader", owner_ranks=24, waiting_timeout_s=30,
-                        import_channel=rank_router(WIDE, 1))
+    plane = wide_plane(1)
     yield plane
     plane.close()
 
 
-def test_a_rank_passes_on_a_publication_for_another_ranks_import(wide_reader):
+def chunk_ready(tid, seq=0):
+    chunk = ChunkReady(transfer_id=tid, chunk_seq=seq, token_start=4 * seq, token_end=4 * seq + 4,
+                       pools=[PoolPages(pool="full", page_indices=[1], generations=[0])])
+    return wire.encode(wire.make_chunk_ready(chunk=chunk, attempt_id=1, owner_addr="tcp://p:9002"))
+
+
+def test_the_rank_that_begins_an_import_claims_it_on_the_first_host():
+    holder = wide_plane(13)
+    try:
+        sent = []
+        holder._send = lambda addr, msg: sent.append((addr, msg))
+        mark = ImportMark(transfer_id=7, owner_worker="p", owner_addr="tcp://p:9000", local_aux_index=0)
+        holder.begin_import(mark, "r7", lambda chunk: {})
+        claims = [(addr, msg.transfer_id, msg.reader_addr) for addr, msg in sent if msg.type == wire.MSG_CLAIM]
+        assert claims == [(WIDE[r], 7, WIDE[13]) for r in range(4)]
+    finally:
+        holder.close()
+
+
+def test_a_rank_passes_on_the_publications_of_an_import_another_rank_claims(wide_reader):
     forwarded = []
-    wide_reader._forward = lambda addr, raw: forwarded.append((addr, raw))
-
-    def chunk_ready(tid):
-        chunk = ChunkReady(transfer_id=tid, chunk_seq=0, token_start=0, token_end=4,
-                           pools=[PoolPages(pool="full", page_indices=[1], generations=[0])])
-        return wire.encode(wire.make_chunk_ready(chunk=chunk, attempt_id=1, owner_addr="tcp://p:9002"))
-
-    # A DP4 owner sends transfer `other` to rank 1; rank 13, on the fourth host, holds it.
-    other = next(t for t in range(1000) if import_dp_rank(t, 4) == 1 and import_dp_rank(t, 24) == 13)
-    raw = chunk_ready(other)
-    wide_reader._handle_raw(raw)
-    assert forwarded == [(WIDE[13], raw)] and WIDE[13].startswith("tcp://d3:")
-    # A publication for this rank's own import stays (parked until its begin_import).
-    own = next(t for t in range(1000) if import_dp_rank(t, 24) == 1)
-    wide_reader._handle_raw(chunk_ready(own))
-    assert len(forwarded) == 1 and own in wide_reader._early and other not in wide_reader._early
+    wide_reader._forward = lambda addr, raw: forwarded.append((addr, wire.decode(raw)))
+    # The owner's first chunk of transfer 5 reaches rank 1 before rank 13's claim: parked here.
+    wide_reader._handle_raw(chunk_ready(5, 0))
+    assert forwarded == [] and 5 in wide_reader._early
+    # The claim passes it on to the holder, and the next publication goes straight there.
+    wide_reader._handle_raw(wire.encode(wire.make_claim(transfer_id=5, reader_addr=WIDE[13])))
+    wide_reader._handle_raw(chunk_ready(5, 1))
+    assert [(addr, msg.transfer_id, msg.chunk().chunk_seq) for addr, msg in forwarded] == [
+        (WIDE[13], 5, 0), (WIDE[13], 5, 1)]
+    assert 5 not in wide_reader._early and WIDE[13].startswith("tcp://d3:")
+    # A publication for an import no rank claimed stays here (this rank's own import, parked until begin_import).
+    wide_reader._handle_raw(chunk_ready(6))
+    assert len(forwarded) == 2 and 6 in wide_reader._early
+    # A claim is forgotten after the import's waiting timeout.
+    wide_reader._expire_claims(wide_reader._claims[5][1] + 31)
+    assert 5 not in wide_reader._claims
 
 
 def test_an_early_abort_reaches_the_ranks_the_owner_registration_names(wide_reader):
     wide_reader._send = lambda addr, msg: None
-    tid = next(t for t in range(1000) if import_dp_rank(t, 24) == 1)
+    tid = 11
     mark = ImportMark(transfer_id=tid, owner_worker="p", owner_addr="tcp://p:9000", local_aux_index=0)
     wide_reader.begin_import(mark, "r", lambda chunk: {})
     imp = wide_reader._imports[tid]
