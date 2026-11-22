@@ -80,6 +80,9 @@ roles:
       # A finished request's write-through to the host tier with SM kernels: the staged path copies the small
       # per-page rows of the DSv4 pools with one cudaMemcpyAsync each, on the scheduler thread of a lockstep rank.
       SGLANG_HICACHE_WRITE_BACK_SM_COPY: 1
+      # Each decode pass's DP-attention sync rows are gathered one pass ahead, so no rank's launch waits for
+      # another rank's import or finish work (scheduler_components/dp_sync_ahead.py).
+      SGLANG_DP_SYNC_AHEAD: 1
 router_args:
   - --pd-late-decode=off                   # late decode choice needs single-engine workers (no DP attention)
   - --symmetric-pd-p-select=cache-first    # the cost function reads single-DP-rank load snapshots

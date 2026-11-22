@@ -49,8 +49,10 @@ DSpark speculative decoding with 5 drafts, and DeepSeek's EPLB values for each s
 (`roles`). A decode worker writes a finished request's KV through to its host tier with SM
 kernels (`SGLANG_HICACHE_WRITE_BACK_SM_COPY`): the staged copy-engine path issues one copy per
 small page of the DSv4 pools on the scheduler thread, which every DP rank of the worker waits
-for. Every node keeps the Engram tables in its host memory, sharded over its 4 GPUs, in either
-role ([DeepSeek-V4.1 Engram tables](../../docs/configuration.md#deepseek-v41-engram-tables)), so
+for. A decode worker also gathers each decode pass's DP-attention sync rows one pass ahead
+(`SGLANG_DP_SYNC_AHEAD`), so no rank's launch waits for another rank's import or finish work;
+prefill workers keep the per-pass sync. Every node keeps the Engram tables in its host memory,
+sharded over its 4 GPUs, in either role ([DeepSeek-V4.1 Engram tables](../../docs/configuration.md#deepseek-v41-engram-tables)), so
 their 51 GB per GPU go to the KV cache. A prefill worker reads an exported chunk's page ids and
 generations on a copy-engine side stream (`SGLANG_SYMMETRIC_PUBLISH_ASYNC_READBACK`), so its
 scheduler thread does not wait for the forward it has just launched.

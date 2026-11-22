@@ -254,6 +254,8 @@ def test_v41_6p6d_config_is_a_static_dp4_split(stack):
     assert "SGLANG_HICACHE_WRITE_BACK_SM_COPY" not in prefill_env
     assert prefill_env["SGLANG_SYMMETRIC_PUBLISH_ASYNC_READBACK"] == "1"
     assert "SGLANG_SYMMETRIC_PUBLISH_ASYNC_READBACK" not in decode_env
+    assert decode_env["SGLANG_DP_SYNC_AHEAD"] == "1"
+    assert "SGLANG_DP_SYNC_AHEAD" not in prefill_env
     with pytest.raises(SystemExit):
         stack(["--config", "examples/gb300/v41-flash-6p6d-ep4.yaml", "--planner"])
 
