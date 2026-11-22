@@ -1705,6 +1705,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 "Prefill CUDA graph captured a DP gather/scatter; "
                 "DP ranks will replay a shared MAX_LEN bucket."
             )
+        elif dp_flags.prefill_graph_shared_bucket and get_parallel().attn_dp_size > 1:
+            logger.info(
+                "Prefill CUDA graph of a model that needs one bucket on every DP "
+                "rank; DP ranks will replay a shared MAX_LEN bucket."
+            )
 
     def _capture_one_stream(self) -> None:
         avail_mem = get_available_gpu_memory(

@@ -485,9 +485,15 @@ def initialize_dp_attention(server_args: ServerArgs):
 
 def init_dp_gathered_buffer(model_config: ModelConfig):
     """Size the gathered buffer from the model this worker is about to run."""
+    from decoupled_engine.srt.configs.model_config import is_deepseek_v4
+
     get_flags().dp.max_len_with_idle = (
         getattr(model_config.hf_config, "hybrid_override_pattern", None) is not None
     )
+    # DeepSeek-V4's prefill graphs hang the MegaMoE grid sync when DP ranks
+    # replay per-rank buckets or replay beside an eager idle rank, so a graph
+    # step pads every rank to one bucket (prefill_graph_tolerates_sum_len).
+    get_flags().dp.prefill_graph_shared_bucket = is_deepseek_v4(model_config.hf_config)
     _DpGatheredBufferWrapper.set_metadata(
         hidden_size=model_config.hidden_size,
         dtype=model_config.dtype,

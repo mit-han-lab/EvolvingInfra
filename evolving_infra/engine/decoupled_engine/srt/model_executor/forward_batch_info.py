@@ -403,6 +403,8 @@ def prefill_graph_tolerates_sum_len() -> bool:
 
     The graph body is captured with MAX_LEN geometry, so a graph that recorded
     a DP gather/scatter only replays correctly when every rank uses one bucket.
+    DeepSeek-V4's graphs need one bucket without a captured gather too
+    (``DpFlags.prefill_graph_shared_bucket``).
     """
     from decoupled_engine.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
     from decoupled_engine.srt.layers.cp.utils import is_mla_cp_enabled
@@ -410,7 +412,8 @@ def prefill_graph_tolerates_sum_len() -> bool:
 
     if not get_moe_a2a_backend().is_megamoe():
         return False
-    if get_flags().dp.prefill_graph_has_dp_gather:
+    dp = get_flags().dp
+    if dp.prefill_graph_has_dp_gather or dp.prefill_graph_shared_bucket:
         return False
     return not (is_dsa_enable_prefill_cp() or is_mla_cp_enabled())
 

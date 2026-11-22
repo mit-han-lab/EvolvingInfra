@@ -598,6 +598,9 @@ class DpFlags(_FlagGroupBase):
     # gather/scatter helpers, whose captured geometry needs one shared bucket.
     capturing_prefill_graph: bool = False
     prefill_graph_has_dp_gather: bool = False
+    # The model's prefill graphs replay one shared MAX_LEN bucket on every DP
+    # rank, captured DP gather or not (DeepSeek-V4; set by init_dp_gathered_buffer).
+    prefill_graph_shared_bucket: bool = False
     # Set during prefill-graph capture by breaks that capture graphs of their own
     # behind TP-group barriers; every DP rank must then take the same path.
     prefill_graph_has_rank_barrier: bool = False
