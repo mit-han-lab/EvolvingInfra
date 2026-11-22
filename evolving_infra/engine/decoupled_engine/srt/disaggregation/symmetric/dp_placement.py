@@ -15,9 +15,13 @@ router addresses whole workers. The worker's DP controller places requests:
      ``CACHE_THRESHOLD`` of it, the least loaded of them;
   2. else the least-loaded rank.
 
-  Least loaded means fewest requests, then fewest queued uncached tokens.
+  Least loaded means fewest requests, then fewest queued uncached tokens,
+  then fewest uncached tokens this controller has placed on the rank so far.
   A rank's load comes from its last load snapshot (waiting and running
   requests, ``num_waiting_uncached_tokens``), plus the requests placed since.
+  Below saturation every rank often reads idle when a new conversation
+  arrives; the placed-work tie-break spreads those conversations over the
+  ranks instead of giving them all to the lowest rank id.
   What a rank holds is what this controller sent it: a chained hash per prompt
   page records the ranks that received that page. A conversation's next turn
   therefore returns to the rank that holds its previous turn, while a prefix
@@ -66,6 +70,8 @@ class SymmetricDpPlacement:
         self._reqs = [0] * self.dp_size
         self._queued = [0] * self.dp_size
         self._stamp = [0.0] * self.dp_size
+        # Uncached tokens placed on each rank so far: the last key of least loaded.
+        self._given = [0] * self.dp_size
 
     def update_loads(self, snapshots: Sequence[Any]) -> None:
         """Take each rank's requests and queued uncached tokens from a fresh load snapshot."""
@@ -101,7 +107,7 @@ class SymmetricDpPlacement:
         ranks = range(self.dp_size)
 
         def least_loaded(candidates) -> int:
-            return min(candidates, key=lambda r: (self._reqs[r], self._queued[r], r))
+            return min(candidates, key=lambda r: (self._reqs[r], self._queued[r], self._given[r], r))
 
         best = max(held)
         if best > 0 and best * self.page_size > CACHE_THRESHOLD * prompt_len:
@@ -118,7 +124,9 @@ class SymmetricDpPlacement:
         held = self.held_pages(hashes)
         rank = self._rank(held, len(ids))
         self._reqs[rank] += 1
-        self._queued[rank] += max(0, len(ids) - held[rank] * self.page_size)
+        new_tokens = max(0, len(ids) - held[rank] * self.page_size)
+        self._queued[rank] += new_tokens
+        self._given[rank] += new_tokens
         bit = 1 << rank
         for h in hashes:
             self._pages[h] = self._pages.pop(h, 0) | bit

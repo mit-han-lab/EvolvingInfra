@@ -113,6 +113,17 @@ def test_stale_snapshots_keep_the_queue_estimate():
     assert a != b  # the first request's 8 tokens still count on its rank
 
 
+def test_new_conversations_spread_over_the_ranks_while_every_rank_reads_idle():
+    # Below saturation a fresh snapshot often shows every rank idle when a new conversation arrives. Its later turns
+    # follow it, so these placements set each rank's share of the worker's prompts.
+    placement = SymmetricDpPlacement(dp_size=4, page_size=PAGE)
+    ranks = []
+    for t in range(8):
+        placement.update_loads([snapshot(r, 0, t + 1.0) for r in range(4)])
+        ranks.append(placement.place(list(range(1000 * t, 1000 * t + 64)), {"transfer_id": t}, None))
+    assert sorted(ranks) == [0, 0, 1, 1, 2, 2, 3, 3]
+
+
 def test_registrations_match_on_the_kv_shard():
     def reg(tp_rank, kv_shard, attn_tp_size=1):
         region = wire.ItemRegion(ptrs=[0], item_lens=[64])

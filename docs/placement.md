@@ -37,7 +37,10 @@ worker. `--symmetric-pd-affinity-bound` sets when a cached prompt leaves the wor
 - `requests`: whenever the workers' active prefill counts are badly imbalanced
   (`--symmetric-pd-balance-abs-reqs`, `--symmetric-pd-balance-rel`), the least-loaded worker.
 
-A DP-attention worker's DP controller never moves a cached prompt off the ranks that hold it.
+A DP-attention worker's DP controller never moves a cached prompt off the ranks that hold it. A
+prompt that no rank holds goes to the least-loaded rank: fewest requests, then fewest queued
+uncached tokens, then fewest uncached tokens placed on the rank so far, so that new conversations
+spread over the ranks while every rank reads idle.
 
 **`cost-function`** (the default with a KV directory and servicers). The placement cost
 function estimates, in tokens of prefill work, when the request would finish on each candidate
