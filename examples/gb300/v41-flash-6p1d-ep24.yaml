@@ -25,7 +25,9 @@ roles:
       - --ep-redundant-experts-mode=runtime
       - --max-running-requests=3072        # 128 sequences per DP rank, as on an EP4 decode worker
       - --chunked-prefill-size=393216      # 16,384 tokens per DP rank: the decode MegaMoE cap
-      # Its first host's frontend serves all 24 ranks: two tokenizer processes per host, the launcher's
-      # count for a worker over several hosts, in place of the base's 4 for a one-host decode worker.
-      # The launcher adds one detokenizer process per host (6).
-      - --tokenizer-worker-num=12
+      # Its first host's frontend serves all 24 ranks: every request's prompt arrives and every decode
+      # step's output leaves through one of its tokenizer processes, at ~90 ms of CPU per real-trace
+      # request (0.32 us per prompt token + 0.21 ms per streamed step). At 3,072 sessions 12 of them ran
+      # saturated and the client got its tokens seconds late; one per rank (24) has headroom. The
+      # launcher adds one detokenizer process per host (6).
+      - --tokenizer-worker-num=24
