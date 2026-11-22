@@ -56,6 +56,11 @@ roles:
       # tokens they take ~7.8 GB per GPU.
       - --cuda-graph-backend-prefill=breakable
       - --cuda-graph-max-bs-prefill=8192
+    engine_env:
+      # An exported chunk's page ids and generations are read on a copy-engine side stream after the last
+      # pre-WAR mark. The scheduler thread then does not wait for the forward it has just launched. Only a
+      # worker that exports P-legs reads them.
+      SGLANG_SYMMETRIC_PUBLISH_ASYNC_READBACK: 1
   decode:
     engine_args:
       - --max-running-requests=512
