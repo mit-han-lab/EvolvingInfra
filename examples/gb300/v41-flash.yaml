@@ -60,6 +60,7 @@ roles:
       - --chunked-prefill-size=65536      # a decode worker prefills only a failed import's fallback
       - --swa-prefix-tails-from-pool      # SWA room for running windows and in-flight imports (Putnam, EP24 decode: the
                                           # request-cap pool ran 68% full and stalled imports up to 6.5 s)
+      - --tokenizer-worker-num=4          # one tokenizer manager capped a one-host decode worker at ~13 req/s
     engine_env:
       SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK: 16384  # smaller MegaMoE buffers, more KV
       # A finished request's write-through to the host tier with SM kernels: the staged path copies the small
