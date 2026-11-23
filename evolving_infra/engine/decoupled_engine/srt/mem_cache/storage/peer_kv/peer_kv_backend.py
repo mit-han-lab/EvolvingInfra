@@ -31,8 +31,10 @@ radix tree does not track storage residency — a future miss simply
 recomputes).
 
 v1 scope cuts (deliberate): no mooncake-store fallback tier
-(peer-only), no cross-rank fan-out (rank-symmetric fetch: rank i pulls
-from owner rank i = servicer base port + tp_rank).
+(peer-only), no cross-rank fan-out (rank-symmetric fetch: attention-TP rank i
+pulls from the owner's attention-TP rank i, at the port the hint names plus i).
+The hint names the owner DP rank's servicer (one per DP rank under DP
+attention), so any reader rank reads any owner rank.
 
 Deployment:
     --hicache-storage-backend dynamic
@@ -475,9 +477,11 @@ class PeerKVBackend(HiCacheStorage):
                 shared.get_session_id(),
             )
             return _ReaderTransferEngine(engine=shared)
+        # The NICs of this scheduler's GPU: under DP attention every rank is
+        # attention-TP rank 0, so the rank does not name the GPU.
         te = _ReaderTransferEngine(
             hostname=get_local_ip_auto(),
-            gpu_id=self._rank,
+            gpu_id=self._local_gpu_id(),
             ib_device=self._ib_device,
         )
         logger.info(

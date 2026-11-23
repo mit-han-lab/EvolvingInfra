@@ -404,6 +404,8 @@ fn forecast_decision_value<'a>(
 
 /// The caller applies the actual pull-hint gate before constructing a candidate.
 /// `expected_hit` includes a remote prefix only when `hint` will be forwarded.
+/// `worker_url` is the candidate's prefill slot: a worker URL, or
+/// [`crate::kv_hint::slot_key`] of one DP rank of a worker placed per rank.
 #[derive(Debug, Clone)]
 pub struct Candidate {
     pub worker_url: String,
@@ -412,6 +414,10 @@ pub struct Candidate {
     pub gpu_hit: Option<u64>,
     pub expected_hit: u64,
     pub hint: Option<Value>,
+    /// Pull tokens already reserved on the hint's source servicer and not yet
+    /// read ([`PrefillWorkBook::pull_queue`]): this pull reads after them, so
+    /// its predicted time counts them. 0 without a hint.
+    pub pull_queued: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -707,23 +713,24 @@ fn queue_pool_candidates(
     urls.iter()
         .map(|url| {
             let Some(c) = candidates.iter().find(|c| &c.worker_url == url) else {
-                return Candidate {
-                    worker_url: url.clone(),
-                    local_hit: 0,
-                    gpu_hit: None,
-                    expected_hit: 0,
-                    hint: None,
-                };
+                return queue_probe_candidate(url);
             };
             let source = c
                 .hint
                 .as_ref()
                 .and_then(|h| h.get("source_worker_id"))
                 .and_then(Value::as_str);
-            if source.is_some_and(|s| !urls.iter().chain(sources).any(|u| u == s)) {
+            // A slot key names its worker's URL (`<url>#dp<rank>`).
+            let present = |s: &str| {
+                urls.iter()
+                    .chain(sources)
+                    .any(|u| crate::kv_hint::split_slot(u).0 == s)
+            };
+            if source.is_some_and(|s| !present(s)) {
                 Candidate {
                     hint: None,
                     expected_hit: c.local_hit,
+                    pull_queued: 0,
                     ..c.clone()
                 }
             } else {
@@ -992,6 +999,7 @@ pub fn queue_probe_candidate(url: &str) -> Candidate {
         gpu_hit: None,
         expected_hit: 0,
         hint: None,
+        pull_queued: 0,
     }
 }
 
@@ -1783,6 +1791,7 @@ impl PrefillWorkBook {
                         local_hit: e.candidate.local_hit,
                         uncached: input_tokens - e.candidate.expected_hit,
                         pulled: e.candidate.expected_hit - e.candidate.local_hit,
+                        pull_queued: e.candidate.pull_queued,
                         // The terms of the forecast (None for the work book).
                         wait: forecast_probe.as_ref().and_then(|q| q.terms()),
                         bound_s: forecast_probe
@@ -3087,7 +3096,10 @@ impl PrefillWorkBook {
             .map(|(h, cands)| {
                 cands
                     .iter()
-                    .map(|c| terms_of(c.local_hit, c.expected_hit, h.input_tokens))
+                    .map(|c| QueueTerms {
+                        pull_queued: c.pull_queued,
+                        ..terms_of(c.local_hit, c.expected_hit, h.input_tokens)
+                    })
                     .collect()
             })
             .collect();
@@ -3388,6 +3400,36 @@ impl PrefillWorkBook {
     pub fn set_terminal_hook(&self, hook: Box<dyn Fn() + Send + Sync>) {
         let _ = self.on_terminal.set(hook);
     }
+
+    /// The pull work queued on each source servicer (the hint's
+    /// `source_servicer_addr`): the pulled tokens of the reserved and
+    /// dispatched entries with a hint whose first prefill chunk no progress
+    /// reply has shown yet. A P reads a hinted prefix before that chunk, so
+    /// these pulls are not done; a source rank serves them one after another.
+    pub fn pull_queue(&self) -> HashMap<String, u64> {
+        let state = self.state.lock();
+        let mut queued: HashMap<String, u64> = HashMap::new();
+        for id in state.active_by_rid.values() {
+            let Some(entry) = state.entries.get(id) else {
+                continue;
+            };
+            if entry.acknowledged || !matches!(entry.status, Status::Reserved | Status::Dispatched)
+            {
+                continue;
+            }
+            let Some(source) = entry
+                .hint
+                .as_ref()
+                .and_then(|h| h.get("source_servicer_addr"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            let pulled = entry.expected_hit.saturating_sub(entry.local_hit);
+            *queued.entry(source.to_string()).or_default() += pulled;
+        }
+        queued
+    }
 }
 
 /// Unique task owner. Dropping before HTTP dispatch rolls back; dropping after
@@ -3567,6 +3609,7 @@ mod tests {
             gpu_hit: None,
             expected_hit: hit,
             hint: None,
+            pull_queued: 0,
         }
     }
 
@@ -3615,6 +3658,7 @@ mod tests {
             gpu_hit: None,
             expected_hit: remote,
             hint: Some(json!({"source_worker_id": "src", "expected_hit_tokens": remote})),
+            pull_queued: 0,
         }
     }
 
@@ -3977,6 +4021,7 @@ mod tests {
             gpu_hit: None,
             expected_hit: 8,
             hint: None,
+            pull_queued: 0,
         };
         assert!(res(&book, "r2", 10, vec![invalid]).is_err());
         let hinted = Candidate {
@@ -3985,6 +4030,7 @@ mod tests {
             gpu_hit: None,
             expected_hit: 8,
             hint: Some(json!({"expected_hit_tokens": 8})),
+            pull_queued: 0,
         };
         let (_, remote) = res(&book, "r3", 10, vec![hinted]).unwrap();
         assert_eq!(remote.debuginfo()["cost"], "2");

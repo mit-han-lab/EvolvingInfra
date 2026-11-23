@@ -296,7 +296,7 @@ def _validate_prepared_plan(plan: Any, prepared: Mapping[str, Any]) -> None:
             leg = plan[name]
             required = {"target", mark_name}
             allowed = required | {"kv_session"} | (
-                {"pull_hint"} if name == "prefill" else set()
+                {"pull_hint", "routed_dp_rank"} if name == "prefill" else set()
             )
             if late and name == "prefill":
                 required, allowed = required | {"late_d"}, allowed | {"late_d"}

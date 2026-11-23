@@ -3166,6 +3166,7 @@ class Scheduler(
         from decoupled_engine.srt.mem_cache.peer_kv_servicer import (
             PeerKVServicer,
             build_owner_transfer_engine,
+            servicer_bind_port,
         )
         from decoupled_engine.srt.mem_cache.unified_cache.components import peek_time_counter
         from decoupled_engine.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
@@ -3239,6 +3240,8 @@ class Scheduler(
                 or host_dedup is not None
                 or ps.pp_size != 1
                 or ps.dp_size != 1
+                # A reader prepares a GPU export at the owner's rank 0.
+                or ps.attn_dp_size != 1
                 or ps.dcp_size != 1
                 or ps.nnodes != 1
                 or (
@@ -3282,8 +3285,10 @@ class Scheduler(
         self.peer_kv_servicer = PeerKVServicer(
             host_pool_group=self.tree_cache.host_pool_group,
             page_size=self.tree_cache.page_size,
-            bind_port=(
-                self.server_args.peer_kv_servicer_port + get_parallel().attn_tp_rank
+            # One servicer per GPU: under DP attention one per (DP rank,
+            # attention-TP rank), each DP rank's host tier its own.
+            bind_port=servicer_bind_port(
+                self.server_args.peer_kv_servicer_port, get_parallel().tp_rank
             ),
             max_leased_bytes=int(
                 _resolved(self.server_args, "peer_kv_servicer_max_leased_gb") * (1 << 30)

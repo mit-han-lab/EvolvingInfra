@@ -91,6 +91,12 @@ roles:
       SGLANG_SYMMETRIC_IMPORT_ADMITS_PER_PASS: 1
 router_args:
   - --pd-late-decode=off                   # late decode choice needs single-engine workers (no DP attention)
-  - --symmetric-pd-p-select=cache-first    # the cost function reads single-DP-rank load snapshots
-  - --symmetric-pd-affinity-bound=holder   # a cached prompt never leaves the worker holding its prefix
   - --symmetric-pd-max-queue-wait-ms=0       # HYPOTHESIS ROUND ONLY: no admission hold
+  # P placement: the preset's cost function, one candidate per (worker, DP rank), each rank with its own
+  # servicer, so a rank fetches a prefix another rank holds. The paper runs' token-count wait without the
+  # global queue (the forecast error table covers 8,192-token chunks and 64-token pages only); the copy price and
+  # the rate R come from the router's own measurements.
+  - --prefill-wait=tokens
+  - --global-queue=false
+  - --copy-price=auto
+  - --prefill-rate-tokens-per-s=auto

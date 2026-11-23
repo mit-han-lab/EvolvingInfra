@@ -23,6 +23,12 @@ router addresses whole workers. The worker's DP controller places requests:
     worker's first host that its own DP size names
     (``planes.import_dp_rank``). The decode leg's rank claims the transfer
     there, and that rank passes the publications on (pull/importer.py).
+- A leg that names its rank (``routed_dp_rank``) goes to that rank. The
+  router names the P leg's rank when its cost function priced the worker's
+  ranks one by one (a rank that does not hold the prefix then fetches it from
+  the rank that does). The leg is recorded as if this rule had chosen its rank
+  (its pages, requests and uncached tokens), so the rule below stays informed
+  for the legs the router leaves to it.
 - Every other request (prefill legs, local requests) is placed by cache
   affinity:
   1. if the ranks holding the longest prefix of the prompt hold more than
@@ -41,9 +47,9 @@ router addresses whole workers. The worker's DP controller places requests:
   therefore returns to the rank that holds its previous turn, while a prefix
   that every rank holds (a shared system prompt) prefers no rank.
 
-  No load state moves a cached prompt off the ranks that hold it: not more
-  requests, a longer queue, or an idle rank. A rank cannot read another
-  rank's KV, so a moved turn computes its whole prompt again, and the ranks
+  This rule moves no cached prompt off the ranks that hold it: not for more
+  requests, a longer queue, or an idle rank. A leg it places carries no pull
+  hint, so a moved turn would compute its whole prompt again, and the ranks
   of a DP-attention worker step together, so that work delays every rank.
   Sessions spread over the ranks through their first, uncached prompts.
 """
@@ -126,21 +132,23 @@ class SymmetricDpPlacement:
             self._seqs[rank] = self._reqs[rank] + imports + len(unseen)
             self._ctx[rank] = int(getattr(snap, "num_context_tokens", 0)) + import_tokens + sum(unseen)
 
-    def decode_rank(self, tokens: int, now: Optional[float] = None) -> int:
+    def decode_rank(self, tokens: int, now: Optional[float] = None, rank: Optional[int] = None) -> int:
         """The rank for a decode leg of ``tokens`` context tokens (module
         docstring), counted on it until its next snapshot; ties go to the rank
-        with fewer sequences, then the lower rank."""
+        with fewer sequences, then the lower rank. ``rank``: the leg's own
+        ``routed_dp_rank``, counted the same way."""
         n = self.dp_size
         seqs_avg = max((sum(self._seqs) + 1) / n, 1e-9)
         ctx_avg = max((sum(self._ctx) + tokens) / n, 1e-9)
-        rank = min(
-            range(n),
-            key=lambda r: (
-                round(decode_imbalance_delta(self._seqs[r], self._ctx[r], tokens, seqs_avg, ctx_avg), 12),
-                self._seqs[r],
-                r,
-            ),
-        )
+        if rank is None:
+            rank = min(
+                range(n),
+                key=lambda r: (
+                    round(decode_imbalance_delta(self._seqs[r], self._ctx[r], tokens, seqs_avg, ctx_avg), 12),
+                    self._seqs[r],
+                    r,
+                ),
+            )
         self._seqs[rank] += 1
         self._ctx[rank] += tokens
         self._recent[rank].append((time.time() if now is None else now, tokens))
@@ -177,13 +185,25 @@ class SymmetricDpPlacement:
             return least_loaded([r for r in ranks if held[r] == best])
         return least_loaded(ranks)
 
-    def place(self, input_ids: Optional[Sequence[int]], kv_export: Any = None, kv_import: Any = None) -> int:
+    def place(
+        self,
+        input_ids: Optional[Sequence[int]],
+        kv_export: Any = None,
+        kv_import: Any = None,
+        rank: Optional[int] = None,
+    ) -> int:
+        """The rank of one leg (module docstring). ``rank``: the rank the leg
+        names (``routed_dp_rank``); it is kept and recorded like a rank this
+        rule chose."""
+        if rank is not None and not 0 <= rank < self.dp_size:
+            raise ValueError(f"routed_dp_rank {rank} is not a rank of this worker ({self.dp_size} ranks)")
         if kv_import is not None and kv_export is None:
-            return self.decode_rank(len(input_ids or ()))
+            return self.decode_rank(len(input_ids or ()), rank=rank)
         ids = input_ids or ()
         hashes = self._page_hashes(ids)
         held = self.held_pages(hashes)
-        rank = self._rank(held, len(ids))
+        if rank is None:
+            rank = self._rank(held, len(ids))
         self._reqs[rank] += 1
         new_tokens = max(0, len(ids) - held[rank] * self.page_size)
         self._queued[rank] += new_tokens

@@ -166,6 +166,33 @@ def test_a_turn_stays_on_its_rank_when_another_rank_is_idle():
     assert placement.place(prompt + [1, 2, 3, 4], {"transfer_id": 2}, None) == holder
 
 
+def test_a_routed_p_leg_goes_to_its_rank_and_the_rank_then_holds_the_prompt():
+    # The router priced the ranks one by one and sent the P leg to a rank that does not hold
+    # the prompt (it fetches the prefix from the holder). The controller obeys and records
+    # the leg as its own choice, so a later turn the router leaves to it follows the prompt.
+    placement = SymmetricDpPlacement(dp_size=4, page_size=PAGE)
+    prompt = list(range(64))
+    holder = placement.place(prompt, {"transfer_id": 1}, None)
+    routed = (holder + 1) % 4
+    turn2 = prompt + list(range(500, 508))
+    assert placement.place(turn2, {"transfer_id": 2}, None, rank=routed) == routed
+    assert placement.held_pages(placement._page_hashes(turn2))[routed] == len(turn2) // PAGE
+    assert placement._reqs[routed] == 1 and placement._given[routed] == len(turn2)
+    # A later turn that the router leaves to the controller follows the prompt to the routed
+    # rank, which now holds its longest prefix.
+    placement.update_loads([snapshot(r, 50 if r == holder else 0, 2.0) for r in range(4)])
+    assert placement.place(turn2 + [9, 9, 9, 9], {"transfer_id": 3}, None) == routed
+    with pytest.raises(ValueError):
+        placement.place(prompt, {"transfer_id": 4}, None, rank=4)
+
+
+def test_a_routed_decode_leg_counts_on_its_rank():
+    placement = SymmetricDpPlacement(dp_size=2, page_size=PAGE)
+    placement.update_loads([decode_snapshot(r, 1.0, 4, 400_000) for r in range(2)], now=1.0)
+    assert placement.place([1] * 100_000, None, {"transfer_id": 1}, rank=1) == 1
+    assert (placement._seqs, placement._ctx) == ([4, 5], [400_000, 500_000])
+
+
 def test_stale_snapshots_keep_the_queue_estimate():
     placement = SymmetricDpPlacement(dp_size=2, page_size=PAGE)
     placement.update_loads([snapshot(0, 0, 1.0), snapshot(1, 0, 1.0)])

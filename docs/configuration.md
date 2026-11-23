@@ -31,7 +31,7 @@ them in one `Symmetric features:` line at startup.
 |---|---|---|
 | Host KV tier | `--enable-hierarchical-cache`, `--hicache-write-policy write_through` | Host tier 4× the GPU cache with host dedup (4.445× with the peer KV servicer, which keeps 10 % for pulls), with host-pool auto-sizing (`--hicache-host-memory-fraction`) off; `--hicache-ratio` sets it. Without host dedup (DP attention, several nodes) auto-sizing picks the ratio, at most `--hicache-ratio`, so the host pools fit the fraction of host memory; for DeepSeek-V4 from the device bytes of the page state its host tier mirrors |
 | Host dedup | `--enable-dsa-hicache-host-dedup` (GLM-5.2), `--enable-mla-hicache-host-dedup` (Kimi-K2.6), `--enable-dsv4-hicache-host-dedup` (DeepSeek-V4) | The model's attention kind, on single-node TP. Each node stores a host page once instead of once per GPU |
-| Peer KV pulls | `--enable-peer-kv-servicer`, `--hicache-storage-backend dynamic` with the peer KV backend | On when `--disaggregation-ib-device` is set, except under DP attention (its ranks would share one servicer port). The servicer listens on `--peer-kv-servicer-port` (default 18100) and the next ports, one per GPU; give each engine on a node its own range |
+| Peer KV pulls | `--enable-peer-kv-servicer`, `--hicache-storage-backend dynamic` with the peer KV backend | On when `--disaggregation-ib-device` is set (not with pipeline or context parallelism, or with data-parallel replicas without DP attention). A servicer per GPU listens on `--peer-kv-servicer-port` (default 18100) plus its TP rank; give each engine on a node its own range. Under DP attention each DP rank has its own servicer and host tier: DP rank r's attention-TP rank i is TP rank r × (attention TP size) + i, on whichever node of the worker it runs. A pull hint names the owner DP rank's port and the reader adds its own attention-TP rank |
 | Late decode choice | `--disaggregation-late-d choose`, `--disaggregation-late-d-lead-mode need`, `--disaggregation-late-d-allocation-trigger first_chunk` | The router-link port is a free port, reported in `/server_info` |
 | Prefill work snapshot | `--enable-prefill-work-snapshot` | Read by the router's cost function |
 | KV session retention | `--enable-kv-session-retention` | On models with a FULL-only cache tree, such as GLM-5.2 and Kimi-K2.6. Without it the engine ignores the router's session tags |
@@ -126,7 +126,7 @@ the L2 restore on DeepSeek-V4, is turned off again with a log line.
 | `--policy symmetric_pd` | Pick a P and a D for every request over symmetric workers. |
 | `--symmetric-pd-worker URL,BOOTSTRAP_PORT,P_WEIGHT,D_WEIGHT` | One per worker. The weights set the starting role: `1,0` prefill, `0,1` decode; `0` excludes the worker from that leg. |
 | `--kv-indexer-url URL` | The KV directory's query URL (`query_url` in the indexer's `ready.json`). |
-| `--kv-worker-map JSON` | Maps indexer instance IDs to workers and their peer KV servicers: `[{"id": 20001, "url": "...", "servicer": "host:18100"}]`. |
+| `--kv-worker-map JSON` | Maps indexer instance IDs to workers and their peer KV servicers: `[{"id": 20001, "url": "...", "servicer": "host:18100"}]`. A DP-attention worker has one entry per DP rank with its `"dp_rank"` and that rank's servicer; the router then places, prices and pulls per (worker, DP rank) and sends the chosen rank with the P leg as `routed_dp_rank`. |
 | `EVOLVING_INFRA_PREPARED_CONFIG=FILE` | Prepared-path contracts (environment variable). See [Prepared path](#prepared-path-config). |
 
 ### On by default with `--policy symmetric_pd`

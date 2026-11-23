@@ -15,8 +15,10 @@ chunks over RDMA while the prefill runs, then decodes.
 Engines publish an event whenever they store or remove a KV block (`--kv-events-config`). The
 indexer feeds these events to Dynamo's KV indexer. For each request the router queries it with
 the prompt's page hashes and gets, per worker, how many prefix tokens it holds on GPU and in host
-memory. A worker with DP attention publishes one instance per DP rank, and its hit is that of its
-best rank: its DP controller sends the request to the rank that holds the prefix.
+memory. A worker with DP attention publishes one instance per DP rank. When `--kv-worker-map`
+names each instance's `dp_rank` (the launcher does), the cost function places per DP rank (below);
+otherwise a worker's hit is that of its best rank, and its DP controller sends the request to the
+rank that holds the prefix.
 
 The directory is advisory. If it is down or slow (`--kv-indexer-timeout-ms`), the router places
 on load and role weights alone. The engine still checks that the pages are there before using
@@ -66,6 +68,20 @@ cost(P) = backlog(P) + uncached(P) + R · max(0, fetch_time − backlog(P) / R) 
 Ties go to the worker with the longest own prefix. With `--placement-trace FILE` the router writes
 every decision, with each candidate's terms, to a JSONL file (schema `placement-trace.v1`).
 
+**DP attention.** A worker whose `--kv-worker-map` entries name its DP ranks is one candidate per
+rank (`<url>#dp<rank>` in the logs and the trace). Each rank has its own prefix hit, its own
+backlog (one progress query of the worker gives every rank's row its own entry), its own pulls and
+its own servicer, so a rank that does not hold a prompt's prefix fetches it from the rank that
+does, on its own worker or another. The router sends the chosen rank with the P leg as
+`routed_dp_rank`; the worker's DP controller places the leg there and records it, and places by
+its own rule only the legs that name no rank.
+
+The pull source is the holder whose tokens save the most prefill time net of the time to read
+them: `gain / R − fetch_time(gain + queued)`, where `queued` is the pull work already sent to that
+source's servicer and not yet read (requests whose first prefill chunk no progress report has
+shown). A rank that serves many pulls thus loses ties to another holder of the same prefix, and the
+cost counts the same queued work in the candidate's fetch time.
+
 **Prefill completion forecast** (`--prefill-wait forecast`). The router runs a step-time model
 of each P's scheduler on the state the engine reports (its waiting queue, the running pass and
 recent pass timings) and predicts when the request would start and finish there. Prefill time
@@ -104,8 +120,15 @@ DeepSeek-V4-Flash example configs pin these settings.
 With `--symmetric-pd-pull-hint`, when another worker holds a longer prefix in host memory than the
 chosen P, the router adds a `kv_pull_hint` to the P leg. P then fetches those pages from the
 other worker's peer KV servicer over RDMA instead of recomputing them. The servicer addresses
-come from `--kv-worker-map`. With `--symmetric-pd-pull-from-any-holder`, D-role workers can be pull
+come from `--kv-worker-map`, one per DP rank under DP attention, so any rank reads from any other
+rank's host tier. With `--symmetric-pd-pull-from-any-holder`, D-role workers can be pull
 sources too.
+
+A model with sliding-window attention needs the window at the end of a reused prefix. The owner
+keeps a prompt's window only at the prompt's tail, so a pulled prefix that ends inside a prompt
+has none: with SWA branch replay (`--enable-swa-branch-replay`) P pulls the full KV and replays
+one window before the prefix's end; without it P pulls only up to the owner's deepest prefix with
+a window.
 
 ## Picking D
 

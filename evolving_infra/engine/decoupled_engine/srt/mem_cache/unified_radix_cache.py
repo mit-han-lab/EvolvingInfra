@@ -4368,8 +4368,19 @@ class UnifiedRadixCache(BasePrefixCache):
             else self.inc_host_lock_ref(last_host_node_id).to_dec_params()
         )
         comp_xfers: dict[ComponentType, list[PoolTransfer]] = {}
+        # A peer pull under SWA branch replay (`swa_branch_replay`, the
+        # --enable-swa-branch-replay match) reads FULL only: the owner keeps a
+        # prompt's SWA window only at its tail, so a prefix that ends inside a
+        # prompt has none, and the request's match rebuilds the window by
+        # replaying one window before the pulled prefix's end. Without the
+        # replay the pull asks for the owner's deepest complete SWA endpoint.
+        full_only_pull = kv_pull_hint is not None and getattr(
+            self, "swa_branch_replay", False
+        )
         for ct in self.tree_components:
             if ct == BASE_COMPONENT_TYPE:
+                continue
+            if full_only_pull and ct == ComponentType.SWA:
                 continue
             # Size the component's staging now; it is allocated at hit time,
             # next to the KV staging, so the query holds no host memory.

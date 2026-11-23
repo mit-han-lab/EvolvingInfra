@@ -687,7 +687,8 @@ class EiMemory(msgspec.Struct):
     peer_kv_servicer_port: A[
         int,
         "Base TCP port for the PeerKVServicer's ZMQ REP listener; each TP rank "
-        "binds base_port + attn_tp_rank.",
+        "binds base_port + its TP rank (one port per GPU; under DP attention one "
+        "servicer per DP rank and attention-TP rank).",
     ] = 18100
     enable_peer_kv_gpu_export: A[
         bool,

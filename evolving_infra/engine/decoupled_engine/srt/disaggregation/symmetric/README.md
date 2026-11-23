@@ -48,8 +48,12 @@ does not replace real-load cleanup validation.
 ## DP attention
 
 With `--enable-dp-attention` and attention TP 1 (for example `--tp-size 4 --dp-size 4`), each DP rank
-of a worker has its own requests, radix tree and host tier, and the router addresses the worker as
-a whole. The worker's DP controller places the legs (`dp_placement.py`):
+of a worker has its own requests, radix tree, host tier and peer KV servicer (port
+`--peer-kv-servicer-port` + its TP rank). With the cost function the router places a prefill leg
+on one rank and names it (`routed_dp_rank`); a rank that does not hold the prompt's prefix fetches
+it from the rank that does, on this worker or another, through the pull hint. The worker's DP
+controller sends a leg that names its rank there and records it as its own choice, and places the
+other legs (`dp_placement.py`):
 
 - A decode leg goes to the rank that keeps the decode load most even: sequences (running, waiting
   and importing) and their context tokens, from each rank's load snapshot plus the legs placed
@@ -61,14 +65,13 @@ a whole. The worker's DP controller places the legs (`dp_placement.py`):
   Least loaded means fewest requests, then fewest queued uncached tokens. The controller tracks
   what each rank holds from the prompts it sent there (a chained hash per page). So the next turn
   of a conversation returns to the rank that holds the previous one, even when that rank has more
-  requests, a longer queue, or another rank is idle. A rank cannot read another rank's KV, and the
-  ranks step together, so a moved turn's recomputed prompt would delay every rank.
+  requests, a longer queue, or another rank is idle. A leg this rule places carries no pull hint,
+  and the ranks step together, so a moved turn's recomputed prompt would delay every rank.
 
 Every publication names the owner's channel (`owner_addr`); the reader moves the import to that
 owner rank on the first one, and until then sends an ABORT to every rank of the prefill worker
 (its registration's `dp_size`). Owner and reader registrations match on `kv_shard` (the part of
-a request's KV a rank holds, 0 for every rank here) instead of `tp_rank`. The peer KV servicer is
-off under DP attention.
+a request's KV a rank holds, 0 for every rank here) instead of `tp_rank`.
 
 The owner sends its CHUNK_READY, FINAL and ABORT to the reader rank its own DP size names
 (`planes.import_dp_rank(transfer_id)`), at the reader worker's first host. The rank that holds the
