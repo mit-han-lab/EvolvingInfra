@@ -1154,6 +1154,10 @@ class Req(ReqDllmMixin):
         # prepare_tensor_input_v4.cpp (swa_valid_start)@a679bb8.
         self.swa_branch_replay = False
         self.swa_valid_start = 0
+        # MatchResult.swa_branch_node: the node ending at the branch point,
+        # FULL on the host tier only. The load-back restores it with the reused
+        # prefix and leaves the request anchored on it (init_load_back).
+        self.swa_branch_node = None
         # An export ending inside an image must retain the SWA window before
         # the image-safe cache boundary, including during its release insert.
         self.swa_export_cache_retain_floor: Optional[int] = None
@@ -1686,6 +1690,8 @@ class Req(ReqDllmMixin):
             or self.swa_host_hit_length > 0
             or self.mamba_host_hit_length > 0
             or self.auxiliary_swa_host_hit_length > 0
+            # An SWA branch replay's branch node, past the reused prefix.
+            or self.swa_branch_node is not None
         )
 
     def materialized_host_hit_len(self) -> int:
@@ -2312,6 +2318,7 @@ class Req(ReqDllmMixin):
         self.routed_experts = None
         self.indexer_topk = None
         self.last_node = None
+        self.swa_branch_node = None
         self.kv.cache_protected_len = 0
         self.kv.cache_inserted_len = 0
         self.kv_rotation_base = None

@@ -358,6 +358,12 @@ class MatchResult(NamedTuple):
                             window (SWA branch replay): the request's attention
                             reads no SWA below its first extend start, and a
                             load-back of this match restores FULL only.
+        swa_branch_node:    With swa_branch_replay, the node ending at the branch
+                            point when its FULL is not on the device: the request's
+                            load-back restores FULL down to it, past the reused
+                            prefix, and the request then anchors (locks) there
+                            until its insert. None when last_device_node already
+                            ends at the branch point.
     """
 
     device_prefix_len: int
@@ -379,6 +385,7 @@ class MatchResult(NamedTuple):
     # or auxiliary constraints. None means no shorter prefix was reported.
     full_device_match_len: Optional[int] = None
     swa_branch_replay: bool = False
+    swa_branch_node: Any = None
 
 
 def zero_match_result(
@@ -401,6 +408,7 @@ def zero_match_result(
         last_visited_node_id=None,
         full_device_match_len=None,
         swa_branch_replay=False,
+        swa_branch_node=None,
     )
 
 

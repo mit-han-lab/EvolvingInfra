@@ -1,6 +1,7 @@
 # Adapted from SGLang python/sglang/srt/mem_cache/unified_cache/components/swa.py (commit 297e54fd10), modified for evolving-infra.
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
 import torch
@@ -59,6 +60,8 @@ if TYPE_CHECKING:
         UnifiedTreeNode,
     )
 
+logger = logging.getLogger(__name__)
+
 
 class SWAComponent(TreeComponent):
     """Sliding window attention component.
@@ -112,6 +115,8 @@ class SWAComponent(TreeComponent):
     # window (--dsv4-uniform-swa-residency window) instead of whole paths.
     uniform_lifecycle = False
     device_window = False
+    # SWA branch replay inserts that stopped at a host-only node (fallback).
+    _replay_insert_caps = 0
 
     @property
     def _device_full(self) -> bool:
@@ -1301,41 +1306,68 @@ class SWAComponent(TreeComponent):
             self.component_type, req.kv.get_evicted_seqlen(self.component_type)
         )
         replay_start = getattr(req, "swa_valid_start", 0)
+        # SWA branch replay: an insert must not pass a node whose Full is on
+        # the host tier only, or it would restore that node from this request's
+        # recomputed pages. Raw-token end of the insert, or None.
+        replay_cap = None
         if replay_start:
             # SWA branch replay: existing nodes keep their own Full KV.
             insert_params.swa_replay_start = replay_start
-            if self._host_only_on_path(req, token_ids_len):
-                # The insert would restore that node's Full from this
-                # request's recomputed pages; insert nothing new instead. The
-                # insert then makes no leaf, so the request's own window still
-                # slides with what it has computed.
-                insert_params.swa_window_key_len = token_ids_len - int(
-                    self.tree_core.is_eagle
-                )
-                return req.kv.cache_protected_len
+            device_end = self._device_end_before_host_only(req, token_ids_len)
+            if device_end is not None:
+                if device_end <= req.kv.cache_protected_len:
+                    # Insert nothing new. The insert then makes no leaf, so the
+                    # request's own window still slides with what it computed.
+                    if req.swa_branching_seqlen is not None:
+                        # The window at the branch point is not cached either:
+                        # the request's anchor normally holds the branch node on
+                        # the device (UnifiedRadixCache._match_swa_branch_replay),
+                        # so this is the fallback when it could not, e.g. a
+                        # failed load-back.
+                        self._replay_insert_caps += 1
+                        caps = self._replay_insert_caps
+                        if caps & (caps - 1) == 0:
+                            logger.info(
+                                "SWA branch replay: a host-only node on the "
+                                "path; the insert stops at the reused prefix "
+                                "(%d times so far)",
+                                caps,
+                            )
+                    insert_params.swa_window_key_len = token_ids_len - int(
+                        self.tree_core.is_eagle
+                    )
+                    return req.kv.cache_protected_len
+                # Insert up to that node (e.g. a prompt ending inside the
+                # earlier prompt's host-only tail, past the branch point).
+                replay_cap = device_end + int(self.tree_core.is_eagle)
 
         # A recurrent checkpoint must stay attached to its exact token prefix.
         # Let MambaComponent select the insertion length for hybrid caches.
         if self.cache.is_mamba_enabled:
-            return None
+            return replay_cap
 
         branching_seqlen = req.swa_branching_seqlen
         if branching_seqlen is None or branching_seqlen <= req.kv.cache_protected_len:
-            return None
+            return replay_cap
 
         # An EAGLE key with N bigrams spans N + 1 raw tokens.
         effective_cache_len = branching_seqlen + int(self.tree_core.is_eagle)
-        if effective_cache_len > token_ids_len:
-            return None
+        if effective_cache_len > token_ids_len or (
+            replay_cap is not None and effective_cache_len > replay_cap
+        ):
+            return replay_cap
 
         # Record the logical SWA branch boundary for insertion.
         insert_params.swa_branching_seqlen = branching_seqlen
         return effective_cache_len
 
-    def _host_only_on_path(self, req: Req, token_ids_len: int) -> bool:
-        """Whether the tree holds part of the request's first ``token_ids_len``
-        tokens with Full on the host tier only, past its device-resident part:
-        a node an insert would restore from the request's pages."""
+    def _device_end_before_host_only(
+        self, req: Req, token_ids_len: int
+    ) -> Optional[int]:
+        """Where the device-resident Full of the request's first
+        ``token_ids_len`` tokens ends (key units), if the tree holds a node past
+        it with Full on the host tier only (one an insert would restore from the
+        request's pages); else None."""
         key = RadixKey(
             req.full_untruncated_fill_ids,
             req.extra_key,
@@ -1343,7 +1375,9 @@ class SWAComponent(TreeComponent):
             cache_salt=req.cache_salt,
         )
         device_len, _, _ = self.tree_core.match_full_device_prefix(key)
-        return self.tree_core.match_full_prefix_len(key) > device_len
+        if self.tree_core.match_full_prefix_len(key) > device_len:
+            return device_len
+        return None
 
     def _free_out_of_window_slots(self, req: Req, pre_len: int) -> None:
         if self.uniform_lifecycle or self.sliding_window_size is None:
