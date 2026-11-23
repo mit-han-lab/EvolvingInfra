@@ -218,6 +218,12 @@ class Stack:
         return [(20001 + w.idx + 1000 * r, w, r, r * len(self.workers) + w.idx)
                 for r in range(max(w.dp for w in self.workers)) for w in self.workers if r < w.dp]
 
+    def kv_worker_map(self) -> list:
+        """The router's --kv-worker-map: each KV-directory instance with its worker, its DP rank and that
+        rank's peer KV servicer, so the router places, prices and pulls per (worker, DP rank)."""
+        return [{"id": iid, "url": w.url, "dp_rank": r, "servicer": f"{w.rank_ip(r)}:{w.rank_servicer_port(r)}"}
+                for iid, w, r, _ in self.kv_instances()]
+
     def check_ports(self):
         busy = []
         mine = [(port, w.name) for w in self.mine for port in w.ports(self.rank - w.host)]
@@ -299,9 +305,7 @@ class Stack:
                 "--model-id", cfg["served_model_name"],
                 "--tokenizer-path", cfg.get("tokenizer") or f"{model}/tokenizer.json",
                 "--policy", "symmetric_pd", "--request-timeout-secs", "3600", "--stale-request-timeout-secs", "3600",
-                "--kv-indexer-url", query,
-                "--kv-worker-map", json.dumps([{"id": iid, "url": w.url, "servicer": f"{w.rank_ip(r)}:{w.servicer_port}"}
-                                               for iid, w, r, _ in self.kv_instances()])]
+                "--kv-indexer-url", query, "--kv-worker-map", json.dumps(self.kv_worker_map())]
         router_args = list(cfg.get("router_args", []))
         argv += self.router_worker_args(router_args)
         if not self.retention:

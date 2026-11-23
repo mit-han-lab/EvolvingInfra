@@ -174,9 +174,22 @@ def test_kimi_config_passes_its_tokenizer_environment_and_image_layout(stack, tm
 
 def test_paper_configs_pin_the_token_wait_without_the_global_queue():
     for path in ("examples/gb300/glm52.yaml", "examples/gb300/glm52-1node.yaml", "examples/h200/dsv4-flash.yaml",
-                 "examples/agents/dsv4-flash.yaml", "examples/agents/glm52-1node.yaml"):
+                 "examples/agents/dsv4-flash.yaml", "examples/agents/glm52-1node.yaml",
+                 "examples/gb300/v41-flash-6p6d-ep4.yaml", "examples/gb300/v41-flash-6p1d-ep24.yaml"):
         args = config(parse(["serve", "--config", path]))["router_args"]
         assert "--prefill-wait=tokens" in args and "--global-queue=false" in args, path
+
+
+def test_v41_configs_place_per_dp_rank_with_the_cost_function():
+    # The preset picks the cost function when the worker map names servicers, which it does per DP rank;
+    # no P selection is pinned, and the copy price and the rate are measured. The router refuses to start
+    # with a flag of the hold queue or the cache-first rule beside the cost function (cli.rs check_cost_function).
+    refused = ("--symmetric-pd-p-select", "--symmetric-pd-max-queue-wait-ms", "--symmetric-pd-max-uncached-tokens",
+               "--symmetric-pd-decision-replay", "--symmetric-pd-cache-threshold", "--symmetric-pd-balance-")
+    for path in ("examples/gb300/v41-flash-6p6d-ep4.yaml", "examples/gb300/v41-flash-6p1d-ep24.yaml"):
+        args = config(parse(["serve", "--config", path]))["router_args"]
+        assert not [a for a in args if a.startswith(refused)], path
+        assert "--copy-price=auto" in args and "--prefill-rate-tokens-per-s=auto" in args, path
 
 
 def test_dp_attention_workers_publish_kv_events_per_rank(stack, tmp_path):
@@ -197,6 +210,33 @@ def test_dp_attention_workers_publish_kv_events_per_rank(stack, tmp_path):
     plain = stack(["--config", "examples/gb300/glm52.yaml"], hosts=("a", "b"))
     assert [(i, k) for i, _, _, k in plain.kv_instances()] == [(20001, 0), (20002, 1)]
     assert plain.workers[0].replay_port == plain.workers[0].events_port + 1
+
+
+def test_the_worker_map_names_each_dp_rank_and_its_own_servicer(stack, tmp_path):
+    # Two one-host DP4 prefill workers and a DP8 decode worker over two hosts.
+    (tmp_path / "dp.yaml").write_text(
+        "model: /m\npage_size: 256\ngpus_per_worker: 4\ndp_attention: true\nprefill_workers: 2\n"
+        "roles:\n  decode: {hosts_per_worker: 2}\n")
+    s = stack(["--config", str(tmp_path / "dp.yaml")], hosts=tuple("abcd"))
+    entries = s.kv_worker_map()
+    assert len(entries) == 16 and len({e["id"] for e in entries}) == 16
+    # Every (worker, DP rank) has its own servicer address: the one its rank binds (servicer port + TP rank).
+    assert len({e["servicer"] for e in entries}) == 16
+    p0 = sorted((e["dp_rank"], e["servicer"]) for e in entries if e["url"] == s.workers[0].url)
+    assert p0 == [(r, f"10.0.0.1:{18100 + r}") for r in range(4)]
+    d = s.workers[-1]
+    dmap = {e["dp_rank"]: e["servicer"] for e in entries if e["url"] == d.url}
+    assert dmap[3] == "10.0.0.3:18103" and dmap[4] == "10.0.0.4:18104" and dmap[7] == "10.0.0.4:18107"
+    # Each node of the decode worker reserves the servicer ports its ranks bind.
+    for node in range(d.nodes):
+        host = d.ips[node]
+        own = {int(addr.rsplit(":", 1)[1]) for addr in dmap.values() if addr.startswith(host + ":")}
+        assert own and own <= set(d.ports(node))
+    # Without DP attention: one entry per worker, rank 0, the worker's servicer port.
+    plain = stack(["--config", "examples/gb300/glm52.yaml"], hosts=("a", "b"))
+    assert plain.kv_worker_map() == [
+        {"id": 20001, "url": "http://10.0.0.1:30000", "dp_rank": 0, "servicer": "10.0.0.1:18100"},
+        {"id": 20002, "url": "http://10.0.0.2:30000", "dp_rank": 0, "servicer": "10.0.0.2:18100"}]
 
 
 def test_roles_give_each_starting_role_its_engine_settings(stack, tmp_path):

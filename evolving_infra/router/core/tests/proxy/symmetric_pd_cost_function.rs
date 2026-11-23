@@ -265,6 +265,7 @@ async fn fixture_full(
             id: i as u64 + 1,
             url: p.url.clone(),
             servicer: format!("p{}:18100", i + 1),
+            dp_rank: None,
         })
         .collect();
     if any_holder.is_some() {
@@ -272,11 +273,13 @@ async fn fixture_full(
             id: n_p as u64 + 1,
             url: d.url.clone(),
             servicer: "d1:18100".into(),
+            dp_rank: None,
         });
         worker_map.push(KvWorkerMapEntry {
             id: n_p as u64 + 2,
             url: "http://127.0.0.1:9".into(),
             servicer: "ghost:18100".into(),
+            dp_rank: None,
         });
     }
     let mut spd = SymmetricPdConfig {
@@ -316,6 +319,7 @@ async fn fixture_full(
                 local_prefix_fallback: false,
                 // Generous for a same-process mock; production default is 20.
                 indexer_timeout_ms: 500,
+                indexer_timeout_ms_per_100k_tokens: 0,
                 worker_map,
             }),
             pd_decode_policy: PdDecodePolicy::AffinityMinLoad,

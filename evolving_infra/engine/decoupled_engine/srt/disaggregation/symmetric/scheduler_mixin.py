@@ -603,11 +603,15 @@ class SchedulerSymmetricMixin:
             self.tree_cache, "dsv4_uniform_cache_lifecycle", False
         ):
             from decoupled_engine.srt.disaggregation.symmetric.planes import advertised_host
+            from decoupled_engine.srt.mem_cache.peer_kv_servicer import servicer_group_port
 
-            owner_peer_kv_addr = (
-                f"{advertised_host(self.server_args)}:"
-                f"{self.server_args.peer_kv_servicer_port}"
+            # This DP rank's own servicer (its attention-TP rank 0's port).
+            port = servicer_group_port(
+                self.server_args.peer_kv_servicer_port,
+                get_parallel().tp_rank,
+                get_parallel().attn_tp_rank,
             )
+            owner_peer_kv_addr = f"{advertised_host(self.server_args)}:{port}"
         late_d_mode = getattr(get_disagg(), "disaggregation_late_d", LATE_D_OFF)
         self.export_table = ExportTable(
             owner_plane,

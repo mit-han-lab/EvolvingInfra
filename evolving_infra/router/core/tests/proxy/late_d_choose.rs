@@ -533,16 +533,19 @@ async fn fixture(n: usize, opts: Opts) -> Fixture {
             min_incremental_tokens: 0,
             local_prefix_fallback: false,
             indexer_timeout_ms: 500,
+            indexer_timeout_ms_per_100k_tokens: 0,
             worker_map: vec![
                 KvWorkerMapEntry {
                     id: 1,
                     url: p_url.clone(),
                     servicer: "p1:18100".into(),
+                    dp_rank: None,
                 },
                 KvWorkerMapEntry {
                     id: 2,
                     url: "http://owner:30000".into(),
                     servicer: "owner:18100".into(),
+                    dp_rank: None,
                 },
             ],
         })

@@ -209,13 +209,27 @@ pub struct AutoPriceInputs {
 }
 
 impl AutoPriceInputs {
-    /// q = N_active / n_P x busy: sessions per P times the P busy fraction,
-    /// the E2E seconds that one extra second of P work costs (closed-loop
-    /// upper bound). None without the input.
+    /// q, the E2E seconds that one extra second of P work costs. With
+    /// sessions (N_active > 0): N_active / n_P x busy, sessions per P times
+    /// the P busy fraction (closed-loop upper bound). When no request carries
+    /// a session identity: the time-averaged requests in flight per P, the
+    /// requests that the extra second delays. None without the input.
     pub fn q(&self) -> Option<f64> {
+        if self.n_active == 0 {
+            return self.inflight;
+        }
         match self.busy {
             Some(busy) if self.n_p > 0 => Some(self.n_active as f64 / self.n_p as f64 * busy),
             _ => None,
+        }
+    }
+
+    /// What q is made of: `sessions` (N_active > 0) or `inflight`.
+    pub fn q_source(&self) -> &'static str {
+        if self.n_active > 0 {
+            "sessions"
+        } else {
+            "inflight"
         }
     }
 }
@@ -226,6 +240,8 @@ impl AutoPriceInputs {
 pub struct AutoPriceResolution {
     pub copy_price_mode: &'static str,
     pub q: Option<f64>,
+    /// [`AutoPriceInputs::q_source`].
+    pub q_source: &'static str,
     /// q * R / R_hat before the clamp; None on a fallback.
     pub copy_price_raw: Option<f64>,
     /// The copy price of this decision.
@@ -244,10 +260,19 @@ impl PlacementCostParams {
     /// Predicted wall time of one pull of `pulled` tokens, in seconds.
     /// Zero tokens means no pull, which takes no time.
     pub fn pull_seconds(&self, pulled: u64) -> f64 {
+        self.pull_seconds_after(pulled, 0)
+    }
+
+    /// Predicted wall time of one pull of `pulled` tokens from a source whose
+    /// servicer still has `queued` tokens of earlier pulls to serve, in
+    /// seconds: the pull's fixed part plus the size-dependent part of all
+    /// `queued + pulled` tokens. Zero tokens means no pull.
+    pub fn pull_seconds_after(&self, pulled: u64, queued: u64) -> f64 {
         if pulled == 0 {
             return 0.0;
         }
-        (self.fetch_fixed_ms + self.fetch_ms_per_100k_tokens * pulled as f64 / 100_000.0) / 1000.0
+        let tokens = pulled.saturating_add(queued) as f64;
+        (self.fetch_fixed_ms + self.fetch_ms_per_100k_tokens * tokens / 100_000.0) / 1000.0
     }
 
     /// True with the token-count wait and a fixed copy price and rate: the trace
@@ -268,7 +293,8 @@ impl PlacementCostParams {
     pub fn auto_description(&self) -> (String, String) {
         let lambda = match self.copy_price_mode {
             CopyPriceMode::Auto { min, max } => format!(
-                "lambda = clamp(q*R/R_hat, min, max) with q = N_active/n_P*busy, \
+                "lambda = clamp(q*R/R_hat, min, max) with q = N_active/n_P*busy (the mean \
+                 requests in flight per P when no request carries a session identity), \
                  min = {min}, max = {max}, fallback lambda = {}",
                 self.copy_price,
             ),
@@ -294,7 +320,8 @@ impl PlacementCostParams {
     ///
     /// ```text
     /// R      = R_hat (rate auto), else prefill_rate_tokens_per_s
-    /// q      = N_active / n_P * busy
+    /// q      = N_active / n_P * busy, or the mean requests in flight per P
+    ///          when no request carries a session identity (N_active = 0)
     /// lambda = clamp(q * R / R_hat, min, max)    (lambda auto; R / R_hat = 1 with rate auto)
     /// ```
     ///
@@ -305,7 +332,7 @@ impl PlacementCostParams {
     ///
     /// Fallback: lambda = `copy_price` (not clamped), with the first reason
     /// that applies: `startup` (less than `auto_tau_s` seconds of history),
-    /// `no_sessions` (N_active = 0), `no_busy` (no P history), `no_rate`
+    /// `no_busy` (no P history: no busy fraction or in-flight mean), `no_rate`
     /// (no R_hat), `not_finite`. With rate auto, R = `prefill_rate_tokens_per_s` for
     /// `startup` and `no_rate`.
     pub fn resolved(&self, auto: &AutoPriceInputs) -> (PlacementCostParams, AutoPriceResolution) {
@@ -327,6 +354,7 @@ impl PlacementCostParams {
         let mut resolution = AutoPriceResolution {
             copy_price_mode: self.copy_price_mode.as_str(),
             q,
+            q_source: auto.q_source(),
             copy_price_raw: None,
             copy_price_used: self.copy_price,
             fallback_reason: None,
@@ -337,8 +365,6 @@ impl PlacementCostParams {
         if let CopyPriceMode::Auto { min, max } = self.copy_price_mode {
             let missing = if startup {
                 Some("startup")
-            } else if auto.n_active == 0 {
-                Some("no_sessions")
             } else if q.is_none() {
                 Some("no_busy")
             } else if r_hat.is_none() {
@@ -455,8 +481,22 @@ pub fn placement_cost_full(
     pulled: u64,
     wait: Option<WaitTerms>,
 ) -> CandidateCost {
+    placement_cost_queued(params, backlog, uncached, pulled, 0, wait)
+}
+
+/// [`placement_cost_full`] for a pull whose source servicer still has
+/// `pull_queued` tokens of earlier pulls to serve: the pull time is
+/// [`PlacementCostParams::pull_seconds_after`].
+pub fn placement_cost_queued(
+    params: &PlacementCostParams,
+    backlog: u128,
+    uncached: u64,
+    pulled: u64,
+    pull_queued: u64,
+    wait: Option<WaitTerms>,
+) -> CandidateCost {
     let rate = params.prefill_rate_tokens_per_s;
-    let pull_s = params.pull_seconds(pulled);
+    let pull_s = params.pull_seconds_after(pulled, pull_queued);
     let copy_tokens = params.copy_price * pulled as f64;
     let (backlog, own, wait_s, service_s) = match wait {
         None => {
@@ -506,6 +546,9 @@ pub struct CostInput<'a> {
     pub uncached: u64,
     /// Tokens pulled from another P (0 = no pull).
     pub pulled: u64,
+    /// Tokens of earlier pulls still queued on the pull's source servicer
+    /// (0 without a pull); the pull reads after them.
+    pub pull_queued: u64,
     /// the forecast wait: this P's forecast terms. None: the token-count terms (wait =
     /// tokens, or a P without a usable forecast).
     pub wait: Option<WaitTerms>,
@@ -551,11 +594,12 @@ fn placement_costs(params: &PlacementCostParams, inputs: &[CostInput<'_>]) -> Ve
     inputs
         .iter()
         .map(|input| {
-            placement_cost_full(
+            placement_cost_queued(
                 params,
                 input.backlog,
                 input.uncached,
                 input.pulled,
+                input.pull_queued,
                 input.wait,
             )
         })
@@ -1183,6 +1227,7 @@ mod placement_cost_tests {
             local_hit,
             uncached,
             pulled,
+            pull_queued: 0,
             wait: None,
             bound_s: None,
             forecast_off: false,
@@ -1901,11 +1946,25 @@ mod placement_cost_tests {
             ..loaded()
         };
         assert_eq!(reason(&sat, nan).1, Some("startup"));
+        assert_eq!(sat.resolved(&loaded()).1.q_source, "sessions");
+        // No request carries a session identity: q is the in-flight mean per
+        // P (9), not a fallback; lambda = 9 x 13,500 / 15,000.
         let no_sessions = AutoPriceInputs {
             n_active: 0,
             ..loaded()
         };
-        assert_eq!(reason(&sat, no_sessions), (18.4, Some("no_sessions")));
+        let (p, r) = sat.resolved(&no_sessions);
+        assert_eq!(
+            (r.q, r.q_source, r.fallback_reason),
+            (Some(9.0), "inflight", None)
+        );
+        assert!(close(p.copy_price, 8.1), "{}", p.copy_price);
+        let no_inflight = AutoPriceInputs {
+            n_active: 0,
+            inflight: None,
+            ..loaded()
+        };
+        assert_eq!(reason(&sat, no_inflight), (18.4, Some("no_busy")));
         let no_history = AutoPriceInputs {
             busy: None,
             inflight: None,
@@ -2248,6 +2307,7 @@ mod placement_cost_tests {
                     local_hit: next(3) * 8_192,
                     uncached: 1 + next(3) * 4_000,
                     pulled: [0, 0, 512, 18_000][next(4) as usize],
+                    pull_queued: 0,
                     wait: (next(2) == 1).then_some(WaitTerms {
                         wait_s: next(5) as f64 * 0.75,
                         service_s: 0.05 + next(4) as f64 * 0.25,

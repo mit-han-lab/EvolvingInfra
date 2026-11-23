@@ -602,6 +602,7 @@ async fn fixture(opts: Opts) -> Fixture {
             min_incremental_tokens: 512,
             local_prefix_fallback: false,
             indexer_timeout_ms: 500,
+            indexer_timeout_ms_per_100k_tokens: 0,
             worker_map: p_urls
                 .iter()
                 .enumerate()
@@ -609,6 +610,7 @@ async fn fixture(opts: Opts) -> Fixture {
                     id: i as u64 + 1,
                     url: url.clone(),
                     servicer: format!("p{}:18100", i + 1),
+                    dp_rank: None,
                 })
                 .collect(),
         };

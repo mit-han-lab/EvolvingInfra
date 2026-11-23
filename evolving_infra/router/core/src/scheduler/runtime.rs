@@ -126,6 +126,11 @@ pub struct Decision {
     pub prompt_len: u64,
     /// Peer-kv pull hint for the P-leg (`SymmetricPdConfig::pull_hint`).
     pub pull_hint: Option<Value>,
+    /// The DP rank of the P worker that runs the P-leg, when the cost
+    /// function placed it on one rank of a worker placed per rank: the P-leg
+    /// carries it as `routed_dp_rank`, and the worker's DP controller sends
+    /// the leg there. None: the worker's DP controller chooses.
+    pub p_dp_rank: Option<u32>,
     /// `--symmetric-pd-p-select cost-function`: the request's unique work-book
     /// reservation. The route moves it into the detached P-leg task, which
     /// marks it dispatched before the send, finished on the P answer and
@@ -475,6 +480,9 @@ pub struct SymmetricPdRuntime {
     policy: Arc<dyn PlacementPolicy>,
     model: ModelId,
     indexer: Option<KvHintInjector>,
+    /// With the indexer: where this router sent each prompt, read when a
+    /// lookup fails ([`super::placement_record`]).
+    placement_record: Option<super::placement_record::PlacementRecord>,
     /// Random-seeded so restarts do not reuse ids the engines may still hold.
     transfer_counter: AtomicU64,
     /// `--symmetric-pd-p-select gateway-cache-aware`: the gateway cache-aware
@@ -558,6 +566,9 @@ impl SymmetricPdRuntime {
         policy: Arc<dyn PlacementPolicy>,
     ) -> Arc<Self> {
         let indexer = kv.map(KvHintInjector::new);
+        let placement_record = indexer
+            .as_ref()
+            .map(|ix| super::placement_record::PlacementRecord::new(ix.instances()));
         if indexer.is_none() {
             warn!(
                 target: "symmetric_pd",
@@ -611,6 +622,7 @@ impl SymmetricPdRuntime {
             cfg,
             model,
             indexer,
+            placement_record,
             policy,
             transfer_counter: AtomicU64::new(rand::random::<u64>() & (i64::MAX as u64)),
         });
@@ -962,14 +974,25 @@ impl SymmetricPdRuntime {
     ///
     /// # Outputs
     /// Parsed hits, query milliseconds, and optional raw JSON for pull-hint construction.
-    /// Missing indexer or unsuccessful lookup returns `(empty, 0.0, None)` so placement can
-    /// continue.
+    /// When the lookup fails, the answer of the router's placement record for the prompt
+    /// ([`super::placement_record`]) with 0 ms; without the indexer, or without a recorded
+    /// prefix, `(empty, 0.0, None)` so placement can continue.
     pub async fn hits_with_reply(&self, input: &PlaceInput) -> (IndexerHits, f64, Option<Value>) {
+        self.lookup(input, None).await
+    }
+
+    /// [`Self::hits_with_reply`] with the prompt's page hashes of the placement
+    /// record (`hashes`), computed here only when a failed lookup needs them.
+    async fn lookup(
+        &self,
+        input: &PlaceInput,
+        hashes: Option<&[u64]>,
+    ) -> (IndexerHits, f64, Option<Value>) {
         let Some(ix) = &self.indexer else {
             return (IndexerHits::new(), 0.0, None);
         };
         let model = input.model_id.as_deref().unwrap_or(&self.model.0);
-        match ix
+        if let Some((reply, ms)) = ix
             .query_indexer(
                 input.tokens.as_deref(),
                 input.hashes.as_deref(),
@@ -978,8 +1001,40 @@ impl SymmetricPdRuntime {
             )
             .await
         {
-            Some((reply, ms)) => (self.parse_hits(&reply), ms, Some(reply)),
+            return (self.parse_hits(&reply), ms, Some(reply));
+        }
+        // The directory did not answer: where this router sent the prompt's prefix.
+        let owned;
+        let hashes = match (hashes, input.tokens.as_deref()) {
+            (Some(hashes), _) => hashes,
+            (None, Some(tokens)) => {
+                owned = super::placement_record::page_hashes(tokens);
+                owned.as_slice()
+            }
+            (None, None) => return (IndexerHits::new(), 0.0, None),
+        };
+        match self.placement_record.as_ref().and_then(|r| r.reply(hashes)) {
+            Some(reply) => {
+                info!(
+                    target: "symmetric_pd",
+                    rid = input.rid.as_deref().unwrap_or("-"),
+                    prompt_len = input.prompt_len,
+                    record = %reply["instances"],
+                    "kv directory lookup failed; placing by the router's placement record"
+                );
+                (self.parse_hits(&reply), 0.0, Some(reply))
+            }
             None => (IndexerHits::new(), 0.0, None),
+        }
+    }
+
+    /// Record that the prompt of `hashes` went to `slot` (a worker URL, or
+    /// the routed DP rank's [`crate::kv_hint::slot_key`]).
+    fn record_placement(&self, hashes: Option<&[u64]>, slot: &str) {
+        if let (Some(record), Some(hashes)) = (&self.placement_record, hashes) {
+            if let Some(instance) = record.worker_instance(slot) {
+                record.record(hashes, instance);
+            }
         }
     }
 
@@ -1117,7 +1172,13 @@ impl SymmetricPdRuntime {
     /// deadline before forced placement.
     pub async fn admit(&self, input: PlaceInput) -> Result<Decision, SymmetricPdError> {
         let arrived = Instant::now();
-        let (mut hits, indexer_ms, reply) = self.hits_with_reply(&input).await;
+        // The prompt's pages in the placement record (with the indexer, for token-id prompts).
+        let record_hashes = self
+            .placement_record
+            .as_ref()
+            .and(input.tokens.as_deref())
+            .map(super::placement_record::page_hashes);
+        let (mut hits, indexer_ms, reply) = self.lookup(&input, record_hashes.as_deref()).await;
         let deadline = arrived + Duration::from_millis(self.cfg.max_queue_wait_ms);
         let prompt_len = input.prompt_len.max(1);
         let (pin, replay) = match &self.replay {
@@ -1134,6 +1195,7 @@ impl SymmetricPdRuntime {
             pull_hint,
             forced,
             cost_reservation,
+            p_dp_rank,
         ) = loop {
             let (weights, index) = self.candidates();
             if weights.workers.is_empty() {
@@ -1202,7 +1264,9 @@ impl SymmetricPdRuntime {
                             }
                             let (now_weights, now_index) = self.candidates();
                             let now_pool = prefill_pool(&self.cfg, &now_weights, &now_index);
-                            if now_pool.iter().any(|w| w.url == selected.worker_url) {
+                            let (selected_url, _) =
+                                crate::kv_hint::split_slot(&selected.worker_url);
+                            if now_pool.iter().any(|w| w.url == selected_url) {
                                 break (selected, reservation, now_weights, now_index);
                             }
                             attempt += 1;
@@ -1238,11 +1302,15 @@ impl SymmetricPdRuntime {
                         )?;
                         (selected, reservation, weights, index)
                     };
+                    // The candidate is a prefill slot: the worker and, for a
+                    // worker placed per rank, the DP rank the P-leg goes to.
+                    let (p_url, p_rank) = crate::kv_hint::split_slot(&selected.worker_url);
+                    let (p_url, p_rank) = (p_url.to_string(), p_rank);
                     // The Backend ledger charges prompt - cost-function expected hit.
                     hits.expected_after_pull
-                        .insert(selected.worker_url.clone(), selected.expected_hit);
-                    let weights = narrow_prefill(weights, &selected.worker_url);
-                    (weights, Some((selected, reservation)), index)
+                        .insert(p_url.clone(), selected.expected_hit);
+                    let weights = narrow_prefill(weights, &p_url);
+                    (weights, Some((selected, reservation, p_url, p_rank)), index)
                 }
                 None => (weights, None, index),
             };
@@ -1284,8 +1352,8 @@ impl SymmetricPdRuntime {
                         self.policy
                             .place(&req, &hits, &loads, &weights, &self.cfg.placement)?;
                     validate_placement(&placement, &req, &weights, &self.cfg.placement)?;
-                    if let Some((selected, _)) = &cost {
-                        if placement.p_leg != selected.worker_url {
+                    if let Some((selected, _, p_url, _)) = &cost {
+                        if placement.p_leg != *p_url {
                             let reason = format!(
                                 "cost_function chose {} but the placement took {}",
                                 selected.worker_url, placement.p_leg
@@ -1308,9 +1376,10 @@ impl SymmetricPdRuntime {
                     // concurrent placements see it.
                     let d_reservation = state.reserve_decode(&d.url);
                     let pull_hint = match &cost {
-                        Some((selected, _)) => selected.hint.clone(),
+                        Some((selected, ..)) => selected.hint.clone(),
                         None => pull_hints.get(&p.url).cloned(),
                     };
+                    let p_dp_rank = cost.as_ref().and_then(|(_, _, _, rank)| *rank);
                     Some((
                         placement,
                         Arc::clone(p),
@@ -1320,7 +1389,8 @@ impl SymmetricPdRuntime {
                         Some(d_reservation),
                         pull_hint,
                         !has_capacity,
-                        cost.map(|(_, reservation)| reservation),
+                        cost.map(|(_, reservation, ..)| reservation),
+                        p_dp_rank,
                     ))
                 }
             };
@@ -1353,6 +1423,10 @@ impl SymmetricPdRuntime {
                 "symmetric_pd pull hint on P-leg"
             );
         }
+        self.record_placement(
+            record_hashes.as_deref(),
+            &crate::kv_hint::slot_key(&p_worker.url, p_dp_rank),
+        );
         let queue_wait_ms = arrived.elapsed().as_millis() as u64;
         log_decision(
             &placement,
@@ -1362,6 +1436,7 @@ impl SymmetricPdRuntime {
             indexer_ms,
             "dispatch",
             replay,
+            p_dp_rank,
         );
         Ok(Decision {
             placement,
@@ -1375,6 +1450,7 @@ impl SymmetricPdRuntime {
             indexer_ms,
             prompt_len,
             pull_hint,
+            p_dp_rank,
             cost_reservation,
         })
     }
@@ -1682,7 +1758,9 @@ impl SymmetricPdRuntime {
             .map(|w| (w.clone(), state.view(w)))
             .collect();
         drop(state);
-        log_decision(&placement, &input, 0, false, indexer_ms, "http", "off");
+        log_decision(
+            &placement, &input, 0, false, indexer_ms, "http", "off", None,
+        );
 
         let route = req.route.unwrap_or_else(|| "/generate".to_string());
         let endpoint = |w: &Arc<Worker>| format!("{}{}", w.url.trim_end_matches('/'), route);
@@ -1767,11 +1845,13 @@ impl SymmetricPdRuntime {
 /// # Inputs
 /// `placement`: selected pair and score terms; `input`: request identity/size/ingress timing;
 /// `queue_wait_ms`: elapsed admission time; `forced`: HOLD bypass flag; `indexer_ms`: lookup
-/// time; `via`/`replay`: path and replay outcome labels.
+/// time; `via`/`replay`: path and replay outcome labels; `p_dp_rank`: the P-leg's
+/// `routed_dp_rank` (-1 when the worker's DP controller chooses).
 ///
 /// # Outputs
 /// No return value; emits a `symmetric_pd` tracing event containing selection, cache, load, and
 /// timing diagnostics.
+#[allow(clippy::too_many_arguments)]
 fn log_decision(
     placement: &Placement,
     input: &PlaceInput,
@@ -1780,6 +1860,7 @@ fn log_decision(
     indexer_ms: f64,
     via: &'static str,
     replay: &'static str,
+    p_dp_rank: Option<u32>,
 ) {
     let t = |name: &str| placement.term(name).unwrap_or(0.0);
     info!(
@@ -1793,6 +1874,7 @@ fn log_decision(
         branch = if placement.is_local() { "local" } else { "split" },
         forced,
         p_leg = %placement.p_leg,
+        p_dp_rank = p_dp_rank.map_or(-1, i64::from),
         d_leg = %placement.d_leg,
         prompt_len = input.prompt_len,
         hit_tokens = t(TERM_HIT_TOKENS),
@@ -2170,16 +2252,19 @@ mod tests {
             min_incremental_tokens: 0,
             local_prefix_fallback: false,
             indexer_timeout_ms: 20,
+            indexer_timeout_ms_per_100k_tokens: 0,
             worker_map: vec![
                 KvWorkerMapEntry {
                     id: 1,
                     url: "http://a".into(),
                     servicer: String::new(),
+                    dp_rank: None,
                 },
                 KvWorkerMapEntry {
                     id: 2,
                     url: "http://b".into(),
                     servicer: String::new(),
+                    dp_rank: None,
                 },
             ],
         }
@@ -2876,6 +2961,7 @@ mod tests {
             id: 1001,
             url: "http://a".into(),
             servicer: String::new(),
+            dp_rank: None,
         });
         let rt = SymmetricPdRuntime::spawn(SymmetricPdConfig::default(), Some(&kv), reg, model());
         for reply in [
@@ -2966,8 +3052,15 @@ mod tests {
             kv_export: Some(json!({"transfer_id": 1})),
             kv_import: Some(json!({"transfer_id": 1})),
         };
-        let (p, d) =
-            build_leg_bodies(&body, Some(value.clone()), Some(&[7, 8]), &marks, None).unwrap();
+        let (p, d) = build_leg_bodies(
+            &body,
+            Some(value.clone()),
+            Some(&[7, 8]),
+            &marks,
+            None,
+            None,
+        )
+        .unwrap();
         let p: Value = serde_json::from_slice(&p).unwrap();
         let d: Value = serde_json::from_slice(&d).unwrap();
         assert_eq!(p["input_ids"], json!([7, 8]));
@@ -2975,25 +3068,50 @@ mod tests {
         assert!(d.get(KV_IMPORT_KEY).is_some() && d.get(KV_EXPORT_KEY).is_none());
         assert!(p.get("bootstrap_room").is_none() && d.get("bootstrap_room").is_none());
         assert!(p.get(KV_PULL_HINT_KEY).is_none() && d.get(KV_PULL_HINT_KEY).is_none());
+        assert!(p.get("routed_dp_rank").is_none() && d.get("routed_dp_rank").is_none());
 
         // Local, nothing to inject: original bytes for both legs.
-        let (p, d) =
-            build_leg_bodies(&body, Some(value.clone()), None, &Marks::default(), None).unwrap();
+        let (p, d) = build_leg_bodies(
+            &body,
+            Some(value.clone()),
+            None,
+            &Marks::default(),
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(p, body);
         assert_eq!(d, body);
 
-        // Pull hint: Split -> P-leg only; Local -> the single executing body.
+        // Pull hint and rank: Split -> P-leg only; Local -> the single executing body.
         let hint = json!({"source_worker_id": "http://o:38000", "source_servicer_addr": "o:28000", "expected_hit_tokens": 4096});
-        let (p, d) =
-            build_leg_bodies(&body, Some(value.clone()), None, &marks, Some(&hint)).unwrap();
+        let (p, d) = build_leg_bodies(
+            &body,
+            Some(value.clone()),
+            None,
+            &marks,
+            Some(&hint),
+            Some(3),
+        )
+        .unwrap();
         let p: Value = serde_json::from_slice(&p).unwrap();
         let d: Value = serde_json::from_slice(&d).unwrap();
         assert_eq!(p[KV_PULL_HINT_KEY], hint);
+        assert_eq!(p["routed_dp_rank"], 3);
         assert!(d.get(KV_PULL_HINT_KEY).is_none() && p.get(KV_EXPORT_KEY).is_some());
-        let (p, _) =
-            build_leg_bodies(&body, Some(value), None, &Marks::default(), Some(&hint)).unwrap();
+        assert!(d.get("routed_dp_rank").is_none());
+        let (p, _) = build_leg_bodies(
+            &body,
+            Some(value),
+            None,
+            &Marks::default(),
+            Some(&hint),
+            Some(1),
+        )
+        .unwrap();
         let p: Value = serde_json::from_slice(&p).unwrap();
         assert_eq!(p[KV_PULL_HINT_KEY], hint);
+        assert_eq!(p["routed_dp_rank"], 1);
     }
 
     #[tokio::test]
@@ -3627,6 +3745,51 @@ mod tests {
     const CF_P1: &str = "http://10.0.0.1:30000";
     const CF_P2: &str = "http://10.0.0.2:30000";
     const CF_D: &str = "http://10.0.0.3:30000";
+    /// The KV directory does not answer (no indexer listens), so the router
+    /// places the next turn of a prompt by its own record of where it sent the
+    /// previous turn: the worker that holds it (not the idle one), with that
+    /// hit in whole pages.
+    #[tokio::test]
+    async fn a_failed_lookup_places_by_the_routers_own_record() {
+        let reg = registry_with(vec![
+            ("http://a", WorkerMode::Symmetric, Some(9000), sym(1.0, 0.0)),
+            ("http://b", WorkerMode::Symmetric, Some(9000), sym(1.0, 0.0)),
+            ("http://d", WorkerMode::Symmetric, Some(9000), sym(0.0, 1.0)),
+        ]);
+        let mut kv = kv_cfg();
+        kv.indexer_url = DEAD_INDEXER.into();
+        let mut cfg = SymmetricPdConfig::default();
+        cfg.placement.force_split = true;
+        cfg.placement.affinity_bound = placement::AffinityBound::Holder;
+        let rt = SymmetricPdRuntime::spawn(cfg, Some(&kv), reg, model());
+        let turn1: Vec<u32> = (0..40_000).collect();
+        let first = rt
+            .admit(PlaceInput {
+                tokens: Some(turn1.clone()),
+                prompt_len: 40_000,
+                rid: Some("t1".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        // The first turn is still in flight: its worker is the busier P.
+        let holder = first.p_worker.url.clone();
+        let mut turn2 = turn1;
+        turn2.extend(50_000..50_512);
+        let second = rt
+            .admit(PlaceInput {
+                tokens: Some(turn2),
+                prompt_len: 40_512,
+                rid: Some("t2".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(second.p_worker.url, holder, "placed by the record");
+        // 156 whole pages of 256 tokens of the first turn.
+        assert_eq!(second.placement.term(TERM_HIT_TOKENS), Some(39_936.0));
+    }
+
     /// A closed port: the indexer query fails, so no request has a hit.
     const DEAD_INDEXER: &str = "http://127.0.0.1:9";
 
@@ -3650,6 +3813,7 @@ mod tests {
             min_incremental_tokens: 512,
             local_prefix_fallback: false,
             indexer_timeout_ms: 2000,
+            indexer_timeout_ms_per_100k_tokens: 0,
             worker_map: [CF_P1, CF_P2]
                 .iter()
                 .enumerate()
@@ -3657,6 +3821,7 @@ mod tests {
                     id: i as u64 + 1,
                     url: url.to_string(),
                     servicer: format!("10.0.0.{}:8000", i + 1),
+                    dp_rank: None,
                 })
                 .collect(),
         };
@@ -3696,15 +3861,28 @@ mod tests {
             .collect()
     }
 
+    /// An `n`-token prompt of `rid` that shares no page with another rid's: a
+    /// failed lookup finds it in no worker's placement record.
+    fn cold_prompt(rid: Option<&str>, n: usize) -> Vec<u32> {
+        let mut tokens = vec![7; n];
+        if let Some(first) = tokens.first_mut() {
+            *first = rid.map_or(0, |r| {
+                r.bytes()
+                    .fold(1u32, |h, b| h.wrapping_mul(31).wrapping_add(b.into()))
+            });
+        }
+        tokens
+    }
+
     /// Admit `rid` with an `n`-token prompt (token ids, so the indexer is
-    /// queried).
+    /// queried) that no other rid's prompt shares a page with.
     async fn admit_tokens(
         rt: &Arc<SymmetricPdRuntime>,
         rid: Option<&str>,
         n: usize,
     ) -> Result<Decision, SymmetricPdError> {
         let input = PlaceInput {
-            tokens: Some(vec![7; n]),
+            tokens: Some(cold_prompt(rid, n)),
             prompt_len: n as u64,
             rid: rid.map(str::to_string),
             ..Default::default()
@@ -3918,6 +4096,7 @@ mod tests {
             min_incremental_tokens: 512,
             local_prefix_fallback: false,
             indexer_timeout_ms: 200,
+            indexer_timeout_ms_per_100k_tokens: 0,
             worker_map: [CF_P1, CF_P2, CF_D, CF_D2]
                 .iter()
                 .enumerate()
@@ -3925,6 +4104,7 @@ mod tests {
                     id: i as u64 + 1,
                     url: url.to_string(),
                     servicer: format!("10.0.0.{}:8000", i + 1),
+                    dp_rank: None,
                 })
                 .collect(),
         };
@@ -3981,6 +4161,7 @@ mod tests {
             min_incremental_tokens: 512,
             local_prefix_fallback: false,
             indexer_timeout_ms: 200,
+            indexer_timeout_ms_per_100k_tokens: 0,
             worker_map: [CF_P1, CF_P2, CF_D, CF_D2]
                 .iter()
                 .enumerate()
@@ -3988,6 +4169,7 @@ mod tests {
                     id: i as u64 + 1,
                     url: url.to_string(),
                     servicer: format!("10.0.0.{}:8000", i + 1),
+                    dp_rank: None,
                 })
                 .collect(),
         };
@@ -4017,7 +4199,7 @@ mod tests {
     /// One cold 5,000-token admission with the forecast session key `session`.
     async fn admit_forecast(rt: &Arc<SymmetricPdRuntime>, rid: &str, session: &str) -> Decision {
         let input = PlaceInput {
-            tokens: Some(vec![7; 5_000]),
+            tokens: Some(cold_prompt(Some(rid), 5_000)),
             prompt_len: 5_000,
             rid: Some(rid.into()),
             forecast_session: Some(session.into()),
@@ -4121,13 +4303,7 @@ mod tests {
         url: &str,
         rid: &str,
     ) -> crate::prefill_work::Reservation {
-        let candidate = crate::prefill_work::Candidate {
-            worker_url: url.into(),
-            local_hit: 0,
-            gpu_hit: None,
-            expected_hit: 0,
-            hint: None,
-        };
+        let candidate = crate::prefill_work::queue_probe_candidate(url);
         let (_, mut reservation, _) = book
             .reserve_cost(
                 100_000,
