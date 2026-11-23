@@ -3170,6 +3170,18 @@ class DeepseekV4AttnBackend(
             return loc.clone() if own_buffer else loc
         return torch.zeros_like(loc).index_copy_(0, keep, loc[keep])
 
+    def _paged_swa_row_floor(
+        self, forward_batch: ForwardBatch
+    ) -> Optional[torch.Tensor]:
+        """An extend's per-row floor of the paged SWA window (SWA branch replay:
+        Req.swa_valid_start), padded with 0 to the extend's padded rows; None
+        without one. The request window reads the encoder replay fold's floor
+        in make_core_attn_metadata instead."""
+        floor = forward_batch.encoder_swa_row_floor
+        if floor is None or self.token_to_kv_pool.request_window is not None:
+            return None
+        return _pad_rows(floor, num_rows=forward_batch.out_cache_loc.shape[0])
+
     def _build_forward_metadata(
         self,
         forward_batch: ForwardBatch,
@@ -3283,6 +3295,7 @@ class DeepseekV4AttnBackend(
                 need_compress=True,
                 use_prefill_cuda_graph=use_prefill_cuda_graph,
                 forward_batch=forward_batch,
+                swa_replay_start=self._paged_swa_row_floor(forward_batch),
             )
             self._snapshot_low_ratio_k_slots(
                 forward_batch, metadata, publish_rows=not use_prefill_cuda_graph

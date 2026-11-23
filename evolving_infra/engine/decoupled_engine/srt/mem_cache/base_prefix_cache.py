@@ -346,6 +346,10 @@ class MatchResult(NamedTuple):
                                 exists a mamba state.
         full_kv_hit_length: Longest Full-KV prefix available on either device or
                             host, independent of other components.
+        swa_branch_replay:  The prefix ends where the tree holds FULL but no SWA
+                            window (SWA branch replay): the request's attention
+                            reads no SWA below its first extend start, and a
+                            load-back of this match restores FULL only.
     """
 
     device_prefix_len: int
@@ -366,6 +370,7 @@ class MatchResult(NamedTuple):
     # Reusable prefix length in FULL's device-value scan, before node-boundary
     # or auxiliary constraints. None means no shorter prefix was reported.
     full_device_match_len: Optional[int] = None
+    swa_branch_replay: bool = False
 
 
 def zero_match_result(
@@ -387,6 +392,7 @@ def zero_match_result(
         full_kv_hit_length=0,
         last_visited_node_id=None,
         full_device_match_len=None,
+        swa_branch_replay=False,
     )
 
 

@@ -555,5 +555,6 @@ POSITIONAL_FIELD_ORDER = (
     "return_aux_hidden_state_layer_ids",
     "ep_placement_scope",
     "ep_redundant_experts_mode",
+    "enable_swa_branch_replay",
 )
 # fmt: on
