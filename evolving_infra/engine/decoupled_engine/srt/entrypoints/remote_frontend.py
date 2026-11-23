@@ -95,20 +95,17 @@ def fetch_node0_loads(query: str) -> Tuple[int, str, bytes]:
 
 def run_remote_frontend(server_args) -> None:
     """Serve ``--tokenizer-worker-num`` tokenizer workers for node 0's engine on ``--port``."""
-    import uvicorn
-
     from decoupled_engine.srt.entrypoints.engine import _set_envs_and_config
-    from decoupled_engine.srt.entrypoints.http_server import set_uvicorn_logging_configs
+    from decoupled_engine.srt.entrypoints.http_server import (
+        run_http_workers,
+        set_uvicorn_logging_configs,
+    )
     from decoupled_engine.srt.managers.multi_tokenizer_mixin import (
         write_data_for_multi_tokenizer,
     )
     from decoupled_engine.srt.parser.template_detection import resolve_auto_parsers
     from decoupled_engine.srt.plugins import load_plugins
-    from decoupled_engine.srt.runtime_context import (
-        get_observability,
-        get_serving,
-        publish,
-    )
+    from decoupled_engine.srt.runtime_context import get_serving, publish
     from decoupled_engine.srt.server_args import PortArgs
 
     url = node0_url()
@@ -149,16 +146,9 @@ def run_remote_frontend(server_args) -> None:
     args_shm = write_data_for_multi_tokenizer(port_args, server_args, scheduler_info)
     try:
         set_uvicorn_logging_configs(server_args)
-        uvicorn.run(
-            envs.SGLANG_HTTP_SERVER_APP_PATH.get(),
-            host=get_serving().host,
-            port=get_serving().port,
-            root_path=get_serving().fastapi_root_path,
-            log_level=get_observability().log_level_http
-            or get_observability().log_level,
-            timeout_keep_alive=envs.SGLANG_TIMEOUT_KEEP_ALIVE.get(),
-            loop="uvloop",
-            workers=get_serving().tokenizer_worker_num,
-        )
+        # Node 0's worker server, options and all. Among them the workers' health-check timeout
+        # (SGLANG_UVICORN_WORKER_HEALTHCHECK_TIMEOUT): uvicorn's own 5 s kills a worker still
+        # importing on a busy host, and every replacement after it, over and over.
+        run_http_workers()
     finally:
         args_shm.unlink()

@@ -75,6 +75,36 @@ def test_a_remote_frontend_reads_node0(node0):
     assert rf.fetch_node0_loads("dp_rank=99")[0] == 400  # node 0's answer, errors included
 
 
+def test_a_remote_frontend_starts_its_workers_as_node0_does(node0, monkeypatch):
+    # Through node 0's run_http_workers (its options: the workers' health-check timeout, SO_REUSEPORT,
+    # HTTP/2), once the workers' args are in shared memory with node 0's TCP endpoint as their router.
+    from decoupled_engine.srt import plugins, runtime_context
+    from decoupled_engine.srt import server_args as sa
+    from decoupled_engine.srt.entrypoints import engine, http_server
+    from decoupled_engine.srt.parser import template_detection
+
+    calls = []
+
+    def write_args(port_args, server_args, scheduler_info):
+        calls.append(("args", port_args.tokenizer_worker_ipc_name, scheduler_info))
+        return SimpleNamespace(unlink=lambda: calls.append("unlink"))
+
+    monkeypatch.setenv("SGLANG_REMOTE_FRONTEND_IP", "10.0.0.2")
+    monkeypatch.setattr(engine, "_set_envs_and_config", lambda server_args: calls.append("envs"))
+    monkeypatch.setattr(plugins, "load_plugins", lambda: None)
+    monkeypatch.setattr(template_detection, "resolve_auto_parsers", lambda server_args: None)
+    monkeypatch.setattr(runtime_context, "publish", lambda server_args, role: calls.append(role))
+    monkeypatch.setattr(runtime_context, "get_serving", lambda: SimpleNamespace(tokenizer_worker_num=4, port=30500))
+    monkeypatch.setattr(sa.PortArgs, "init_new", staticmethod(lambda server_args: SimpleNamespace(
+        tokenizer_worker_tcp_name="tcp://10.0.0.1:30240", tokenizer_worker_ipc_name="ipc:///tmp/w")))
+    monkeypatch.setattr(mtm, "write_data_for_multi_tokenizer", write_args)
+    monkeypatch.setattr(http_server, "set_uvicorn_logging_configs", lambda server_args: None)
+    monkeypatch.setattr(http_server, "run_http_workers", lambda: calls.append("serve"))
+    rf.run_remote_frontend(SimpleNamespace(resolve_once=lambda: None, check_server_args=lambda: None))
+    assert calls == ["envs", "tokenizer", ("args", "tcp://10.0.0.1:30240", {"max_req_input_len": 7, "startup_time": {}}),
+                     "serve", "unlink"]
+
+
 def test_v1_loads_of_a_remote_frontend_are_node0s(node0):
     fastapi = pytest.importorskip("fastapi")
     from fastapi.testclient import TestClient
