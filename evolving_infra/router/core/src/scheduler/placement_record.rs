@@ -9,9 +9,9 @@
 //! pages from the prompt's start, so a held run of pages is a held prefix.
 //! When a lookup fails (an error, or its deadline), placement reads the
 //! record as it would the directory's answer: each instance holds its
-//! longest recorded prefix of the prompt, in whole pages. Without it a failed
-//! lookup placed by load alone, and a long prompt whose previous turn one
-//! worker held recomputed all of it elsewhere.
+//! longest recorded prefix of the prompt, in whole pages. So the next turn of
+//! a long prompt goes to the worker that holds the previous turn even when
+//! the directory does not answer in time.
 //!
 //! The record holds what the router sent, not what a worker still has: the
 //! engine checks the pages at its own match, as for a directory hit. It keeps

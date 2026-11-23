@@ -3686,9 +3686,8 @@ mod tests {
     const CF_D: &str = "http://10.0.0.3:30000";
     /// The KV directory does not answer (no indexer listens), so the router
     /// places the next turn of a prompt by its own record of where it sent the
-    /// previous turn: the worker that holds it, with that hit in whole pages.
-    /// Before, a failed lookup placed by load alone with no hit: the turn went
-    /// to the idle worker and recomputed its whole prompt.
+    /// previous turn: the worker that holds it (not the idle one), with that
+    /// hit in whole pages.
     #[tokio::test]
     async fn a_failed_lookup_places_by_the_routers_own_record() {
         let reg = registry_with(vec![

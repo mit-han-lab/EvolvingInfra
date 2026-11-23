@@ -811,9 +811,7 @@ mod tests {
 
     /// The directory lookup of a 1M-token prompt (DeepSeek-V4.1's context)
     /// answers within its deadline. The directory's adapter hashes every token,
-    /// here 0.3 us each (300 ms); with the paper preset's fixed 200 ms deadline
-    /// such a lookup failed open twice (one retry) and placed the prompt by load
-    /// with no hit, recomputing all of it.
+    /// here 0.3 us each (300 ms, past the paper preset's fixed 200 ms part).
     #[tokio::test]
     async fn a_long_prompt_lookup_answers_within_its_deadline() {
         let url = slow_indexer(300).await;
