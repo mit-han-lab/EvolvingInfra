@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Adapted from SGLang python/sglang/srt/arg_groups/cuda_graph_hook.py (commit 297e54fd10), modified for evolving-infra.
 """Server-argument resolution for the CUDA-graph capture configuration."""
 
 from __future__ import annotations
@@ -515,11 +516,15 @@ def generate_decode_cuda_graph_batch_sizes(server_args: Any, max_bs: int):
             + list(range(512, max_bs + 1, 32))
         )
     else:
-        # Spec decoding case: less padding for smaller batch sizes
+        # Spec decoding case: less padding for smaller batch sizes. Each
+        # sequence carries several verify rows, and under DP attention every
+        # rank replays the tier of the busiest rank's batch, so the tier's
+        # padding lands on the busiest rank, which paces every MoE layer.
+        # Every 2 sequences up to 64 bounds it at one sequence (DeepInfer
+        # captures every 8 query rows); the old 32 -> 40 jump padded up to 7.
         capture_bs = (
             list(range(1, 9, 1))
-            + list(range(10, 33, 2))
-            + list(range(40, 65, 4))
+            + list(range(10, 65, 2))
             + list(range(72, 257, 8))
             + list(range(272, max_bs + 1, 16))
         )

@@ -1,7 +1,7 @@
 # Changes from SGLang
 
 The engine is SGLang's `python/sglang` at upstream release v0.5.23 (commit `297e54fd10`), renamed to
-`decoupled_engine`. Of its 6153 files, 91 are new and 166 are modified upstream files; the
+`decoupled_engine`. Of its 6153 files, 91 are new and 167 are modified upstream files; the
 rest differ from upstream only by the rename. Paths below are relative to `decoupled_engine/`.
 [README.md](README.md#relation-to-sglang) says what the changes do.
 
@@ -35,7 +35,7 @@ git grep -l 'Adapted from SGLang' -- evolving_infra/engine/decoupled_engine
 | `srt/sampling/` | `token_blacklist.py` |
 | `srt/speculative/dspark_components/` | `dspark_synthetic_oracle.py` |
 
-## Modified upstream files (166)
+## Modified upstream files (167)
 
 Each carries the header `Adapted from SGLang <upstream path> (commit 297e54fd10)`.
 
@@ -50,7 +50,7 @@ Each carries the header `Adapted from SGLang <upstream path> (commit 297e54fd10)
 | `kernels/ops/speculative/dspark/` | `blockwise_rejection.py`, `dspark_accept.py`, `dspark_verify_window.py` |
 | `multimodal_gen/runtime/utils/` | `hf_diffusers_utils.py` |
 | `srt/` | `environ.py`, `runtime_context.py`, `server_args.py` |
-| `srt/arg_groups/` | `argparse_actions.py`, `attention_hook.py`, `deepseek_v4_hook.py`, `field_order.py`, `hicache_hook.py`, `kv_cache_hook.py`, `mega_moe_hook.py`, `model_hook.py`, `overrides.py`, `parallel_hook.py`, `pd_disaggregation_hook.py`, `pipeline.py`, `serving_hook.py`, `speculative_hook.py` |
+| `srt/arg_groups/` | `argparse_actions.py`, `attention_hook.py`, `cuda_graph_hook.py`, `deepseek_v4_hook.py`, `field_order.py`, `hicache_hook.py`, `kv_cache_hook.py`, `mega_moe_hook.py`, `model_hook.py`, `overrides.py`, `parallel_hook.py`, `pd_disaggregation_hook.py`, `pipeline.py`, `serving_hook.py`, `speculative_hook.py` |
 | `srt/arg_groups/fields/` | `exec_.py`, `spec.py` |
 | `srt/batch_overlap/` | `two_batch_overlap.py` |
 | `srt/configs/` | `model_config.py` |
