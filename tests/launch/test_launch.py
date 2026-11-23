@@ -337,6 +337,10 @@ def test_v41_6p6d_config_is_a_static_dp4_split(stack):
     assert decode_env["SGLANG_SYMMETRIC_IMPORT_HEADROOM_SWA_TOKENS"] == "32768"
     assert decode_env["SGLANG_SYMMETRIC_IMPORT_ADMITS_PER_PASS"] == "1"
     assert not any(k.startswith("SGLANG_SYMMETRIC_IMPORT_") for k in prefill_env)
+    # A finished request's write-through goes out in 32 MiB slices a flush, with host-tier room kept ahead of it.
+    assert decode_env["SGLANG_HICACHE_WRITE_PACE_BYTES"] == "33554432"
+    assert decode_env["SGLANG_HICACHE_HOST_HEADROOM_TOKENS"] == "1048576"
+    assert not any(k.startswith(("SGLANG_HICACHE_WRITE_PACE_", "SGLANG_HICACHE_HOST_HEADROOM_")) for k in prefill_env)
     with pytest.raises(SystemExit):
         stack(["--config", "examples/gb300/v41-flash-6p6d-ep4.yaml", "--planner"])
 

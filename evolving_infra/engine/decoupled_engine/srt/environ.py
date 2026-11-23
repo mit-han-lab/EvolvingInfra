@@ -1619,6 +1619,23 @@ class Envs:
     # Opt-in, DSv4 host pools: the same SM copy for every HiCache write-through
     # (default off: those copies keep the staged copy-engine path).
     SGLANG_HICACHE_WRITE_BACK_SM_COPY = EnvBool(False)
+    # Write-through pacing, for a loop with the deferred write submit
+    # (scheduler_components/deferred_write_submit.py). Free host-tier tokens
+    # (the anchor pool) kept ahead of the write-throughs: each flush, right
+    # after a launch, evicts host-tier LRU nodes toward this target, at most
+    # SGLANG_HICACHE_HOST_HEADROOM_TOKENS_PER_PASS a flush, so a finished
+    # request's backup seldom evicts the host tier inside its own insert.
+    # 0: off.
+    SGLANG_HICACHE_HOST_HEADROOM_TOKENS = EnvInt(0)
+    SGLANG_HICACHE_HOST_HEADROOM_TOKENS_PER_PASS = EnvInt(65536)
+    # Bytes of write-through copies submitted per flush: each merged write is
+    # cut into page-aligned slices, submitted in order over the following
+    # flushes, and acked once, after its last slice. A backlog above
+    # SGLANG_HICACHE_WRITE_PACE_BACKLOG_BYTES (0: 16 times the per-flush
+    # bytes) is submitted at once. 0: off (each flush submits its writes
+    # whole).
+    SGLANG_HICACHE_WRITE_PACE_BYTES = EnvInt(0)
+    SGLANG_HICACHE_WRITE_PACE_BACKLOG_BYTES = EnvInt(0)
     # Opt-in, --hicache-io-backend direct with --hicache-mem-layout
     # page_first_direct (MLA KV and DSA indexer host pools): HiCache
     # write-throughs use the kernel io backend's staged copy (SM relayout

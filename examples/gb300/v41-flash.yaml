@@ -91,6 +91,11 @@ roles:
       SGLANG_SYMMETRIC_IMPORT_HEADROOM_SWA_TOKENS: 32768
       # A burst of imports on one rank is admitted one per pass, not all in the same pass.
       SGLANG_SYMMETRIC_IMPORT_ADMITS_PER_PASS: 1
+      # A finished request's write-through backs up its whole prompt (~70 MB at c=3072). Host-tier room is freed
+      # ahead of it, right after each launch, and its SM copy goes out in slices of at most 32 MiB a pass
+      # (scheduler_components/deferred_write_submit.py), so no rank's step carries a whole backup.
+      SGLANG_HICACHE_HOST_HEADROOM_TOKENS: 1048576
+      SGLANG_HICACHE_WRITE_PACE_BYTES: 33554432
 router_args:
   - --pd-late-decode=off                   # late decode choice needs single-engine workers (no DP attention)
   # P placement: the preset's cost function, one candidate per (worker, DP rank), each rank with its own

@@ -28,6 +28,21 @@ Gate and eligibility are 6h's: on with SGLANG_PREFILL_DEFER_WRITE_SUBMIT or
 the SGLANG_PREFILL_UNSERIALIZE_LOOP umbrella; off under the write_back policy
 (eviction waits synchronously for its own acks) and DSv4 window residency (it
 drains spill acks from ack_write_queue). Off, every method is a no-op.
+
+Write-through pacing, at the same flush point (each flush, right after a
+launch, while the GPU still runs the forward the next result processing waits
+for):
+- SGLANG_HICACHE_WRITE_PACE_BYTES: the controller cuts each merged write into
+  page-aligned slices (cache_controller.WritePacer) and every flush submits at
+  most that many bytes of them, in order; a write is acked after its last
+  slice. Without it a finished request's whole-prompt backup is one SM copy of
+  tens of ms on the D2H stream, which slows that rank's forward while the DP
+  ranks run in lockstep.
+- SGLANG_HICACHE_HOST_HEADROOM_TOKENS: every flush evicts host-tier LRU nodes
+  toward that many free host tokens, at most
+  SGLANG_HICACHE_HOST_HEADROOM_TOKENS_PER_PASS a flush
+  (UnifiedRadixCache.top_up_host_headroom), so a finish's backup seldom evicts
+  the host tier inside its insert, on the scheduler thread, after the wait.
 """
 
 from __future__ import annotations
@@ -77,7 +92,14 @@ class DeferredWriteSubmit:
     processing, and before a paused iteration's ``continue``)."""
 
     def __init__(
-        self, cc: Any = None, loop: str = "", tp_rank: int = 0, lockstep: Any = None
+        self,
+        cc: Any = None,
+        loop: str = "",
+        tp_rank: int = 0,
+        lockstep: Any = None,
+        tree: Any = None,
+        host_headroom: int = 0,
+        host_headroom_per_pass: int = 0,
     ):
         from decoupled_engine.srt.managers.scheduler_components.m2_lockstep_stats import (
             LockstepStats,
@@ -86,6 +108,11 @@ class DeferredWriteSubmit:
         self.cc = cc
         self.loop = loop
         self.tp_rank = tp_rank
+        # Host-tier headroom kept by every flush (0: off); tree: the cache
+        # whose top_up_host_headroom() evicts toward it.
+        self.tree = tree
+        self.host_headroom = host_headroom if tree is not None else 0
+        self.host_headroom_per_pass = host_headroom_per_pass
         self._last_log = time.monotonic()
         # M2_LOCKSTEP hazard counters; .fix = SGLANG_M2_WRITE_MERGE_LOCKSTEP.
         self.lockstep = lockstep if lockstep is not None else LockstepStats()
@@ -118,11 +145,40 @@ class DeferredWriteSubmit:
                 getattr(cc, "io_backend", None),
                 getattr(getattr(cc, "mem_pool_host", None), "layout", None),
             )
+        from decoupled_engine.srt.environ import envs
         from decoupled_engine.srt.managers.scheduler_components.m2_lockstep_stats import (
             LockstepStats,
         )
 
-        return cls(cc, loop, tp_rank, LockstepStats.for_scheduler(scheduler, loop))
+        pace_bytes = envs.SGLANG_HICACHE_WRITE_PACE_BYTES.get()
+        if not hasattr(cc, "enable_write_pacing"):
+            pace_bytes = 0
+        if pace_bytes > 0 and getattr(cc, "write_pacer", None) is None:
+            # Only this loop pumps the pacer (flush), so only it turns it on.
+            cc.enable_write_pacing(
+                pace_bytes, envs.SGLANG_HICACHE_WRITE_PACE_BACKLOG_BYTES.get()
+            )
+        tree = getattr(scheduler, "tree_cache", None)
+        if not hasattr(tree, "top_up_host_headroom"):
+            tree = None
+        if tp_rank == 0 and (pace_bytes > 0 or envs.SGLANG_HICACHE_HOST_HEADROOM_TOKENS.get() > 0):
+            logger.info(
+                "%s loop=%s write pacing: %d bytes per flush; host headroom: %d tokens, %d per flush",
+                LOG_TAG,
+                loop,
+                pace_bytes,
+                envs.SGLANG_HICACHE_HOST_HEADROOM_TOKENS.get() if tree is not None else 0,
+                envs.SGLANG_HICACHE_HOST_HEADROOM_TOKENS_PER_PASS.get(),
+            )
+        return cls(
+            cc,
+            loop,
+            tp_rank,
+            LockstepStats.for_scheduler(scheduler, loop),
+            tree=tree,
+            host_headroom=envs.SGLANG_HICACHE_HOST_HEADROOM_TOKENS.get(),
+            host_headroom_per_pass=envs.SGLANG_HICACHE_HOST_HEADROOM_TOKENS_PER_PASS.get(),
+        )
 
     @property
     def active(self) -> bool:
@@ -190,6 +246,15 @@ class DeferredWriteSubmit:
         if limit is not None and cc.write_queue:
             # The early result's writes: held for the next flush.
             STATS[(self.loop, "early_result_held")] += len(cc.write_queue)
+        if getattr(cc, "write_pacer", None) is not None:
+            # Every flush, new writes or not: this pass's share of the slices.
+            with phase("write.pace"):
+                STATS[(self.loop, "paced_bytes")] += cc.pump_writes()
+        if self.host_headroom > 0:
+            with phase("write.host_headroom"):
+                STATS[(self.loop, "headroom_freed")] += self.tree.top_up_host_headroom(
+                    self.host_headroom, self.host_headroom_per_pass
+                )
         self._maybe_log()
 
     def stats_line(self) -> str:
@@ -199,6 +264,8 @@ class DeferredWriteSubmit:
             "flush_us",
             "flush_us_max",
             "early_result_held",
+            "paced_bytes",
+            "headroom_freed",
         )
         return f"{LOG_TAG} loop={self.loop} " + " ".join(
             f"{f}={STATS[(self.loop, f)]}" for f in fields

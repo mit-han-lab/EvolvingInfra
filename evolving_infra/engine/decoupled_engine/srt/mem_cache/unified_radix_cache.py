@@ -3518,19 +3518,52 @@ class UnifiedRadixCache(BasePrefixCache):
         for ct in list(host_frees):
             self.components[ct].free_host_values(host_frees.pop(ct))
 
+    def top_up_host_headroom(self, target_tokens: int, max_tokens: int) -> int:
+        """Evict host-tier LRU nodes until ``target_tokens`` of the anchor host
+        pool are free, at most ``max_tokens`` per call; returns the tokens
+        freed. Called once per flush, right after a launch
+        (SGLANG_HICACHE_HOST_HEADROOM_TOKENS, deferred_write_submit.py), so a
+        finished request's backup finds its host pages free instead of
+        evicting inside its insert (_execute_kv_backup). A host pool with a
+        shared allocation domain evicts inside its own allocation and is
+        left alone; the queued-prefix guard's locks are never released here.
+        With the peer-KV servicer, the target counts its pin reserve:
+        available_size() is net of the reserve (PageSlotAllocator, I1), and
+        pages a lease pins stay out of the free lists after their node is
+        evicted (I2), so this eviction, lease-blind like every tree eviction
+        (I4), never frees a pinned page for reuse."""
+        cc = self.cache_controller
+        if (
+            cc is None
+            or target_tokens <= 0
+            or max_tokens <= 0
+            or self.host_memory_mode == "buffer_only"
+        ):
+            return 0
+        anchor = getattr(cc.mem_pool_host, "anchor_entry", None)
+        if getattr(getattr(anchor, "host_pool", None), "shared_allocation_domain", None) is not None:
+            return 0
+        short = target_tokens - cc.mem_pool_host.available_size()
+        if short <= 0:
+            return 0
+        return self.evict_host(min(short, max_tokens), relieve_guard=False)
+
     @timed_phase("evict_host")
     def evict_host(
         self,
         num_tokens: int,
         component_type: ComponentType = BASE_COMPONENT_TYPE,
         exclude_rid: Optional[str] = None,
+        relieve_guard: bool = True,
     ) -> int:
         """Evict host resources for a specific component to free host pool space.
 
         With the queued-prefix guard (disaggregation/queued_prefix_guard.py), a
         shortfall releases the guard's newest host locks and evicts again
         (never blocks a backup or fails a pull); ``exclude_rid`` is the request
-        whose pull allocation asks, so its own lock is kept."""
+        whose pull allocation asks, so its own lock is kept. ``relieve_guard``
+        False (the headroom top-up, which nothing waits for) keeps the guard's
+        locks."""
         if self.host_memory_mode == "buffer_only":
             # The tree never holds host values in buffer mode, and staging
             # is operation-owned (freed at each ack): nothing is evictable.
@@ -3546,6 +3579,7 @@ class UnifiedRadixCache(BasePrefixCache):
         guard = getattr(self, "queued_prefix_guard", None)
         if (
             guard is not None
+            and relieve_guard
             and freed < num_tokens
             and component_type == BASE_COMPONENT_TYPE
         ):
@@ -6395,8 +6429,10 @@ class UnifiedRadixCache(BasePrefixCache):
             return
 
         if write_back:
-            # Blocking: submit what is still queued, then wait for every ack.
+            # Blocking: submit what is still queued (paced slices included),
+            # then wait for every ack.
             cc.start_writing()
+            cc.drain_writes()
             while self.ongoing_write_through:
                 for ack in cc.ack_write_queue:
                     ack.finish_event.synchronize()
@@ -6653,6 +6689,7 @@ class UnifiedRadixCache(BasePrefixCache):
             len(cc.ack_write_queue)
             + len(cc.ack_load_queue)
             + len(getattr(cc, "write_queue", ()))
+            + len(getattr(cc, "write_pacer", None) or ())
             + len(getattr(cc, "load_queue", ()))
             + len(self.ongoing_write_through)
             + len(self.ongoing_load_back)

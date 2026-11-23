@@ -44,6 +44,7 @@ from decoupled_engine.srt.layers.dp_attention import (
 )
 from decoupled_engine.srt.managers.scheduler_components.phase_timers import timed_phase
 from decoupled_engine.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
+from decoupled_engine.srt.mem_cache.write_pacer import WritePacer
 from decoupled_engine.srt.mem_cache.memory_pool import MLATokenToKVPool
 from decoupled_engine.srt.mem_cache.utils import get_storage_hash_str
 from decoupled_engine.srt.runtime_context import get_parallel
@@ -920,6 +921,9 @@ class HiCacheController:
         self.load_fence_stream = None
         self.write_fence_stream = None
         self.ack_write_queue: List[HiCacheAck] = []
+        # Set by enable_write_pacing() (deferred write submit with
+        # SGLANG_HICACHE_WRITE_PACE_BYTES); None: every flush submits whole.
+        self.write_pacer: Optional[WritePacer] = None
 
         self.l2_transfer_engine = L2TransferEngine(io_backend)
 
@@ -1406,6 +1410,7 @@ class HiCacheController:
         """Whether queued or unacknowledged L2 transfers still use device rows."""
         return bool(
             self.write_queue
+            or self.paced_writes_pending()
             or self.load_queue
             or self.ack_write_queue
             or self.ack_load_queue
@@ -1493,6 +1498,25 @@ class HiCacheController:
         else:
             del self.write_queue[:limit]
 
+        transfers = self._l2_transfers(host_indices, device_indices, pool_transfers)
+        sm_copy = getattr(op, "d2h_sm_copy", False)
+        meta = dict(
+            node_ids=op.node_ids,
+            num_tokens=len(op.device_indices),
+            num_tokens_by_pool=self._num_tokens_by_pool(op),
+            num_bytes=self._transfer_num_bytes(op),
+            host_sig=host_sig,
+            device_sig=device_sig,
+            device_span=device_span,
+        )
+        if self.write_pacer is not None:
+            # Submitted in slices by pump_writes(), acked after the last one.
+            self.write_pacer.enqueue(meta, transfers, sm_copy)
+            return
+        completion = self._submit_write(transfers, sm_copy)
+        self._ack_write(meta, completion, completion)
+
+    def _submit_write(self, transfers: list[L2Transfer], sm_copy: bool):
         if self.write_fence_stream is not None:
             # The copy may read KV a forward is still writing: under overlap
             # scheduling a finished request is cached while the next forward
@@ -1501,30 +1525,47 @@ class HiCacheController:
             self.l2_transfer_engine.device_to_host_stream.wait_stream(
                 self.write_fence_stream
             )
-
         completion = self.l2_transfer_engine.submit_device_to_host(
-            self._l2_transfers(host_indices, device_indices, pool_transfers),
-            sm_copy=getattr(op, "d2h_sm_copy", False),
+            transfers, sm_copy=sm_copy
         )
-
         self.mem_pool_device_allocator.set_hicache_transfer_done_event(
             (id(self), "write"), completion.finish_event
         )
+        return completion
 
+    def _ack_write(self, meta: dict, first, last) -> None:
+        """The write ack of a merged op whose copies started with ``first``'s
+        submission and end with ``last``'s."""
         self.ack_write_queue.append(
             HiCacheAck(
-                start_event=completion.start_event,
-                finish_event=completion.finish_event,
-                node_ids=op.node_ids,
-                num_tokens=len(op.device_indices),
-                timing_enabled=completion.timing_enabled,
-                num_tokens_by_pool=self._num_tokens_by_pool(op),
-                num_bytes=self._transfer_num_bytes(op),
-                host_sig=host_sig,
-                device_sig=device_sig,
-                device_span=device_span,
+                start_event=first.start_event,
+                finish_event=last.finish_event,
+                timing_enabled=first.timing_enabled,
+                **meta,
             )
         )
+
+    def enable_write_pacing(self, bytes_per_pass: int, backlog_bytes: int = 0) -> None:
+        """Copy write-throughs in slices over several flushes (WritePacer).
+        Only a loop that calls pump_writes() after every flush turns it on."""
+        self.write_pacer = WritePacer(
+            bytes_per_pass, backlog_bytes, self._submit_write, self._ack_write
+        )
+
+    def pump_writes(self) -> int:
+        """Submit this pass's share of the paced write copies (no-op unpaced)."""
+        if self.write_pacer is None:
+            return 0
+        return self.write_pacer.pump()
+
+    def drain_writes(self) -> int:
+        """Submit every paced write copy now (no-op unpaced)."""
+        if self.write_pacer is None:
+            return 0
+        return self.write_pacer.drain()
+
+    def paced_writes_pending(self) -> int:
+        return 0 if self.write_pacer is None else len(self.write_pacer)
 
     def _transfer_num_bytes(self, op: CacheOperation) -> int:
         return len(op.device_indices) * self.mem_pool_host.size_per_token
