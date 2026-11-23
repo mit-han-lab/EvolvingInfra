@@ -102,12 +102,13 @@ def _new_req(req_to_token_pool, tokens):
 
 
 def _prefill_replay(cache, req, own):
-    """The scheduler's prefill of an admitted replay match: the request locks its reused prefix and computes the
-    rest of its prompt into its own slots `own`, reading no SWA below its first row (prepare_for_extend)."""
+    """The scheduler's prefill of an admitted replay match: the request locks its anchor (req.last_node, which can
+    end past the reused prefix) and computes the rest of its prompt into its own slots `own`, reading no SWA below
+    its first row (prepare_for_extend)."""
     start = req.prefix_len
     req.kv.cache_protected_len = start
     req.lock = cache.lock(req.last_node)
-    row = torch.cat([cache.path_device_indices(req.last_node), own])
+    row = torch.cat([cache.prefix_device_indices(req), own])
     cache.req_to_token_pool.write((req.kv.req_pool_idx, slice(0, len(row))), row)
     req.kv.kv_committed_len = len(row)
     req.swa_valid_start, req.swa_branch_replay = start, False
@@ -256,10 +257,12 @@ def test_an_explicit_swa_branch_replay_on_an_unsupported_config_is_refused(monke
 needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
 
-def _host_tier_replay(kit):
-    """The earlier prompt with FULL on the host tier only (L2), and a request branching inside it at 5 pages,
-    admitted with its replay match and loaded back as the scheduler does. Returns (cache, allocator, req, match,
-    loaded, node)."""
+def _host_tier_replay(kit, *, evict_before_match=True, load_branch=True, tokens=None, key_cap=None):
+    """The earlier prompt backed up to the host tier, and a request branching inside it (by default at 5 pages),
+    admitted with its replay match and loaded back as the scheduler does. `evict_before_match`: the earlier prompt's
+    FULL is on the host tier only at the match (an L2-hit replay), else on the device. `load_branch=False`: the
+    load-back restores only the reused prefix, as when the branch node's load fails. `key_cap`: the match key's
+    length limit (the scheduler's max_prefix_len). Returns (cache, allocator, req, match, loaded, node)."""
     from unittest import mock
 
     from decoupled_engine.srt.mem_cache.unified_cache.tree_core_registry import _TREE_CORE_REGISTRY
@@ -279,21 +282,29 @@ def _host_tier_replay(kit):
     value = kit._alloc(allocator, len(EARLIER))
     _cache_prompt(allocator, cache, EARLIER, swa_from=KEPT_TAIL, value=value)
     kit._backup_tree(cache)
-    cache.evict(EvictParams(num_tokens=len(EARLIER)))  # FULL stays on the host tier only
+    if evict_before_match:
+        cache.evict(EvictParams(num_tokens=len(EARLIER)))  # FULL stays on the host tier only
 
     req = kit._make_req(req_to_token_pool)
-    tokens = array("q", EARLIER[: 5 * PAGE] + _pages(3, 100_000))
+    tokens = array("q", EARLIER[: 5 * PAGE] + _pages(3, 100_000) if tokens is None else tokens)
     req.origin_input_ids = req.full_untruncated_fill_ids = tokens
-    match = match_kv_cache(req, cache, tokens)
-    loaded, node = cache.init_load_back(
-        InitLoadBackParams(best_match_node=req.best_match_node, host_hit_length=req.host_hit_length, req=req)
-    )
-    if loaded:
-        assert cache.ready_to_load_host_cache() != -1
-        for ack in list(cache.cache_controller.ack_load_queue):
-            ack.finish_event.synchronize()
-        cache.loading_check()
-    kit._release_ongoing_load_back_locks(cache)
+    match = match_kv_cache(req, cache, tokens, max_prefix_len=key_cap)
+    if not load_branch:
+        req.swa_branch_node = None  # as when the branch node's load-back fails
+    loaded, node = 0, req.last_node
+    if req.needs_host_load_back():
+        loaded, node = cache.init_load_back(
+            InitLoadBackParams(best_match_node=req.best_match_node, host_hit_length=req.host_hit_length, req=req)
+        )
+        if cache.ongoing_load_back:
+            assert cache.ready_to_load_host_cache() != -1
+            for ack in list(cache.cache_controller.ack_load_queue):
+                ack.finish_event.synchronize()
+            cache.loading_check()
+        kit._release_ongoing_load_back_locks(cache)
+        # As the scheduler applies a load-back (PrefillAdder.add_one_req).
+        req.prefix_len += loaded
+        req.last_node = node
     return cache, allocator, req, match, loaded, node
 
 
@@ -314,9 +325,10 @@ def _host_tier_kit():
 
 
 @needs_cuda  # the HiCache controller
-def test_a_branch_whose_full_kv_is_on_the_host_tier_loads_full_up_to_the_replay_start():
-    """The branch's FULL KV is only on the host tier (L2): the replay is a host hit, and its load-back restores
-    FULL only, since the matched path holds no SWA on any tier."""
+def test_a_branch_whose_full_kv_is_on_the_host_tier_loads_full_down_to_the_branch():
+    """The branch's FULL KV is only on the host tier (L2): the replay is a host hit. Its load-back restores FULL
+    only, since the matched path holds no SWA on any tier, and down to the branch point: the request reuses it up
+    to the replay start and anchors at the branch point."""
     kit = _host_tier_kit()
     try:
         cache, _, req, match, loaded, node = _host_tier_replay(kit)
@@ -326,21 +338,85 @@ def test_a_branch_whose_full_kv_is_on_the_host_tier_loads_full_up_to_the_replay_
             f"tier up to {branch}"
         )
         assert req.swa_branch_replay
-        assert loaded == branch - REPLAY
-        assert len(cache.path_device_indices(node)) == branch - REPLAY
+        assert loaded == req.prefix_len == branch - REPLAY
+        assert len(cache.path_device_indices(node)) == branch
     finally:
         kit.doCleanups()
 
 
 @needs_cuda  # the HiCache controller
-def test_a_replay_leaves_a_host_only_branch_with_the_earlier_prompts_full_kv():
-    """[F', F) of the earlier prompt is still on the host tier only when the replay inserts: an insert through
-    that node would put the request's recomputed pages on it as its device FULL KV, so the request inserts
-    nothing past its reused prefix. Its own SWA window still slides with what it has computed."""
+@pytest.mark.parametrize("evicted", ["before the match", "before the insert"])
+def test_a_replay_caches_its_prompt_when_the_earlier_prompt_leaves_the_device(evicted):
+    """The replay's insert keeps the earlier prompt's FULL on [F', F) (F2), so that node must be on the device
+    then. An L2-hit replay restores it with its load-back (the earlier prompt evicted before the match); a
+    device-hit replay holds it with its lock (evicted before the insert). Either way the replay caches its whole
+    prompt, and the session's next turn hits it instead of replaying from F' again."""
     kit = _host_tier_kit()
     try:
-        cache, allocator, req, _, loaded, node = _host_tier_replay(kit)
-        req.prefix_len, req.last_node = loaded, node
+        cache, allocator, req, _, _, _ = _host_tier_replay(kit, evict_before_match=evicted == "before the match")
+        start, branch, computed = req.prefix_len, 5 * PAGE, len(req.full_untruncated_fill_ids)
+        own = kit._alloc(allocator, computed - start)
+        _prefill_replay(cache, req, own)
+        if evicted == "before the insert":
+            cache.evict(EvictParams(num_tokens=len(EARLIER)))
+        cache.checkpoint(req, up_to=computed)  # after the prefill: the window at the branch point
+        cache.checkpoint(req, up_to=computed)  # the release's insert of the rest
+        device_len, _, _ = cache.tree_core.match_full_device_prefix(
+            RadixKey(array("q", req.full_untruncated_fill_ids))
+        )
+        assert device_len == computed, (
+            f"the replay cached its prompt only up to {device_len} of {computed}: the earlier prompt's "
+            f"[{start}, {branch}) was on the host tier only at its insert"
+        )
+        nxt = _match(cache, list(req.full_untruncated_fill_ids) + _pages(1, 300_000))
+        assert nxt.device_prefix_len == computed and not nxt.swa_branch_replay, (
+            f"the next turn hits {nxt.device_prefix_len} (replay {nxt.swa_branch_replay}) of the {computed} cached"
+        )
+        # [F', F) is the earlier prompt's FULL, not the pages the replay recomputed.
+        path = cache.path_device_indices(nxt.last_device_node)
+        assert not torch.equal(path[start:branch].cpu(), own[: branch - start].cpu())
+    finally:
+        kit.doCleanups()
+
+
+@needs_cuda  # the HiCache controller
+def test_a_replay_of_a_prompt_ending_in_the_earlier_prompts_host_only_tail_caches_up_to_it():
+    """A prompt that ends inside the earlier prompt, a page past its branch point (the match key stops 128 tokens
+    short of the prompt, as the scheduler's decoder-replay cap does): the replay branches at 6 pages, and its insert
+    key reaches 7 pages, into the earlier prompt's tail, still on the host tier only. The insert stops there, not at
+    the reused prefix: it caches the window at the branch point, and the next turn hits it without a replay."""
+    kit = _host_tier_kit()
+    try:
+        tokens = EARLIER[: 7 * PAGE + 64]
+        cap = len(tokens) - 128
+        cache, allocator, req, match, _, _ = _host_tier_replay(kit, tokens=tokens, key_cap=cap)
+        start, branch = req.prefix_len, 6 * PAGE
+        assert (start, match.swa_branching_seqlen) == (branch - REPLAY, branch)
+        _prefill_replay(cache, req, kit._alloc(allocator, len(tokens) - start))
+        cache.checkpoint(req, up_to=len(tokens))  # after the prefill: the window at the branch point
+        cache.checkpoint(req, up_to=len(tokens))  # the release's insert
+        nxt = _match(cache, tokens[:cap])
+        assert nxt.device_prefix_len == branch and not nxt.swa_branch_replay, (
+            f"the next turn hits {nxt.device_prefix_len} (replay {nxt.swa_branch_replay}): the replay's insert "
+            f"stopped at {start}, short of the branch point {branch}"
+        )
+        # The earlier prompt's tail stays its own, on the host tier.
+        device_len, _, _ = cache.tree_core.match_full_device_prefix(RadixKey(array("q", EARLIER)))
+        assert device_len == branch
+        assert cache.tree_core.match_full_prefix_len(RadixKey(array("q", EARLIER))) == len(EARLIER)
+    finally:
+        kit.doCleanups()
+
+
+@needs_cuda  # the HiCache controller
+def test_a_replay_whose_branch_node_was_not_restored_leaves_it_with_the_earlier_prompts_full_kv():
+    """The fallback, when the load-back could not restore the branch node (here: not asked to): [F', F) of the
+    earlier prompt is still on the host tier only at the replay's insert, which would put the request's recomputed
+    pages on that node as its device FULL KV. So the request inserts nothing past its reused prefix, and its own SWA
+    window still slides with what it has computed."""
+    kit = _host_tier_kit()
+    try:
+        cache, allocator, req, _, loaded, _ = _host_tier_replay(kit, load_branch=False)
         computed = len(req.full_untruncated_fill_ids)
         _prefill_replay(cache, req, kit._alloc(allocator, computed - loaded))
         cache.checkpoint(req, up_to=computed)  # a chunk-boundary insert of the whole prompt
