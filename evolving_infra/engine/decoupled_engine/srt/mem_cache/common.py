@@ -312,6 +312,7 @@ def match_kv_cache(
     req.swa_branching_seqlen = match_result.swa_branching_seqlen
     # The request's first extend sets swa_valid_start (prepare_for_extend).
     req.swa_branch_replay = match_result.swa_branch_replay
+    req.swa_branch_node = match_result.swa_branch_node
     req.swa_valid_start = 0
     # A probe match keeps what it did not report; a new round resets both.
     if match_result.mamba_branching_seqlen is not None:

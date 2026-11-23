@@ -2377,9 +2377,11 @@ class UnifiedRadixCache(BasePrefixCache):
         (R = _swa_branch_replay_len) instead of at the window: a FULL-only match
         of that prefix, on device or host. The request recomputes the rest from
         an empty window (Req.swa_valid_start), and its insert at F caches its
-        window there on the tree's own FULL (InsertParams.swa_replay_start). A
-        match that ends at a reusable window, or within R of the branch point,
-        is unchanged.
+        window there on the tree's own FULL (InsertParams.swa_replay_start),
+        which the request holds on the device until then: it anchors on the
+        node ending at F (loaded back with the prefix when host-only). A match
+        that ends at a reusable window, or within R of the branch point, is
+        unchanged.
 
         Adapted from DeepInfer doc/inference_deployment_qa.md (the hit backs off
         one recomputation window when the SWA cache misses) and
@@ -2415,8 +2417,24 @@ class UnifiedRadixCache(BasePrefixCache):
         self._apply_cache_actions(replay.cache_actions)
         if replay.device_prefix_len + replay.host_hit_length <= reused:
             return params, result
+        # The request reuses [0, F') but anchors on the node ending at F: the
+        # first walk's last node, whose id the replay walk's split at F' leaves
+        # on [F', F). Its lock then holds the earlier prompt's FULL there on the
+        # device until its insert, which keeps that FULL and adopts only the
+        # request's window (SWAComponent, keep_full). A node on the host tier
+        # only is restored with the reused prefix (init_load_back).
+        anchor = {}
+        branch_node = result.last_visited_node_id
+        if (
+            branch_node is not None
+            and replay.device_prefix_len + replay.host_hit_length == start
+        ):
+            if self.tree_core.is_full_device_evicted(branch_node):
+                anchor = dict(swa_branch_node=branch_node)
+            elif replay.host_hit_length == 0:
+                anchor = dict(last_device_node=branch_node, best_match_node=branch_node)
         return replay_params, replay._replace(
-            swa_branching_seqlen=branch, swa_branch_replay=True
+            swa_branching_seqlen=branch, swa_branch_replay=True, **anchor
         )
 
     def _finalize_match_result(
@@ -6526,6 +6544,25 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.linker is not None and self.linker.has_hit(req.rid):
             return self.linker.load_back(req)
         last_best_match_device_node_id = req.last_node
+
+        branch_node_id = getattr(req, "swa_branch_node", None)
+        if branch_node_id is not None:
+            # SWA branch replay: restore FULL down to the branch point, one node
+            # past the reused prefix, and anchor the request there; its lock
+            # holds that node on the device until the request's insert. The
+            # count stays the reused prefix's. If this load fails, the plain
+            # load below restores the reused prefix only.
+            req.swa_branch_node = None
+            if self.load_back(
+                branch_node_id,
+                mem_quota,
+                req=req,
+                active_components=params.active_components,
+            ):
+                new_indices = self.tree_core.collect_full_device_indices(
+                    best_match_node_id, last_best_match_device_node_id
+                )
+                return len(new_indices), branch_node_id
 
         if (
             self.tree_core.is_full_device_evicted(best_match_node_id)
