@@ -293,6 +293,45 @@ def test_a_decode_worker_over_several_hosts_runs_one_engine_per_host(stack, tmp_
         stack(["--config", str(tmp_path / "plain.yaml")], hosts=tuple("abcde"))
 
 
+def test_a_worker_over_several_hosts_takes_its_requests_on_remote_frontends(stack, tmp_path):
+    base = ("model: /m\npage_size: 256\ngpus_per_worker: 4\ndp_attention: true\nprefill_workers: 2\n"
+            "roles:\n  decode: {hosts_per_worker: 3, engine_args: [--ep-size=12, --tokenizer-worker-num=2],\n"
+            "           remote_frontends: {hosts: [1], workers: 5, port: 30500}}\n")
+    (tmp_path / "r.yaml").write_text(base)
+    s = stack(["--config", str(tmp_path / "r.yaml")], hosts=tuple("abcde"), rank=1)
+    d = s.workers[-1]
+    assert s.remote == [(d, 1, 30500, 5)]
+    # Every engine of the worker takes remote tokenizer workers (its first host's router binds for them).
+    assert s.engine_env(d)["SGLANG_REMOTE_FRONTENDS"] == "1"
+    assert "SGLANG_REMOTE_FRONTENDS" not in s.engine_env(s.workers[0])
+    # The frontend on host 1 runs the worker's first-host engine arguments with its own port and workers.
+    argv = s.remote_frontend_argv(d, {}, 30500, 5)
+    flag = lambda name: argv[argv.index(name) + 1]  # noqa: E731
+    assert argv[2] == "decoupled_engine.launch_remote_frontend"
+    assert (flag("--port"), flag("--tokenizer-worker-num")) == ("30500", "5")
+    assert (flag("--node-rank"), flag("--dist-init-addr")) == ("0", "10.0.0.3:30233")
+    assert "--ep-size=12" in argv and not any(a.startswith("--tokenizer-worker-num=") for a in argv)
+    # The router sends the worker's requests to its remote frontends (decode legs, in turn), not to its first host.
+    workers = s.router_worker_args([])
+    regs = [workers[i + 1] for i, a in enumerate(workers) if a == "--symmetric-pd-worker"]
+    assert regs == ["http://10.0.0.1:30000,8998,1,0", "http://10.0.0.2:30000,8998,1,0",
+                    "http://10.0.0.2:30500,8998,0,1"]
+    assert workers[-2:] == ["--symmetric-pd-d-select", "round-robin"]
+    assert "--symmetric-pd-d-select" not in s.router_worker_args(["--symmetric-pd-d-select=score"])
+    # Without the section nothing changes.
+    (tmp_path / "plain.yaml").write_text(base.replace(",\n           remote_frontends: {hosts: [1], workers: 5, port: 30500}", ""))
+    plain = stack(["--config", str(tmp_path / "plain.yaml")], hosts=tuple("abcde"))
+    assert plain.remote == [] and "SGLANG_REMOTE_FRONTENDS" not in plain.engine_env(plain.workers[-1])
+    assert "--symmetric-pd-d-select" not in plain.router_worker_args([])
+    # Only other hosts of the stack, on a port none of their workers binds.
+    for bad in ("hosts: [3]", "hosts: [7]", "port: 30000", "workers: 1"):
+        key = bad.split(":")[0]
+        good = {"hosts": "hosts: [1]", "port": "port: 30500", "workers": "workers: 5"}[key]
+        (tmp_path / "bad.yaml").write_text(base.replace(good, bad))
+        with pytest.raises(SystemExit):
+            stack(["--config", str(tmp_path / "bad.yaml")], hosts=tuple("abcde"))
+
+
 def test_v41_6p1d_config_is_one_ep24_decode_worker_over_six_nodes(stack):
     s = stack(["--config", "examples/gb300/v41-flash-6p1d-ep24.yaml"], hosts=tuple("abcdefghijkl"))
     assert [(w.role, w.gpus, w.nodes) for w in s.workers] == [("prefill", 4, 1)] * 6 + [("decode", 24, 6)]
@@ -307,10 +346,11 @@ def test_v41_6p1d_config_is_one_ep24_decode_worker_over_six_nodes(stack):
     assert "--max-running-requests=3072" in d and "--chunked-prefill-size=393216" in d
     assert "--cuda-graph-backend-prefill=breakable" in p and "--cuda-graph-backend-prefill=breakable" not in d
     assert d[d.index("--nnodes") + 1] == "6" and "--enable-request-time-stats-logging" in d
-    # The base's decode role sets 4 tokenizer workers, for a one-host decode worker. This worker spans 6 hosts and sets
-    # one per DP rank; the launcher still adds one detokenizer worker per host.
-    assert "--tokenizer-worker-num=24" in d and not any(a.startswith("--tokenizer-worker-num") for a in p)
-    assert not any(a.startswith("--tokenizer-worker-num=12") for a in d)
+    # The base's decode role sets 4 tokenizer workers, for a one-host decode worker. This worker spans 6 hosts; its
+    # 25 serving tokenizer workers run on the 5 prefill hosts without the router (remote frontends), and its first
+    # host keeps 2 for health checks. The launcher still adds one detokenizer worker per host.
+    assert "--tokenizer-worker-num=2" in d and not any(a.startswith("--tokenizer-worker-num") for a in p)
+    assert s.remote == [(s.workers[-1], h, 30500, 5) for h in range(1, 6)]
     assert d[d.index("--detokenizer-worker-num") + 1] == "6"
     with pytest.raises(SystemExit):
         stack(["--config", "examples/gb300/v41-flash-6p1d-ep24.yaml", "--planner"])

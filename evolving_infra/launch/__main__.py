@@ -82,14 +82,17 @@ def config(args) -> dict:
     if unknown:
         sys.exit(f"roles: only prefill and decode, not {', '.join(sorted(unknown))}")
     for name, role in roles.items():
-        unknown = set(role or {}) - {"engine_args", "engine_env", "hosts_per_worker"}
+        unknown = set(role or {}) - {"engine_args", "engine_env", "hosts_per_worker", "remote_frontends"}
         if unknown:
-            sys.exit(f"roles.{name}: engine_args, engine_env and hosts_per_worker only, not {', '.join(sorted(unknown))}")
+            sys.exit(f"roles.{name}: engine_args, engine_env, hosts_per_worker and remote_frontends only, "
+                     f"not {', '.join(sorted(unknown))}")
         hosts = (role or {}).get("hosts_per_worker", 1)
         if not isinstance(hosts, int) or hosts < 1:
             sys.exit(f"roles.{name}.hosts_per_worker: a whole number of hosts, not {hosts!r}")
         if hosts > 1 and not cfg.get("dp_attention"):
             sys.exit(f"roles.{name}.hosts_per_worker: a worker over several hosts needs dp_attention")
+        if (role or {}).get("remote_frontends") and hosts < 2:
+            sys.exit(f"roles.{name}.remote_frontends: only for a worker over several hosts")
         if role and role.get("engine_args"):
             role["engine_args"] = absolute(role["engine_args"])
     if roles and args.planner:

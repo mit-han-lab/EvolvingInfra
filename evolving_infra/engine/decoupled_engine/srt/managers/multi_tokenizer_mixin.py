@@ -646,12 +646,26 @@ class MultiTokenizerRouter:
         self.receive_from_worker = get_zmq_socket(
             context, zmq.PULL, port_args.tokenizer_worker_ipc_name, True
         )
+        # Tokenizer workers on other hosts (SGLANG_REMOTE_FRONTENDS) reach the
+        # router over TCP; they register, pause and send requests the same way.
+        self.receive_from_remote_workers = None
+        if port_args.tokenizer_worker_tcp_name:
+            self.receive_from_remote_workers = get_zmq_socket(
+                context, zmq.PULL, port_args.tokenizer_worker_tcp_name, True
+            )
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
         self._thread.start()
         self._task = asyncio.run_coroutine_threadsafe(
             self.router_worker_obj(), self._loop
         )
+        if self.receive_from_remote_workers is not None:
+            self._remote_task = asyncio.run_coroutine_threadsafe(
+                print_exception_wrapper(
+                    lambda: self.router_worker_obj(self.receive_from_remote_workers)
+                ),
+                self._loop,
+            )
         self._handle_task = asyncio.run_coroutine_threadsafe(
             print_exception_wrapper(self.handle_loop), self._loop
         )
@@ -695,10 +709,13 @@ class MultiTokenizerRouter:
         # Drain anything already queued before the fd was registered.
         self.load_snapshot_reader.poll()
 
-    async def router_worker_obj(self):
-        """Forward path: workers → scheduler, with pause/continue broadcast."""
+    async def router_worker_obj(self, receive_socket=None):
+        """Forward path: workers → scheduler, with pause/continue broadcast.
+        ``receive_socket``: the local workers' socket by default, or the remote
+        workers' TCP socket."""
+        receive_socket = receive_socket or self.receive_from_worker
         while True:
-            recv_obj = await async_sock_recv(self.receive_from_worker)
+            recv_obj = await async_sock_recv(receive_socket)
 
             if isinstance(recv_obj, TokenizerWorkerRegistrationReq):
                 if recv_obj.worker_ipc_name not in self.all_worker_ipcs:

@@ -264,10 +264,20 @@ async def init_multi_tokenizer() -> ServerArgs:
         "API key is not supported in multi-tokenizer mode"
     )
 
-    # Create a new ipc name for the current process
-    port_args.tokenizer_ipc_name = (
-        f"ipc://{tempfile.NamedTemporaryFile(delete=False).name}"
-    )
+    # Create a new ipc name for the current process. A remote frontend's worker
+    # (entrypoints/remote_frontend.py) takes a TCP socket on its own host
+    # instead: node 0's detokenizers push its outputs there.
+    remote_ip = envs.SGLANG_REMOTE_FRONTEND_IP.get()
+    if remote_ip:
+        from decoupled_engine.srt.entrypoints.remote_frontend import (
+            worker_output_endpoint,
+        )
+
+        port_args.tokenizer_ipc_name = worker_output_endpoint(remote_ip)
+    else:
+        port_args.tokenizer_ipc_name = (
+            f"ipc://{tempfile.NamedTemporaryFile(delete=False).name}"
+        )
     logger.info(
         f"Start multi-tokenizer worker process {os.getpid()}, "
         f"ipc_name={port_args.tokenizer_ipc_name}"

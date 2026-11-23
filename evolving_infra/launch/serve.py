@@ -68,6 +68,7 @@ class Stack:
         # The workers with an engine process on this host: node rank - w.host of each.
         self.mine = [w for w in self.workers if w.host <= rank < w.host + w.nodes]
         self.head = self.ips[0]
+        self.remote = self.remote_frontends()
         self.planner = cfg.get("planner")  # None: off; a dict of planner arguments: on
         self.eagle = "--speculative-algorithm=EAGLE" in " ".join(cfg.get("engine_args", [])).replace("algorithm ", "algorithm=")
         # KV session retention needs a FULL-only cache tree; the engine preset decides the same way per
@@ -79,6 +80,42 @@ class Stack:
         if self.gateway is not None and not isinstance(self.gateway, dict):
             raise SystemExit("gateway: give a mapping, e.g. {host: 0.0.0.0}")
         self.procs = []
+
+    def remote_frontends(self) -> list:
+        """(worker, host, port, tokenizer workers) of every remote frontend.
+
+        A worker over several hosts serves its frontend from its first host: the HTTP server, the
+        tokenizer workers, the detokenizers and the DP controller. The tokenizer workers carry most
+        of its CPU and memory, on a host whose ranks every expert-parallel step waits for.
+        ``roles.<role>.remote_frontends: {hosts: [...], workers: K, port: P}`` runs K more tokenizer
+        workers on each listed host (by index; not the worker's own hosts), serving on port P there,
+        for that role's worker. The router then sends the worker's requests to those hosts in turn;
+        the worker's first host keeps its DP controller and detokenizers (its own tokenizer workers
+        answer only health checks)."""
+        out = []
+        for role, spec in self.roles.items():
+            spec = (spec or {}).get("remote_frontends")
+            if not spec:
+                continue
+            ws = [w for w in self.workers if w.role == role]
+            if len(ws) != 1 or ws[0].nodes < 2:
+                raise SystemExit(f"roles.{role}.remote_frontends needs exactly one {role} worker over several hosts")
+            w = ws[0]
+            hosts = [int(h) for h in spec.get("hosts") or []]
+            workers_per_host, port = int(spec.get("workers") or 0), int(spec.get("port") or 30500)
+            if not hosts or workers_per_host < 2:
+                raise SystemExit(f"roles.{role}.remote_frontends: give hosts and workers >= 2 per host")
+            for h in hosts:
+                if not 0 <= h < len(self.ips) or w.host <= h < w.host + w.nodes:
+                    raise SystemExit(f"roles.{role}.remote_frontends: host {h} is not another host of the stack")
+                taken = {p for v in self.workers if v.host <= h < v.host + v.nodes for p in v.ports(h - v.host)}
+                if port in taken:
+                    raise SystemExit(f"roles.{role}.remote_frontends: port {port} is a worker's port on host {h}")
+                out.append((w, h, port, workers_per_host))
+        return out
+
+    def remote_url(self, h: int, port: int) -> str:
+        return f"http://{self.ips[h]}:{port}"
 
     # ------------------------------------------------------------------------------------------ processes
     def start(self, name, argv, env=None):
@@ -159,9 +196,21 @@ class Stack:
         return argv + extra
 
     def engine_env(self, w) -> dict:
-        """The variables of every engine, then those of the worker's starting role."""
+        """The variables of every engine, then those of the worker's starting role. A worker with
+        remote frontends also takes their tokenizer workers on its first host (over TCP)."""
         role = self.roles.get(w.role) or {}
-        return {k: str(v) for k, v in {**(self.cfg.get("engine_env") or {}), **(role.get("engine_env") or {})}.items()}
+        env = {k: str(v) for k, v in {**(self.cfg.get("engine_env") or {}), **(role.get("engine_env") or {})}.items()}
+        if any(v is w for v, *_ in self.remote):
+            env["SGLANG_REMOTE_FRONTENDS"] = "1"
+        return env
+
+    def remote_frontend_argv(self, w, nics, port: int, workers_per_host: int) -> list:
+        """The command of a remote frontend of ``w``: the worker's engine arguments (its first
+        host's, for the same endpoints), with this host's port and tokenizer workers."""
+        argv = self.engine_argv(w, nics, 0)
+        argv[argv.index("decoupled_engine.launch_server")] = "decoupled_engine.launch_remote_frontend"
+        head, tail = argv[:3], argv[3:]
+        return head + merge_args(tail, ["--port", str(port), "--tokenizer-worker-num", str(workers_per_host)])
 
     def kv_instances(self) -> list:
         """One KV-directory instance per worker and DP rank: (instance id, worker, rank, bridge index).
@@ -171,13 +220,14 @@ class Stack:
 
     def check_ports(self):
         busy = []
-        for w in self.mine:
-            for port in w.ports(self.rank - w.host):
-                with socket.socket() as sock:
-                    try:
-                        sock.bind(("0.0.0.0", port))
-                    except OSError:
-                        busy.append(f"{port} ({w.name})")
+        mine = [(port, w.name) for w in self.mine for port in w.ports(self.rank - w.host)]
+        mine += [(port, f"remote frontend of {w.name}") for w, h, port, _ in self.remote if h == self.rank]
+        for port, owner in mine:
+            with socket.socket() as sock:
+                try:
+                    sock.bind(("0.0.0.0", port))
+                except OSError:
+                    busy.append(f"{port} ({owner})")
         if busy:
             raise RuntimeError("ports already in use on this host: " + ", ".join(busy))
 
@@ -191,6 +241,12 @@ class Stack:
         for w in self.mine:
             self.start(f"engine-{w.name}", self.engine_argv(w, nics, self.rank - w.host),
                        {**env, **self.engine_env(w)})
+        for w, h, port, workers_per_host in self.remote:
+            if h == self.rank:
+                # It waits for the worker's first host to serve, then registers with its router.
+                self.start(f"frontend-{w.name}", self.remote_frontend_argv(w, nics, port, workers_per_host),
+                           {**env, **self.engine_env(w), "SGLANG_REMOTE_FRONTEND_OF": w.url,
+                            "SGLANG_REMOTE_FRONTEND_IP": self.ips[self.rank]})
         if self.planner is not None:
             (self.dir / "traces").mkdir(exist_ok=True)
             self.start("trace-server", [sys.executable, "-m", "evolving_infra.planner", "serve-traces",
@@ -246,9 +302,8 @@ class Stack:
                 "--kv-indexer-url", query,
                 "--kv-worker-map", json.dumps([{"id": iid, "url": w.url, "servicer": f"{w.rank_ip(r)}:{w.servicer_port}"}
                                                for iid, w, r, _ in self.kv_instances()])]
-        for w in ws:
-            p = int(w.role == "prefill")
-            argv += ["--symmetric-pd-worker", f"{w.url},{w.bootstrap_port},{p},{1 - p}"]
+        router_args = list(cfg.get("router_args", []))
+        argv += self.router_worker_args(router_args)
         if not self.retention:
             argv.append("--symmetric-pd-no-kv-session-retention")
         env = {"EVOLVING_INFRA_PREPARED_CONFIG": prepared}
@@ -258,13 +313,27 @@ class Stack:
             token.chmod(0o600)
             argv.append("--symmetric-pd-external-role-control")
             env["EVOLVING_INFRA_ROLE_CONTROL_TOKEN_FILE"] = str(token)
-        self.start("router", argv + list(cfg.get("router_args", [])), env)
+        self.start("router", argv + router_args, env)
         self.wait("router", f"http://127.0.0.1:{ROUTER_PORT}/readyz", 600)
         if self.gateway is not None:
             self.start("gateway", self.gateway_argv())
             self.wait("gateway", f"{self.gateway_url(local=True)}/gateway/stats", 60)
         if self.planner is not None:
             self.start_planner(token)
+
+    def router_worker_args(self, router_args: list) -> list:
+        """The router's ``--symmetric-pd-worker`` of every worker. A worker with remote frontends
+        takes its requests there, not on its first host: they serve its decode legs, in turn (one
+        engine behind several URLs), unless the config chooses the D-leg otherwise."""
+        argv = []
+        for w in self.workers:
+            p = int(w.role == "prefill")
+            fronts = [self.remote_url(h, port) for v, h, port, _ in self.remote if v is w]
+            for url, (can_p, can_d) in [(u, (0, 1)) for u in fronts] or [(w.url, (p, 1 - p))]:
+                argv += ["--symmetric-pd-worker", f"{url},{w.bootstrap_port},{can_p},{can_d}"]
+        if self.remote and not any(a.split("=", 1)[0] == "--symmetric-pd-d-select" for a in router_args):
+            argv += ["--symmetric-pd-d-select", "round-robin"]
+        return argv
 
     def gateway_argv(self) -> list:
         return ([sys.executable, "-m", "evolving_infra.router.gateway", "--router-url",
@@ -299,6 +368,8 @@ class Stack:
             if self.rank == 0:
                 for w in self.workers:
                     self.wait(f"engine {w.name}", f"{w.url}/health", 3600)
+                for w, h, port, _ in self.remote:
+                    self.wait(f"remote frontend of {w.name} on host {h}", f"{self.remote_url(h, port)}/health", 900)
                 self.start_services()
                 print(f"ready: http://{self.head}:{ROUTER_PORT}/v1 ({len(self.workers)} workers, "
                       f"{sum(w.role == 'prefill' for w in self.workers)}P"

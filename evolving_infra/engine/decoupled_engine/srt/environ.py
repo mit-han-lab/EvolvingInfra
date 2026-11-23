@@ -2798,6 +2798,16 @@ class Envs:
     SGLANG_PATCH_TOKENIZER = EnvBool(True)
     # Group replies by tokenizer worker; disable for per-request delivery.
     SGLANG_BATCH_TOKENIZER_OUTPUTS = EnvBool(True)
+    # Remote frontends: tokenizer workers of an engine over several hosts that
+    # run on other hosts (entrypoints/remote_frontend.py). With it, node 0's
+    # MultiTokenizerRouter also takes workers over TCP
+    # (PortArgs.tokenizer_worker_tcp_name), so the frontend's CPU and memory
+    # need not share the GPU host whose ranks every EP step waits for.
+    SGLANG_REMOTE_FRONTENDS = EnvBool(False)
+    # In a remote frontend: node 0's HTTP URL (its /server_info and /v1/loads),
+    # and the IP its tokenizer workers bind their output sockets on.
+    SGLANG_REMOTE_FRONTEND_OF = EnvStr("")
+    SGLANG_REMOTE_FRONTEND_IP = EnvStr("")
     # Encode long rendered chat prompts as chunks on the tokenizers thread pool.
     SGLANG_PARALLEL_PROMPT_ENCODE = EnvBool(True)
     # Shorter prompts use the single-call encode; below this the gain is eaten

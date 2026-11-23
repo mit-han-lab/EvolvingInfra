@@ -1203,6 +1203,11 @@ class PortArgs:
     # derive the /dev/shm path for load snapshots.
     instance_id: str = ""
 
+    # zmq address of node 0's MultiTokenizerRouter for tokenizer workers on
+    # other hosts (SGLANG_REMOTE_FRONTENDS, dp-attention TCP mode only); empty
+    # when off.
+    tokenizer_worker_tcp_name: str = ""
+
     @staticmethod
     def init_new(
         server_args: ServerArgs,
@@ -1274,7 +1279,17 @@ class PortArgs:
             # every init_new call agrees, decrementing below dist_init_port on
             # overflow.
             is_rust_server = envs.SGLANG_RUST_SERVER.get()
+            # A remote frontend (entrypoints/remote_frontend.py) runs on another
+            # host: it derives the same endpoints but binds none of them, so the
+            # availability checks below (of this host's ports) do not apply.
+            in_remote_frontend = bool(envs.SGLANG_REMOTE_FRONTEND_OF.get())
+            remote_frontends = (
+                (envs.SGLANG_REMOTE_FRONTENDS.get() or in_remote_frontend)
+                and server_args.tokenizer_worker_num > 1
+                and not is_rust_server
+            )
             NUM_DERIVED_PORTS = 6 if not is_rust_server else 6 + num_dp_ranks_of(cfg)
+            NUM_DERIVED_PORTS += 1 if remote_frontends else 0
             if ep_scale_joiner_of(resolving_view(server_args)):
                 port_base = server_args.port + ZMQ_TCP_PORT_DELTA
                 if port_base + NUM_DERIVED_PORTS > 65535:
@@ -1288,6 +1303,9 @@ class PortArgs:
             rpc_port = port_base + 2
             metrics_port = port_base + 3
             load_collector_port = port_base + 5
+            # port_base + 6: remote tokenizer workers (the Rust server's per-rank
+            # slots, which would take it, never run with a Python frontend).
+            tokenizer_worker_tcp_port = port_base + 6
             if dp_rank is None:
                 # TokenizerManager to DataParallelController
                 scheduler_input_port = port_base + 4
@@ -1308,7 +1326,7 @@ class PortArgs:
                 envs.SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE.get()
             )
             try:
-                if dp_rank is None:
+                if dp_rank is None and not in_remote_frontend:
                     if not (is_joiner or dist_init_overridden):
                         wait_port_available(dist_init_port, "dist_init_port")
                     wait_port_available(port_base, "port_base")
@@ -1319,9 +1337,13 @@ class PortArgs:
                     wait_port_available(metrics_port, "metrics_port")
                     if server_args.nnodes > 1:
                         wait_port_available(load_collector_port, "load_collector_port")
+                    if remote_frontends:
+                        wait_port_available(
+                            tokenizer_worker_tcp_port, "tokenizer_worker_tcp_port"
+                        )
                 # Check scheduler_input_port only for dp.
                 # Skip check when using worker_ports since the port is already bound by our ZMQ socket
-                if dp_rank is None or worker_ports is None:
+                if not in_remote_frontend and (dp_rank is None or worker_ports is None):
                     wait_port_available(scheduler_input_port, "scheduler_input_port")
             except ValueError:
                 logger.exception(
@@ -1346,4 +1368,9 @@ class PortArgs:
                     dist_init_host, load_collector_port
                 ).to_tcp(),
                 instance_id=instance_id,
+                tokenizer_worker_tcp_name=(
+                    NetworkAddress(dist_init_host, tokenizer_worker_tcp_port).to_tcp()
+                    if remote_frontends
+                    else ""
+                ),
             )
