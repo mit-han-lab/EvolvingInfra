@@ -397,6 +397,12 @@ class DSparkAttention(MqaAttentionBase):
     def accepts_mxfp8_swizzled_input():
         return False
 
+    @staticmethod
+    def accepts_deepgemm_mxfp8_input():
+        # A fused mHC seam (SGLANG_OPT_DSV41_DSPARK_MHC_FUSIONS) hands the draft's
+        # attention a bf16 input; its projections quantize it themselves.
+        return False
+
 
 def _resolve_dspark_pool() -> DeepSeekV4TokenToKVPool:
     pool = get_token_to_kv_pool()
@@ -609,7 +615,10 @@ class DSparkV4StageMixin:
             prefix=prefix,
             is_nextn=True,
             boundary_pre_from_prev=config.hc_pre_from_prev_sublayer,
-            boundary_mhc_fusions=False,
+            # One mega mHC per seam between sub-layers, as the target's layers
+            # (SGLANG_OPT_DSV41_DSPARK_MHC_FUSIONS); else each seam runs its
+            # post, pre and norm as separate kernels.
+            boundary_mhc_fusions=envs.SGLANG_OPT_DSV41_DSPARK_MHC_FUSIONS.get(),
             alt_streams=alt_streams,
             hc_stats_stream=hc_stats_stream,
             moe_routed_quant_stream=moe_routed_quant_stream,
@@ -679,7 +688,9 @@ class DSparkV4CudaStage(DSparkV4StageMixin, DeepseekV4CudaDecoderLayer):
             None,
             forward_batch,
             None,
-            allow_cross_layer_fusion=False,
+            # With the stages' seams fused, the last sub-layer's post also folds
+            # in the next stage's pre.
+            allow_cross_layer_fusion=self.boundary_mhc_fusions,
         )
 
 

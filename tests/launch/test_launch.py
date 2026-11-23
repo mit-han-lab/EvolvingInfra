@@ -308,6 +308,7 @@ def test_v41_6p6d_config_is_a_static_dp4_split(stack):
     assert s.cfg["engine_env"]["SGLANG_OPT_DSV41_BLOCKWISE_REJECTION"] == 1
     assert s.cfg["engine_env"]["SGLANG_OPT_DSV41_MERGE_INDEX_Q"] == 1
     assert s.cfg["engine_env"]["SGLANG_OPT_DSV41_MERGE_INDEX_WEIGHTS"] == 1
+    assert s.cfg["engine_env"]["SGLANG_OPT_DSV41_DSPARK_MHC_FUSIONS"] == 1
     assert "--pd-late-decode=off" in s.cfg["router_args"]
     p, d = (s.engine_argv(w, {}) for w in s.workers)
     assert "--ep-num-redundant-experts=16" in p and "--eplb-rebalance-num-iterations=1000" in p
