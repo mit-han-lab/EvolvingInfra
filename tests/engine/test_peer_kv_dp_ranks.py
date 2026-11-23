@@ -1,11 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The evolving-infra Authors
 # SPDX-License-Identifier: MIT
-"""Peer KV servicer addressing per (worker, DP rank): the port each rank binds, the
-port that names a DP rank in hints and publications, and the port a reader dials.
+"""Peer KV pulls per (worker, DP rank): the port each rank binds, the port that names
+a DP rank in hints and publications, the port a reader dials; under DP attention a
+reader takes only a pull of the FULL KV; a failed sidecar read releases its lease.
 Needs the engine (decoupled_engine), torch and zmq."""
+import types
+
 import pytest
 
-pytest.importorskip("torch")
+torch = pytest.importorskip("torch")
 pytest.importorskip("zmq")
 pytest.importorskip("decoupled_engine")
 
@@ -13,9 +16,14 @@ from decoupled_engine.srt.mem_cache.peer_kv_servicer import (  # noqa: E402
     servicer_bind_port,
     servicer_group_port,
 )
+from decoupled_engine.srt.mem_cache.hicache_storage import PoolName, PoolTransfer  # noqa: E402
 from decoupled_engine.srt.mem_cache.storage.peer_kv.peer_kv_backend import PeerKVBackend  # noqa: E402
+from decoupled_engine.srt.mem_cache.unified_cache.components import ComponentType  # noqa: E402
+from decoupled_engine.srt.mem_cache.unified_radix_cache import UnifiedRadixCache  # noqa: E402
 
 BASE = 18100
+FULL, SWA, MAMBA = ComponentType.FULL, ComponentType.SWA, ComponentType.MAMBA
+HINT = {"source_worker_id": "http://p0:30000", "source_servicer_addr": "p0:18100", "expected_hit_tokens": 4096}
 
 
 def reader(attn_tp_rank):
@@ -53,3 +61,69 @@ def test_attention_tp_inside_a_dp_rank_reads_shard_to_shard():
     # Plain TP: the group is the worker's base port.
     assert servicer_group_port(BASE, tp_rank=3, attn_tp_rank=3) == BASE
     assert reader(1)._target_addr({"source_servicer_addr": "h:bad"}) is None
+
+
+class _Controller:
+    """A cache controller that a dropped hint must not reach: any use but its backend fails."""
+
+    def __init__(self):
+        self.storage_backend = type("Backend", (), {"requires_kv_pull_hint": True})()
+
+    def __getattr__(self, name):
+        raise AssertionError(f"the prefetch reached the cache controller ({name})")
+
+
+def tree(components, replay=False, attn_dp_size=4):
+    # A radix cache with only what the pull gate reads (and a peer KV backend).
+    t = object.__new__(UnifiedRadixCache)
+    t.tree_core = types.SimpleNamespace(enable_storage=True)
+    t.tree_components = tuple(components)
+    t.swa_branch_replay = replay
+    t.attn_dp_size = attn_dp_size
+    t.cache_controller = _Controller()
+    return t
+
+
+@pytest.mark.parametrize(
+    "components, replay, attn_dp_size, takes",
+    [
+        ((FULL,), False, 4, True),  # FULL-only tree under DP attention
+        ((FULL, SWA), True, 4, True),  # V4.1 with SWA branch replay: FULL-only pull
+        ((FULL, SWA), False, 4, False),  # replay off: the pull would read SWA
+        ((FULL, MAMBA), False, 4, False),  # a mamba tree under DP attention
+        ((FULL, SWA), False, 1, True),  # no DP attention: every tree pulls
+    ],
+)
+def test_a_dp_attention_reader_takes_only_a_pull_of_the_full_kv(components, replay, attn_dp_size, takes):
+    assert tree(components, replay, attn_dp_size).peer_pull_reads_full_only() is takes
+
+
+def test_a_hint_on_a_hybrid_tree_without_branch_replay_issues_no_lookup():
+    # DP attention, FULL + SWA, no replay: the hint is dropped before any lookup,
+    # so no owner leases pages for it and the request computes its prefix.
+    t = tree((FULL, SWA), replay=False)
+    assert t.prefetch_from_storage(object(), 0, list(range(4096)), kv_pull_hint=dict(HINT)) is None
+
+
+class _Lease:
+    lease_id, req_id = "lease-1", "rid-1"
+
+    def is_complete(self):
+        return False
+
+
+def test_a_sidecar_read_that_raises_releases_the_lease_at_once():
+    # The read of an SWA sidecar raised (no host staging): the owner's lease is
+    # released as failed, not left to its TTL.
+    backend = object.__new__(PeerKVBackend)
+    lease, released = _Lease(), []
+    backend._match_lease_pages = lambda keys, req_id, attempt_id: (lease, [0])
+    backend._release = lambda held, complete=False: released.append((held, complete))
+    backend._trace = lambda **fields: None
+    pool = type(
+        "Pool", (), {"kv_buffer": torch.zeros(1), "get_page_buffer_meta": lambda self, idx: idx.reshape(-1)}
+    )()
+    backend.registered_pools = {PoolName.SWA: pool}
+    with pytest.raises(AttributeError):
+        backend.batch_get_v2([PoolTransfer(name=PoolName.SWA, keys=["h1"], host_indices=None)])
+    assert released == [(lease, False)]
