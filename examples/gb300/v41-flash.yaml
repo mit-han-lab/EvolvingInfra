@@ -99,7 +99,9 @@ router_args:
   - --global-queue=false
   - --copy-price=auto
   - --prefill-rate-tokens-per-s=auto
-  # A pull's time, measured on GB300 (2 P + 1 D of this config serving 64 CC sessions): from the prefetch's
-  # start to the scheduler seeing it done, 109-610 ms for 8k-170k pulled tokens, least squares.
-  - --fetch-fixed-ms=79
-  - --fetch-ms-per-100k-tokens=249
+  # A pull's time, measured on GB300 with this config (2 P + 1 D serving 64 CC sessions) on random-token prompts
+  # that no trace sends: from the prefetch's start to the scheduler seeing it done, 8k-131k tokens, across workers
+  # and across the ranks of one worker, 3 repeats each. Least squares over the 24 pulls (the mean, which a cost
+  # charges): 24 ms + 106 ms per 100k tokens, median residual 12 ms, largest 102 ms (Theil-Sen: 10 + 124).
+  - --fetch-fixed-ms=24
+  - --fetch-ms-per-100k-tokens=106
