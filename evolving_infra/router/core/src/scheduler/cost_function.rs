@@ -1424,11 +1424,9 @@ mod tests {
         assert_eq!(cf.rank_count(&pool[0]), 2);
     }
 
-    /// The fix's core case: the rank that holds a prompt's prefix is busy, so
-    /// the cost function sends the P-leg to another rank, which fetches the
-    /// prefix from the holder rank instead of recomputing it. Before, a DP
-    /// worker was one candidate and its DP controller kept every cached prompt
-    /// on the holder rank (or recomputed it elsewhere).
+    /// The rank that holds a prompt's prefix is busy, so the cost function
+    /// sends the P-leg to another rank of the same worker, which fetches the
+    /// prefix from the holder rank instead of recomputing it.
     #[test]
     fn a_p_leg_on_a_non_holder_rank_fetches_from_the_holder_rank() {
         let dir = tempfile::tempdir().unwrap();

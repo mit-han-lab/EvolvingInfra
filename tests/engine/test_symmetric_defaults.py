@@ -265,9 +265,8 @@ def test_paper_features_keep_what_the_user_set_and_skip_what_cannot_run():
 
 def test_dp_attention_ranks_each_get_a_peer_kv_servicer():
     # One servicer per DP rank: its ranks bind the port base + TP rank, so a pull can
-    # name any (worker, DP rank). Before, every DP rank was attention-TP rank 0 and
-    # the preset left the servicer off. Both spellings of DP attention: the flags as
-    # given (--dp-size 4 --enable-dp-attention) and as the parallel hook rewrites them.
+    # name any (worker, DP rank). Both spellings of DP attention: the flags as given
+    # (--dp-size 4 --enable-dp-attention) and as the parallel hook rewrites them.
     for cfg in (bare(enable_dp_attention=True, dp_size=4),
                 bare(attn_dp_size=4, dp_size=1, enable_dp_attention=False)):
         f = sd.plan_features(cfg, DSA, free_port=lambda: 1)

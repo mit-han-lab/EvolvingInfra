@@ -30,7 +30,7 @@
 //! (`dp_rank`) is a set of prefill slots, one per rank, each with its own
 //! directory instance and its own servicer. Hits, pull sources and pull
 //! targets are then per slot ([`slot_key`]); a worker without ranks in the map
-//! is one slot, keyed by its URL, as before.
+//! is one slot, keyed by its URL.
 
 use std::collections::HashMap;
 use std::time::Duration;

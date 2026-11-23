@@ -27,8 +27,8 @@ def reader(attn_tp_rank):
 
 
 def test_each_dp_rank_of_a_worker_binds_its_own_servicer_port():
-    # DP attention over 4 GPUs: every rank is attention-TP rank 0. Before, each bound
-    # BASE + attn_tp_rank = BASE, and three of four failed to start.
+    # DP attention over 4 GPUs: every rank is attention-TP rank 0, so the port comes
+    # from the TP rank: four ranks, four ports.
     ports = [servicer_bind_port(BASE, tp_rank) for tp_rank in range(4)]
     assert ports == [18100, 18101, 18102, 18103]
     # A rank's hint port is its own port, and a reader rank (attention-TP rank 0 under DP
@@ -50,6 +50,6 @@ def test_attention_tp_inside_a_dp_rank_reads_shard_to_shard():
     # Shard i of the reader reads shard i of the owner rank.
     assert reader(0)._target_addr({"source_servicer_addr": f"h:{group}"}) == "h:18102"
     assert reader(1)._target_addr({"source_servicer_addr": f"h:{group}"}) == "h:18103"
-    # Plain TP: the group is the worker's base port, as before.
+    # Plain TP: the group is the worker's base port.
     assert servicer_group_port(BASE, tp_rank=3, attn_tp_rank=3) == BASE
     assert reader(1)._target_addr({"source_servicer_addr": "h:bad"}) is None
