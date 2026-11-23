@@ -101,6 +101,14 @@ class InsertParams:
     # A new leaf adopts the part it needs (InsertResult.swa_host_adopted).
     swa_host_segments: Optional[list] = None
     swa_branching_seqlen: Optional[int] = None
+    # SWA branch replay: the inserting request recomputed its KV from here on
+    # from an empty SWA window (Req.swa_valid_start); 0 otherwise. An existing
+    # node from here on keeps its own FULL KV and takes only the request's SWA.
+    swa_replay_start: int = 0
+    # Set when such an insert stops at the request's reused prefix (a node on
+    # its path has FULL on the host tier only): the key length of what the
+    # request has computed, where its own SWA window slides to instead.
+    swa_window_key_len: Optional[int] = None
 
     # General
     component_evicted_seqlens: dict[ComponentType, int] = dataclasses.field(

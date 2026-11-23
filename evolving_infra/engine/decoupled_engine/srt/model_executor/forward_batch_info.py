@@ -79,11 +79,7 @@ if TYPE_CHECKING:
     from decoupled_engine.srt.layers.engram_staging import StagedRows
     from decoupled_engine.srt.layers.layer_boundary.residual.stream import ResidualStream
     from decoupled_engine.srt.layers.logits_processor import LogitsProcessorOutput
-    from decoupled_engine.srt.managers.schedule_batch import (
-        MultimodalInputs,
-        Req,
-        ScheduleBatch,
-    )
+    from decoupled_engine.srt.managers.schedule_batch import MultimodalInputs, ScheduleBatch
     from decoupled_engine.srt.mem_cache.kv_loc_plan import Cols, KVLocPlan
     from decoupled_engine.srt.model_executor.model_runner import ModelRunner
     from decoupled_engine.srt.sampling.sampling_batch_info import SamplingBatchInfo
@@ -805,6 +801,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # request's Req.swa_valid_start (SWA branch replay); the encoder replay fold
     # gives its hits their replay start. 0 elsewhere; None when all rows are 0.
     encoder_swa_row_floor: Optional[torch.Tensor] = None
+    # The same floor per request (Req.swa_valid_start, CPU), for the sparse
+    # prefill's chunk cache; None when every request's is 0.
+    swa_valid_starts: Optional[List[int]] = None
     encoder_swa_compress_rows: Optional[torch.Tensor] = None  # non-replay rows, int64
 
     # DeepSeek-V4.1 engram, extend only: the n - 1 tokens before each request's
@@ -1272,9 +1271,12 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 ret.positions = positions
             ret.extend_logprob_start_lens_cpu = extend_logprob_start_lens
             if isinstance(extend_seq_lens, list):
-                ret.encoder_swa_row_floor = _swa_valid_start_rows(
-                    batch.reqs, extend_seq_lens, device
-                )
+                floors = [getattr(req, "swa_valid_start", 0) for req in batch.reqs]
+                if any(floors):
+                    ret.swa_valid_starts = floors
+                    ret.encoder_swa_row_floor = _swa_valid_start_rows(
+                        floors, extend_seq_lens, device
+                    )
 
         if model_runner.ngram_embedding_manager.enabled:
             ret._init_ngram_embedding_info(batch, device)
@@ -2444,14 +2446,11 @@ def compute_position_torch(
 
 
 def _swa_valid_start_rows(
-    reqs: List[Req], extend_seq_lens: List[int], device
-) -> Optional[torch.Tensor]:
-    """Each extend row's SWA window floor, its request's swa_valid_start (an SWA
-    branch replay), or None when no request has one. A floor at or below a row's
-    window start changes nothing, so decode rows in an extend batch keep theirs."""
-    floors = [getattr(req, "swa_valid_start", 0) for req in reqs]
-    if not any(floors):
-        return None
+    floors: List[int], extend_seq_lens: List[int], device
+) -> torch.Tensor:
+    """Each extend row's SWA window floor: its request's swa_valid_start (an SWA
+    branch replay). A floor at or below a row's window start changes nothing, so
+    decode rows in an extend batch keep their windows."""
     rows = torch.repeat_interleave(
         torch.tensor(floors, dtype=torch.int64),
         torch.tensor(extend_seq_lens, dtype=torch.int64),
