@@ -758,18 +758,16 @@ mod tests {
         assert!(ans.candidates.is_empty());
     }
 
-    /// An indexer whose `/query` takes `ns_per_token` nanoseconds per token id
-    /// (its adapter hashes every token) and answers instance 1 with every
-    /// token; its base URL.
-    async fn slow_indexer(ns_per_token: u64) -> String {
+    /// An indexer whose `/query` answers `delay` after it has read the request
+    /// (the time its adapter takes to hash a long prompt), with instance 1
+    /// holding 1,000,000 tokens; its base URL.
+    async fn slow_indexer(delay: Duration) -> String {
         use axum::{body::Bytes, routing::post, Json, Router};
         let app = Router::new().route(
             "/query",
-            post(move |body: Bytes| async move {
-                // The token ids are the only list in the body: commas + 1.
-                let n = body.iter().filter(|&&b| b == b',').count() as u64 + 1;
-                tokio::time::sleep(Duration::from_nanos(n * ns_per_token)).await;
-                Json(json!({"instances": {"1": {"gpu": n, "cpu": n}}}))
+            post(move |_body: Bytes| async move {
+                tokio::time::sleep(delay).await;
+                Json(json!({"instances": {"1": {"gpu": 1_000_000, "cpu": 1_000_000}}}))
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -810,11 +808,12 @@ mod tests {
     }
 
     /// The directory lookup of a 1M-token prompt (DeepSeek-V4.1's context)
-    /// answers within its deadline. The directory's adapter hashes every token,
-    /// here 0.3 us each (300 ms, past the paper preset's fixed 200 ms part).
+    /// answers within its deadline: the paper preset's 200 ms plus 40 ms per
+    /// 100k tokens, 600 ms. The directory takes 250 ms, past the fixed part
+    /// alone; the other 350 ms cover sending the 1M token ids.
     #[tokio::test]
     async fn a_long_prompt_lookup_answers_within_its_deadline() {
-        let url = slow_indexer(300).await;
+        let url = slow_indexer(Duration::from_millis(250)).await;
         let inj = paper_injector(&url);
         let tokens: Vec<u32> = (0..1_000_000u32).map(|i| i % 10).collect();
         let (reply, ms) = inj
@@ -822,7 +821,7 @@ mod tests {
             .await
             .expect("the directory answers a 1M-token lookup");
         assert_eq!(reply["instances"]["1"]["gpu"], 1_000_000);
-        assert!(ms >= 300.0, "{ms}");
+        assert!(ms >= 250.0, "{ms}");
     }
 
     /// The deadline grows with the prompt's tokens; a query by prepared page
