@@ -209,13 +209,27 @@ pub struct AutoPriceInputs {
 }
 
 impl AutoPriceInputs {
-    /// q = N_active / n_P x busy: sessions per P times the P busy fraction,
-    /// the E2E seconds that one extra second of P work costs (closed-loop
-    /// upper bound). None without the input.
+    /// q, the E2E seconds that one extra second of P work costs. With
+    /// sessions (N_active > 0): N_active / n_P x busy, sessions per P times
+    /// the P busy fraction (closed-loop upper bound). When no request carries
+    /// a session identity: the time-averaged requests in flight per P, the
+    /// requests that the extra second delays. None without the input.
     pub fn q(&self) -> Option<f64> {
+        if self.n_active == 0 {
+            return self.inflight;
+        }
         match self.busy {
             Some(busy) if self.n_p > 0 => Some(self.n_active as f64 / self.n_p as f64 * busy),
             _ => None,
+        }
+    }
+
+    /// What q is made of: `sessions` (N_active > 0) or `inflight`.
+    pub fn q_source(&self) -> &'static str {
+        if self.n_active > 0 {
+            "sessions"
+        } else {
+            "inflight"
         }
     }
 }
@@ -226,6 +240,8 @@ impl AutoPriceInputs {
 pub struct AutoPriceResolution {
     pub copy_price_mode: &'static str,
     pub q: Option<f64>,
+    /// [`AutoPriceInputs::q_source`].
+    pub q_source: &'static str,
     /// q * R / R_hat before the clamp; None on a fallback.
     pub copy_price_raw: Option<f64>,
     /// The copy price of this decision.
@@ -277,7 +293,8 @@ impl PlacementCostParams {
     pub fn auto_description(&self) -> (String, String) {
         let lambda = match self.copy_price_mode {
             CopyPriceMode::Auto { min, max } => format!(
-                "lambda = clamp(q*R/R_hat, min, max) with q = N_active/n_P*busy, \
+                "lambda = clamp(q*R/R_hat, min, max) with q = N_active/n_P*busy (the mean \
+                 requests in flight per P when no request carries a session identity), \
                  min = {min}, max = {max}, fallback lambda = {}",
                 self.copy_price,
             ),
@@ -303,7 +320,8 @@ impl PlacementCostParams {
     ///
     /// ```text
     /// R      = R_hat (rate auto), else prefill_rate_tokens_per_s
-    /// q      = N_active / n_P * busy
+    /// q      = N_active / n_P * busy, or the mean requests in flight per P
+    ///          when no request carries a session identity (N_active = 0)
     /// lambda = clamp(q * R / R_hat, min, max)    (lambda auto; R / R_hat = 1 with rate auto)
     /// ```
     ///
@@ -314,7 +332,7 @@ impl PlacementCostParams {
     ///
     /// Fallback: lambda = `copy_price` (not clamped), with the first reason
     /// that applies: `startup` (less than `auto_tau_s` seconds of history),
-    /// `no_sessions` (N_active = 0), `no_busy` (no P history), `no_rate`
+    /// `no_busy` (no P history: no busy fraction or in-flight mean), `no_rate`
     /// (no R_hat), `not_finite`. With rate auto, R = `prefill_rate_tokens_per_s` for
     /// `startup` and `no_rate`.
     pub fn resolved(&self, auto: &AutoPriceInputs) -> (PlacementCostParams, AutoPriceResolution) {
@@ -336,6 +354,7 @@ impl PlacementCostParams {
         let mut resolution = AutoPriceResolution {
             copy_price_mode: self.copy_price_mode.as_str(),
             q,
+            q_source: auto.q_source(),
             copy_price_raw: None,
             copy_price_used: self.copy_price,
             fallback_reason: None,
@@ -346,8 +365,6 @@ impl PlacementCostParams {
         if let CopyPriceMode::Auto { min, max } = self.copy_price_mode {
             let missing = if startup {
                 Some("startup")
-            } else if auto.n_active == 0 {
-                Some("no_sessions")
             } else if q.is_none() {
                 Some("no_busy")
             } else if r_hat.is_none() {
@@ -1929,11 +1946,25 @@ mod placement_cost_tests {
             ..loaded()
         };
         assert_eq!(reason(&sat, nan).1, Some("startup"));
+        assert_eq!(sat.resolved(&loaded()).1.q_source, "sessions");
+        // No request carries a session identity: q is the in-flight mean per
+        // P (9), not a fallback; lambda = 9 x 13,500 / 15,000.
         let no_sessions = AutoPriceInputs {
             n_active: 0,
             ..loaded()
         };
-        assert_eq!(reason(&sat, no_sessions), (18.4, Some("no_sessions")));
+        let (p, r) = sat.resolved(&no_sessions);
+        assert_eq!(
+            (r.q, r.q_source, r.fallback_reason),
+            (Some(9.0), "inflight", None)
+        );
+        assert!(close(p.copy_price, 8.1), "{}", p.copy_price);
+        let no_inflight = AutoPriceInputs {
+            n_active: 0,
+            inflight: None,
+            ..loaded()
+        };
+        assert_eq!(reason(&sat, no_inflight), (18.4, Some("no_busy")));
         let no_history = AutoPriceInputs {
             busy: None,
             inflight: None,

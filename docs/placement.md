@@ -65,7 +65,9 @@ cost(P) = backlog(P) + uncached(P) + R · max(0, fetch_time − backlog(P) / R) 
 - `λ` (`--copy-price`) prices the second copy the fetch leaves in P's host memory, which takes
   space other prefixes could use.
 
-Ties go to the worker with the longest own prefix. With `--placement-trace FILE` the router writes
+Ties go to the worker with the longest own prefix; among DP ranks (below), an exact tie goes to the
+rank with the fewest outstanding requests, then to the next rank in turn, so cold requests spread
+over idle ranks. With `--placement-trace FILE` the router writes
 every decision, with each candidate's terms, to a JSONL file (schema `placement-trace.v1`).
 
 **DP attention.** A worker whose `--kv-worker-map` entries name its DP ranks is one candidate per
@@ -77,10 +79,12 @@ does, on its own worker or another. The router sends the chosen rank with the P 
 its own rule only the legs that name no rank.
 
 The pull source is the holder whose tokens save the most prefill time net of the time to read
-them: `gain / R − fetch_time(gain + queued)`, where `queued` is the pull work already sent to that
-source's servicer and not yet read (requests whose first prefill chunk no progress report has
-shown). A rank that serves many pulls thus loses ties to another holder of the same prefix, and the
-cost counts the same queued work in the candidate's fetch time.
+them: `gain / R − fetch_time(gain + queued)`, with the decision's `R` (measured with `auto`). The
+router does not see a pull finish, so `queued` is the pull work sent to that source's servicer
+whose priced fetch time (from its decision, behind the pulls queued before it) has not elapsed and
+whose first prefill chunk no progress report has shown. A rank that serves many pulls thus loses
+ties to another holder of the same prefix, and the cost counts the same queued work in the
+candidate's fetch time.
 
 **Prefill completion forecast** (`--prefill-wait forecast`). The router runs a step-time model
 of each P's scheduler on the state the engine reports (its waiting queue, the running pass and
@@ -126,9 +130,11 @@ sources too.
 
 A model with sliding-window attention needs the window at the end of a reused prefix. The owner
 keeps a prompt's window only at the prompt's tail, so a pulled prefix that ends inside a prompt
-has none: with SWA branch replay (`--enable-swa-branch-replay`) P pulls the full KV and replays
-one window before the prefix's end; without it P pulls only up to the owner's deepest prefix with
-a window.
+has none. With SWA branch replay (`--enable-swa-branch-replay`) P pulls the full KV only and
+replays one window before the prefix's end. Without it, a P without DP attention pulls up to the
+owner's deepest prefix with a window. Under DP attention a P takes a pull only of the full KV (a
+model whose cache is the full KV only, or SWA branch replay); it drops any other pull hint and
+computes the prefix.
 
 ## Picking D
 

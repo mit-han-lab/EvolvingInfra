@@ -368,12 +368,12 @@ impl CostFunction {
     }
 
     /// Each prefill slot of `pool` ([`CostFunction::slots`]) with its engine
-    /// chunk: the worker's chunk over its DP ranks.
+    /// chunk ([`super::Slot::chunk`]).
     pub(super) fn slot_chunks(&self, pool: &[Arc<Worker>]) -> Vec<(String, (u64, &'static str))> {
         self.slots(pool)
             .into_iter()
             .map(|slot| {
-                let chunk = slot.chunk(self.rank_count(&slot.worker));
+                let chunk = slot.chunk();
                 (slot.key, chunk)
             })
             .collect()
