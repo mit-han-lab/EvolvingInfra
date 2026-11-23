@@ -315,6 +315,9 @@ def _validate_prepared_plan(plan: Any, prepared: Mapping[str, Any]) -> None:
                 or not 0 < session["version"] < 2**63
             ):
                 raise invalid
+            rank = leg.get("routed_dp_rank")
+            if rank is not None and (type(rank) is not int or rank < 0):
+                raise invalid
             endpoints.append(_leg_endpoint(leg, mark_name, prepared["config_id"], transfer))
         if late:
             # P, then every candidate; the arrival pick is one of them.

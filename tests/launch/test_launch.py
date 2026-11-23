@@ -182,10 +182,13 @@ def test_paper_configs_pin_the_token_wait_without_the_global_queue():
 
 def test_v41_configs_place_per_dp_rank_with_the_cost_function():
     # The preset picks the cost function when the worker map names servicers, which it now does per DP rank;
-    # no P selection is pinned, and the copy price and the rate are measured.
+    # no P selection is pinned, and the copy price and the rate are measured. The router refuses to start
+    # with a flag of the hold queue or the cache-first rule beside the cost function (cli.rs check_cost_function).
+    refused = ("--symmetric-pd-p-select", "--symmetric-pd-max-queue-wait-ms", "--symmetric-pd-max-uncached-tokens",
+               "--symmetric-pd-decision-replay", "--symmetric-pd-cache-threshold", "--symmetric-pd-balance-")
     for path in ("examples/gb300/v41-flash-6p6d-ep4.yaml", "examples/gb300/v41-flash-6p1d-ep24.yaml"):
         args = config(parse(["serve", "--config", path]))["router_args"]
-        assert not any(a.startswith("--symmetric-pd-p-select") for a in args), path
+        assert not [a for a in args if a.startswith(refused)], path
         assert "--copy-price=auto" in args and "--prefill-rate-tokens-per-s=auto" in args, path
 
 

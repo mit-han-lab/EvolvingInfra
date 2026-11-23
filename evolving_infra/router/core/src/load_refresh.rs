@@ -334,6 +334,37 @@ mod tests {
         assert!(refresh.claim("p", now + age * 4, age, false).is_some());
     }
 
+    /// A DP-attention worker answers one `/v1/loads` row per DP rank, each with
+    /// its own scheduler's prefill progress; the poll returns every row with
+    /// its rank, so the cost function's work book sees each rank's progress.
+    #[tokio::test]
+    async fn a_dp_worker_s_progress_poll_reads_every_rank() {
+        use axum::{routing::get, Json, Router};
+        let rows: Vec<Value> = (0..4)
+            .map(|rank| {
+                serde_json::json!({
+                    "dp_rank": rank, "num_waiting_uncached_tokens": 0,
+                    "prefill_work": {"epoch": format!("e{rank}"), "sequence": 1, "remaining": {}},
+                })
+            })
+            .collect();
+        let app = Router::new().route(
+            "/v1/loads",
+            get(move || {
+                let rows = rows.clone();
+                async move { Json(serde_json::json!({ "loads": rows })) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        let polled = fetch_progress_poll(&client, &url, false).await;
+        assert!(polled.is_ok(), "{:?}", polled.err());
+        let ranks: Vec<Option<u32>> = polled.unwrap().iter().map(|row| row.dp_rank).collect();
+        assert_eq!(ranks, vec![Some(0), Some(1), Some(2), Some(3)]);
+    }
+
     #[test]
     fn cancelled_query_does_not_permanently_occupy_slot() {
         let refresh = Arc::new(LoadRefresh::default());
