@@ -1046,6 +1046,22 @@ def merged_index_q_rows(
     return config.index_n_heads * config.index_head_dim
 
 
+def merge_index_head_weights_enabled(self_attn) -> bool:
+    """Whether this layer's compressor GEMM also makes its V4.1 indexer's head weights
+    (DeepseekV41Compressor.merge_index_head_weights): a kv_source layer, which owns both,
+    on CUDA with the fused ratio-1/2 write kernels, which read the projection's columns
+    of the merged output in place; once, after the weights load."""
+    compressor = getattr(self_attn, "compressor", None)
+    return (
+        envs.SGLANG_OPT_DSV41_MERGE_INDEX_WEIGHTS.get()
+        and _is_cuda
+        and isinstance(compressor, DeepseekV41Compressor)
+        and isinstance(getattr(self_attn, "indexer", None), DeepseekV41Indexer)
+        and compressor.use_fused_compress
+        and compressor.merged_weight is None
+    )
+
+
 class MergedIndexQWeights:
     """Load-time merge of wq_b with the indexer's wq_b in the layers that hold both
     (merged_index_q_rows): each checkpoint tensor of the pair (the weight, and its scale
@@ -5310,6 +5326,8 @@ class DeepseekV4ForCausalLM(nn.Module):
                 self_attn.indexer.compressor.apply_ape_hotfix()
             self_attn.refresh_attn_sink_cache()
             layer.refresh_mhc_norm_weight_cache()
+            if merge_index_head_weights_enabled(self_attn):
+                self_attn.compressor.merge_index_head_weights(self_attn.indexer)
         layers = self.model.layers
         for i, layer in enumerate(layers):
             if isinstance(layer, DeepseekV4PlatformDecoderLayer):

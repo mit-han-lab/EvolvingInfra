@@ -146,6 +146,42 @@ class DeepseekV41Compressor(nn.Module):
                 self.wgate = nn.Linear(
                     hidden_size, head_dim, bias=False, dtype=torch.bfloat16
                 )
+        # merge_index_head_weights: the projection's rows (wkv_gate, or wkv at ratio 1),
+        # then the layer indexer's weights_proj rows, as one [rows, hidden] tensor.
+        self.merged_weight: Optional[torch.Tensor] = None
+        self.index_head_rows = 0
+
+    def merge_index_head_weights(self, indexer: "DeepseekV41Indexer") -> None:
+        """One GEMM for this projection and the indexer's head weights, which both project the
+        layer's hidden state (the fused write paths only: wkv_gate at ratio 2, wkv at ratio 1).
+
+        Adapted from DeepInfer deepinfer/model_executor/models/v4_modules/attn.py@a679bb8, whose
+        current_hidden_proj appends the indexer's weights_proj rows to the compressor's. Both
+        parameters become views of the merged tensor, so their other readers are unchanged.
+        """
+        assert self.use_fused_compress and self.merged_weight is None
+        proj = self.wkv_gate if self.use_fused_gate else self.wkv
+        head = indexer.weights_proj
+        assert proj.weight.dtype == head.weight.dtype == torch.bfloat16
+        merged = torch.cat([proj.weight.data, head.weight.data], dim=0)
+        rows = proj.weight.shape[0]
+        proj.weight.data = merged[:rows]
+        head.weight.data = merged[rows:]
+        self.merged_weight = merged
+        self.index_head_rows = merged.shape[0] - rows
+
+    def project_with_index_head_weights(
+        self, x: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """The merged GEMM: (this projection, the indexer's raw head weights), column slices of
+        one output. fp32 at ratio 2, as project_fused; bf16 at ratio 1, as wkv."""
+        assert self.merged_weight is not None
+        if self.compress_ratio == 1:
+            out = nn.functional.linear(x, self.merged_weight)
+        else:
+            out = linear_bf16_fp32(x, self.merged_weight)
+        rows = self.merged_weight.shape[0] - self.index_head_rows
+        return out[:, :rows], out[:, rows:]
 
     def project(self, x: torch.Tensor) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         if self.compress_ratio == 1:
@@ -239,6 +275,9 @@ class DeepseekV41Indexer(nn.Module):
         self.weights_proj_small_max_m = _small_weights_proj_max_m(
             self.n_heads, config.hidden_size
         )
+        # The raw head weights the compressor's merged GEMM made for this layer's next scoring
+        # (DeepseekV41Compressor.merge_index_head_weights), or None.
+        self._merged_head_weights: Optional[torch.Tensor] = None
         if self.owns_k:
             self.wk = nn.Linear(
                 head_dim, self.index_head_dim, bias=False, dtype=torch.bfloat16
@@ -298,11 +337,27 @@ class DeepseekV41Indexer(nn.Module):
         w, _ = self.weights_proj(x)
         return w
 
+    def stash_head_weights(self, head_weights: Optional[torch.Tensor]) -> None:
+        """Hand the next scoring of this layer the raw head weights of the compressor's merged
+        GEMM (``[rows, heads]``, fp32 or bf16, possibly strided), or clear them with None."""
+        self._merged_head_weights = head_weights
+
+    def take_head_weights(self, rows: int) -> Optional[torch.Tensor]:
+        """The stashed raw head weights if they cover ``rows`` rows, else None; clears the stash."""
+        head_weights, self._merged_head_weights = self._merged_head_weights, None
+        if head_weights is None or head_weights.shape[0] != rows:
+            return None
+        return head_weights
+
     @property
     def head_weight_scale(self) -> float:
         return self.softmax_scale * self.n_heads**-0.5
 
     def head_weights(self, x: torch.Tensor) -> torch.Tensor:
+        stashed = self.take_head_weights(x.shape[0])
+        if stashed is not None:
+            # weights_proj's own output is bf16: round the merged GEMM's fp32 the same way.
+            return stashed.to(torch.bfloat16) * self.head_weight_scale
         return self.head_weights_raw(x) * self.head_weight_scale
 
     def scores(

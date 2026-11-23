@@ -1,3 +1,4 @@
+// Adapted from SGLang python/sglang/kernels/jit/csrc/deepseek_v4/c2.cuh (commit 297e54fd10), modified for evolving-infra.
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
@@ -25,7 +26,7 @@ using device::math::fast_mod_div_u32_t;
 /// `kv_input` and `kv_state` rows are `2 * kHeadDim` floats, kv then score.
 /// `kv_output` is the pre-RoPE latent, for the index-K branch's `wk`.
 struct Compress2DecodeParams {
-  const float* __restrict__ kv_input;  // [num_tokens, 2 * kHeadDim] fp32
+  const float* __restrict__ kv_input;  // [num_tokens, 2 * kHeadDim] fp32, rows kv_input_stride apart
   /// `CompressStatePool`'s flat `KVAndScore` buffer, `[size, 2 * kHeadDim]` fp32, kv in the low
   /// half and score in the high half; a request's pending pair lives at `req * ring_size + pos % ring_size`.
   float* __restrict__ kv_state;
@@ -37,6 +38,9 @@ struct Compress2DecodeParams {
   const void* __restrict__ raw_out_loc;    // [num_tokens] LocT, the FULL slot; 0 marks a padded row
   uint8_t* __restrict__ kvcache;           // [npages, kPageBytes] uint8
   fast_mod_div_u32_t ring_size;            // Positions per request slot in the pair-state ring.
+  // Elements from one `kv_input` row to the next: `2 * kHeadDim` when contiguous, more when the input is the
+  // compressor's columns of a wider GEMM output (the indexer's head weights after them). The ring is contiguous.
+  int64_t kv_input_stride;
   float eps;
 };
 
@@ -121,8 +125,9 @@ __global__ __launch_bounds__(kHeadDim / kC2VecSize) void flash_c2_decode_kernel(
   const auto rid = params.req[row];
 
   fp32_vec_t kv_new, score_new;
-  kv_new.load(params.kv_input + row * kStride, tx);
-  score_new.load(params.kv_input + row * kStride, tx + kCTASize);
+  const auto in_stride = params.kv_input_stride;
+  kv_new.load(params.kv_input + row * in_stride, tx);
+  score_new.load(params.kv_input + row * in_stride, tx + kCTASize);
 
   const auto ring = static_cast<int64_t>(rid) * params.ring_size;
   const auto write_offset = static_cast<uint32_t>(pos) % params.ring_size;
@@ -133,11 +138,11 @@ __global__ __launch_bounds__(kHeadDim / kC2VecSize) void flash_c2_decode_kernel(
   fp32_vec_t kv_old, score_old;
   const float* partner = params.kv_state + read_row * kStride;
   if constexpr (kMode == C2Mode::Verify) {
-    if (blockIdx.x != 0) partner = params.kv_input + static_cast<int64_t>(row - 1) * kStride;
+    if (blockIdx.x != 0) partner = params.kv_input + static_cast<int64_t>(row - 1) * in_stride;
   }
   if constexpr (kMode == C2Mode::Prefill) {
     if (row > 0 && params.req[row - 1] == rid && pos_ptr[row - 1] == pos - 1 && loc_ptr[row - 1] != 0) {
-      partner = params.kv_input + static_cast<int64_t>(row - 1) * kStride;
+      partner = params.kv_input + static_cast<int64_t>(row - 1) * in_stride;
     }
   }
   kv_old.load(partner, tx);
@@ -321,7 +326,7 @@ __global__ __launch_bounds__(kHeadDim / 2) void c2_prefill_store_kernel(
   const auto dst_row = rid * params.ring_size + pos % params.ring_size;
   if (out == 0) return;
   vec_t buf;
-  buf.load(params.kv_input + row * kStride, threadIdx.x);
+  buf.load(params.kv_input + row * params.kv_input_stride, threadIdx.x);
   PDLTriggerSecondary<kUsePDL>();
   buf.store(params.kv_state + dst_row * kStride, threadIdx.x);
 }
@@ -459,10 +464,19 @@ struct FlashCompress2Kernel {
     using namespace host;
 
     auto N = SymbolicSize{"num_tokens"};
+    auto S = SymbolicSize{"kv_input_stride"};
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLGPU>();
 
-    TensorMatcher({N, kHeadDim * 2}).with_dtype<fp32_t>().with_device(device_).verify(kv_input);
+    TensorMatcher({N, kHeadDim * 2}).with_strides({S, 1}).with_dtype<fp32_t>().with_device(device_).verify(kv_input);
+    // The ring write-back moves rows as float4, so the rows must stay 16-byte aligned.
+    RuntimeCheck(
+        N.unwrap() <= 1 || (S.unwrap() >= kHeadDim * 2 && S.unwrap() % 4 == 0),
+        "kv_input row stride ",
+        S.unwrap(),
+        " must cover ",
+        kHeadDim * 2,
+        " columns and be a multiple of 4");
     TensorMatcher({-1, kHeadDim * 2}).with_dtype<fp32_t>().with_device(device_).verify(kv_state);
     // Only rows that complete a group are written.
     TensorMatcher({N, kHeadDim}).with_dtype<bf16_t>().with_device(device_).verify(kv_output);
@@ -499,6 +513,7 @@ struct FlashCompress2Kernel {
         .raw_out_loc = raw_out_loc.data_ptr(),
         .kvcache = static_cast<uint8_t*>(kvcache.data_ptr()),
         .ring_size = static_cast<fast_mod_div_u32_t>(ring_size),
+        .kv_input_stride = S.unwrap(),
         .eps = eps,
     };
     // `LaunchKernel` is move-only, so each arm builds its own.

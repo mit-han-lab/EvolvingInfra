@@ -1,7 +1,7 @@
 # Changes from SGLang
 
 The engine is SGLang's `python/sglang` at upstream release v0.5.23 (commit `297e54fd10`), renamed to
-`decoupled_engine`. Of its 6153 files, 91 are new and 163 are modified upstream files; the
+`decoupled_engine`. Of its 6153 files, 91 are new and 166 are modified upstream files; the
 rest differ from upstream only by the rename. Paths below are relative to `decoupled_engine/`.
 [README.md](README.md#relation-to-sglang) says what the changes do.
 
@@ -35,16 +35,16 @@ git grep -l 'Adapted from SGLang' -- evolving_infra/engine/decoupled_engine
 | `srt/sampling/` | `token_blacklist.py` |
 | `srt/speculative/dspark_components/` | `dspark_synthetic_oracle.py` |
 
-## Modified upstream files (163)
+## Modified upstream files (166)
 
 Each carries the header `Adapted from SGLang <upstream path> (commit 297e54fd10)`.
 
 | Directory | Files |
 |---|---|
 | (top level) | `__init__.py`, `launch_server.py` |
-| `kernels/jit/csrc/deepseek_v4/` | `fp4_indexer_rope.cuh` |
+| `kernels/jit/csrc/deepseek_v4/` | `c1.cuh`, `c2.cuh`, `fp4_indexer_rope.cuh` |
 | `kernels/ops/attention/dsa/` | `transform_index.py` |
-| `kernels/ops/attention/dsv4/` | `attn_metadata_kernels.py`, `fp4_indexer_rope.py`, `sparse_prefill_kernels.py` |
+| `kernels/ops/attention/dsv4/` | `attn_metadata_kernels.py`, `fp4_indexer_rope.py`, `low_ratio_compress.py`, `sparse_prefill_kernels.py` |
 | `kernels/ops/kvcache/` | `dsa_index_k_cache.py` |
 | `kernels/ops/memory/` | `allocator.py`, `common.py` |
 | `kernels/ops/speculative/dspark/` | `blockwise_rejection.py`, `dspark_accept.py`, `dspark_verify_window.py` |

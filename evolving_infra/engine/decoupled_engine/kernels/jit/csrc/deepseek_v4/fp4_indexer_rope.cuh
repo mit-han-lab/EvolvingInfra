@@ -44,15 +44,20 @@ struct IndexQParams {
   int8_t* __restrict__ payload;         // [num_tokens * heads, kHeadDim / 2] int8
   int32_t* __restrict__ scale;          // [num_tokens * heads] int32, four ue8m0 bytes
   // Optional head-weight epilogue (kWeights): the raw `weights_proj` output for
-  // the same (token, head) rows.
-  const bf16_t* __restrict__ head_weights;  // [num_tokens * heads] bf16, or nullptr
-  float* __restrict__ weights_out;          // [num_tokens * heads] fp32, or nullptr
+  // the same (token, head) rows, in bf16 or in fp32 (the indexer's columns of
+  // the compressor's fp32 GEMM output), one of the two set.
+  const bf16_t* __restrict__ head_weights;     // [num_tokens, heads] bf16, or nullptr
+  const float* __restrict__ head_weights_f32;  // [num_tokens, heads] fp32, or nullptr
+  float* __restrict__ weights_out;             // [num_tokens * heads] fp32, or nullptr
   float weight_scale;
   uint32_t num_rows;
   uint32_t heads;
   // Elements from one token's queries to the next: heads * kHeadDim when contiguous, more when the queries are
   // the indexer's columns of a merged wq_b output.
   int64_t input_token_stride;
+  // Elements from one token's head weights to the next: heads when contiguous, more when they are the
+  // indexer's columns of the compressor's GEMM output.
+  int64_t head_weights_token_stride;
 };
 
 /// One warp owns one row. Chosen from B200 decode measurements, where occupancy
@@ -291,9 +296,13 @@ __global__ __launch_bounds__(kFp4RopeWarpsPerCTA* device::kWarpThreads) void ind
   if (lane == 0) params.scale[row] = static_cast<int32_t>(scale_word);
 
   if constexpr (kWeights) {
-    // Match `head_weights(x).float()`: the bf16 round-trip is part of the reference.
+    // Match `head_weights(x).float()`: the bf16 round-trip is part of the reference. fp32 head weights
+    // round to bf16 first, as `weights_proj`'s own bf16 output does.
     if (lane == 0) {
-      const auto w = cast<float>(params.head_weights[row]) * params.weight_scale;
+      const auto at = token * params.head_weights_token_stride + row % params.heads;
+      const auto raw =
+          params.head_weights_f32 != nullptr ? cast<bf16_t>(params.head_weights_f32[at]) : params.head_weights[at];
+      const auto w = cast<float>(raw) * params.weight_scale;
       params.weights_out[row] = cast<float>(cast<bf16_t>(w));
     }
   }
@@ -373,7 +382,8 @@ struct IndexQKernel {
   /// \param payload `[num_tokens * heads, kHeadDim / 2]` int8.
   /// \param scale `[num_tokens * heads]` int32, the four ue8m0 block exponents
   ///        packed little-endian.
-  /// \param head_weights `[num_tokens, heads]` bf16, the raw `weights_proj(x)`.
+  /// \param head_weights `[num_tokens, heads]` bf16, the raw `weights_proj(x)`; or fp32, rounded to
+  ///        bf16 first. Tokens may sit further apart (the indexer's columns of a wider GEMM output).
   /// \param weights_out `[num_tokens, heads]` fp32, receives
   ///        `float(bf16(head_weights * weight_scale))`, i.e. `head_weights(x).float()`.
   /// \param weight_scale `softmax_scale * heads^-0.5`, applied in fp32.
@@ -407,6 +417,8 @@ struct IndexQKernel {
     auto H = SymbolicSize{"heads"};
     auto R = SymbolicSize{"num_rows"};
     auto S = SymbolicSize{"input_token_stride"};
+    auto W = SymbolicSize{"head_weights_token_stride"};
+    auto weights_dtype = SymbolicDType{};
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLGPU>();
 
@@ -433,9 +445,21 @@ struct IndexQKernel {
     const auto weights = head_weights.has_value();
     RuntimeCheck(weights == weights_out.has_value(), "head_weights and weights_out come together");
     if (weights) {
-      TensorMatcher({N, H}).with_dtype<bf16_t>().with_device(device_).verify(*head_weights);
+      TensorMatcher({N, H})
+          .with_strides({W, 1})
+          .with_dtype<bf16_t, fp32_t>(weights_dtype)
+          .with_device(device_)
+          .verify(*head_weights);
+      RuntimeCheck(
+          N.unwrap() <= 1 || W.unwrap() >= H.unwrap(),
+          "head weight token stride ",
+          W.unwrap(),
+          " overlaps a token's ",
+          H.unwrap(),
+          " heads");
       TensorMatcher({N, H}).with_dtype<fp32_t>().with_device(device_).verify(*weights_out);
     }
+    const auto f32_weights = weights && weights_dtype.is_type<fp32_t>();
     RuntimeCheck(
         R.unwrap() == N.unwrap() * H.unwrap(),
         "payload holds ",
@@ -455,12 +479,14 @@ struct IndexQKernel {
         .positions = positions.data_ptr(),
         .payload = static_cast<int8_t*>(payload.data_ptr()),
         .scale = static_cast<int32_t*>(scale.data_ptr()),
-        .head_weights = weights ? static_cast<const bf16_t*>(head_weights->data_ptr()) : nullptr,
+        .head_weights = weights && !f32_weights ? static_cast<const bf16_t*>(head_weights->data_ptr()) : nullptr,
+        .head_weights_f32 = f32_weights ? static_cast<const float*>(head_weights->data_ptr()) : nullptr,
         .weights_out = weights ? static_cast<float*>(weights_out->data_ptr()) : nullptr,
         .weight_scale = weight_scale,
         .num_rows = num_rows,
         .heads = static_cast<uint32_t>(H.unwrap()),
         .input_token_stride = S.unwrap(),
+        .head_weights_token_stride = weights ? W.unwrap() : 0,
     };
     const auto i32 = pos_dtype.is_type<int32_t>();
     const auto k = weights ? (i32 ? kernel<int32_t, true> : kernel<int64_t, true>)

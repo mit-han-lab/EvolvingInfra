@@ -3046,6 +3046,10 @@ class Envs:
     # one wq_b GEMM also makes the indexer's queries (its wq_b rows appended at load), as
     # DeepInfer's q_b_proj does.
     SGLANG_OPT_DSV41_MERGE_INDEX_Q = EnvBool(False)
+    # DeepSeek V4.1 on CUDA: in a kv_source layer (which owns a compressor and an indexer),
+    # one GEMM over the hidden state makes the compressor's projection and the indexer's
+    # head weights (weights_proj rows appended after load), as DeepInfer's current_hidden_proj.
+    SGLANG_OPT_DSV41_MERGE_INDEX_WEIGHTS = EnvBool(False)
     # DSpark decode: build the verify window and the draft anchor column in one
     # launch instead of two adds, assign_extend_cache_locs and a copy.
     SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE = EnvBool(False)

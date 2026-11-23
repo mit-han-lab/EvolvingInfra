@@ -3573,6 +3573,10 @@ class DeepseekV4AttnBackend(
         """Runs on every ratio 1/2 layer before its attention."""
         if forward_batch.forward_mode.is_idle():
             return
+        if run_compressor and hasattr(layer.indexer, "stash_head_weights"):
+            # Only this forward's compressor may hand the indexer head weights
+            # (_low_ratio_compress_fused); nothing from an earlier forward.
+            layer.indexer.stash_head_weights(None)
         if forward_batch.encoder_swa_replay:
             run_compressor = False
         if layer.layer_id == self.tail_source_kv_layer_id:
@@ -3827,6 +3831,17 @@ class DeepseekV4AttnBackend(
         core = self.forward_metadata.core_metadata
         compressor = layer.compressor
         layer_id = layer.layer_id
+        if (
+            projected is None
+            and extend_offsets is None
+            and getattr(compressor, "merged_weight", None) is not None
+            and layer.indexer is not None
+        ):
+            # Decode / verify: one GEMM also makes the indexer's head weights, which its
+            # scoring on this stream takes next (merge_index_head_weights). The kernels
+            # below read the projection's columns in place.
+            projected, head_weights = compressor.project_with_index_head_weights(x)
+            layer.indexer.stash_head_weights(head_weights)
         # Contiguous complex64 freqs_cis gives a real/imag-interleaved view without copying.
         freqs_cis = torch.view_as_real(layer.freqs_cis).flatten(-2)
         kv_cache = pool.get_extra_key_buffer(layer_id)

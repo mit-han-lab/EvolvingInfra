@@ -1,3 +1,4 @@
+// Adapted from SGLang python/sglang/kernels/jit/csrc/deepseek_v4/c1.cuh (commit 297e54fd10), modified for evolving-infra.
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
@@ -24,13 +25,16 @@ namespace sglang {
 /// `wkv` GEMM output and its RoPE position is `positions`, not `positions - 1`.
 /// `kv_output` is the pre-RoPE latent, for the index-K branch's `wk` projection.
 struct Compress1DecodeParams {
-  const bf16_t* __restrict__ kv_input;     // [num_tokens, kHeadDim] bf16
+  const bf16_t* __restrict__ kv_input;     // [num_tokens, kHeadDim] bf16, rows kv_input_stride apart
   bf16_t* __restrict__ kv_output;          // [num_tokens, kHeadDim] bf16, pre-RoPE
   const bf16_t* __restrict__ norm_weight;  // [kHeadDim] bf16
   const float* __restrict__ freqs_cis;     // [max_pos, kRopeDim] fp32, real/imag interleaved
   const void* __restrict__ positions;      // [num_tokens] PosT
   const void* __restrict__ out_loc;        // [num_tokens] LocT compressed slot; 0 marks a padded row
   uint8_t* __restrict__ kvcache;           // [npages, kPageBytes] uint8
+  // Elements from one input row to the next: kHeadDim when contiguous, more when the input is the
+  // compressor's columns of a wider GEMM output (the indexer's head weights after them).
+  int64_t kv_input_stride;
   float eps;
 };
 
@@ -97,7 +101,7 @@ __global__ __launch_bounds__(kHeadDim / kC1VecSize) void flash_c1_decode_kernel(
   bf16_vec_t latent;
   {
     bf16_vec_t input, weight;
-    input.load(params.kv_input + row * kHeadDim, tx);
+    input.load(params.kv_input + static_cast<int64_t>(row) * params.kv_input_stride, tx);
     weight.load(params.norm_weight, tx);
 
     // `project` already returns bf16 at ratio 1, so `finish`'s `.to(bfloat16)`
@@ -247,7 +251,8 @@ struct FlashCompress1Kernel {
 
   /// \brief RMSNorm + RoPE + fp4 fake-quant + the FlashMLA store, one launch.
   ///
-  /// \param kv_input `[num_tokens, kHeadDim]` bf16, the `wkv` projection.
+  /// \param kv_input `[num_tokens, kHeadDim]` bf16, the `wkv` projection; rows may sit further apart
+  ///        (the first `kHeadDim` columns of a wider GEMM output).
   /// \param kv_output `[num_tokens, kHeadDim]` bf16, the pre-RoPE latent.
   /// \param norm_weight `[kHeadDim]` bf16.
   /// \param freqs_cis `[max_pos, kRopeDim]` fp32, real/imag interleaved.
@@ -266,14 +271,20 @@ struct FlashCompress1Kernel {
     using namespace host;
 
     auto N = SymbolicSize{"num_tokens"};
+    auto S = SymbolicSize{"kv_input_stride"};
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLGPU>();
 
-    TensorMatcher({N, kHeadDim})  //
-        .with_dtype<bf16_t>()
-        .with_device(device_)
-        .verify(kv_input)
-        .verify(kv_output);
+    TensorMatcher({N, kHeadDim}).with_strides({S, 1}).with_dtype<bf16_t>().with_device(device_).verify(kv_input);
+    // Each lane loads one bf16x2, so the rows must stay 4-byte aligned.
+    RuntimeCheck(
+        N.unwrap() <= 1 || (S.unwrap() >= kHeadDim && S.unwrap() % 2 == 0),
+        "kv_input row stride ",
+        S.unwrap(),
+        " must cover ",
+        kHeadDim,
+        " columns and be even");
+    TensorMatcher({N, kHeadDim}).with_dtype<bf16_t>().with_device(device_).verify(kv_output);
     TensorMatcher({kHeadDim}).with_dtype<bf16_t>().with_device(device_).verify(norm_weight);
     // Real/imag interleaved, so the trailing dim is kRopeDim, not kRopeDim / 2.
     TensorMatcher({-1, kRopeDim}).with_dtype<fp32_t>().with_device(device_).verify(freqs_cis);
@@ -298,6 +309,7 @@ struct FlashCompress1Kernel {
         .positions = positions.data_ptr(),
         .out_loc = out_loc.data_ptr(),
         .kvcache = static_cast<uint8_t*>(kvcache.data_ptr()),
+        .kv_input_stride = S.unwrap(),
         .eps = eps,
     };
     const auto k = select(pos_dtype.is_type<int32_t>(), loc_dtype.is_type<int32_t>());

@@ -107,7 +107,10 @@ def index_q_rope_pack_weights(
                   columns of a merged ``wq_b`` output read in place.
 
     :param head_weights: ``[num_tokens, heads]`` bf16, the raw ``weights_proj``
-                         output (before the scale).
+                         output (before the scale); or fp32, which the kernel
+                         rounds to bf16 first, as ``weights_proj``'s bf16 output
+                         is rounded. Tokens may sit any stride apart, e.g. the
+                         indexer's columns of the compressor's GEMM output.
     :param weight_scale: ``softmax_scale * heads**-0.5``; rounded to fp32 in the
                          kernel exactly as torch rounds a Python scalar for a
                          bf16 tensor multiply.

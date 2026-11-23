@@ -139,9 +139,13 @@ def _index_q_and_weights(
     """fp4 index queries ``[rows, heads, 64]`` int8 with ``[rows, heads]`` packed
     ue8m0 scales, and fp32 head weights ``[rows, heads]``."""
     rows, heads = x.shape[0], indexer.n_local_heads
-    # The head weights need only x: issued first, they overlap a merged wq_b GEMM
-    # that project_q may wait for on another stream.
-    head_weights = indexer.head_weights_raw(x)
+    # The compressor's merged GEMM may have made them already (fp32 or bf16, strided;
+    # the kernel rounds fp32 to bf16 as weights_proj's own output is rounded).
+    head_weights = indexer.take_head_weights(rows)
+    if head_weights is None:
+        # They need only x: issued first, they overlap a merged wq_b GEMM that
+        # project_q may wait for on another stream.
+        head_weights = indexer.head_weights_raw(x)
     q = indexer.project_q(q_lora)
     q_fp4, q_sf, weights = index_q_rope_pack_weights(
         q.view(rows, heads, indexer.index_head_dim),

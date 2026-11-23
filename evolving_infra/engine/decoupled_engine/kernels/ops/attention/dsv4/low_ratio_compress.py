@@ -1,3 +1,4 @@
+# Adapted from SGLang python/sglang/kernels/ops/attention/dsv4/low_ratio_compress.py (commit 297e54fd10), modified for evolving-infra.
 """Fused ratio-1 and ratio-2 compressors: RMSNorm, RoPE and the FlashMLA cache
 write in one launch. The ratio-1 kernel is per token, so decode and extend share
 it; ratio 2 has a decode/verify entry point and an extend one.
@@ -65,7 +66,8 @@ def c1_decode_norm_rope_store(
     """RMSNorm ``kv_input`` and write the main KV slot, in a single launch.
 
     :param kv_input: ``[num_tokens, head_dim]`` bf16, the raw ``wkv`` projection
-                     output.
+                     output; rows may sit further apart (the first ``head_dim``
+                     columns of a wider GEMM output), with an even row stride.
     :param norm_weight: ``[head_dim]`` bf16, promoted to fp32 for the multiply.
     :param positions: ``[num_tokens]`` int32 or int64, indexed into ``freqs_cis``
                       as-is: at ratio 1 the latent stands for the token itself,
@@ -151,7 +153,10 @@ def c2_decode_norm_rope_store(
 ) -> torch.Tensor:
     """Pair-pool ``kv_input`` against ``kv_state``, RMSNorm, and write the main KV slot.
 
-    The cache store uses ``raw_out_loc // 2`` as its slot.
+    The cache store uses ``raw_out_loc // 2`` as its slot. ``kv_input`` is
+    ``[num_tokens, 2 * head_dim]`` fp32, ``| kv | score |``; its rows may sit further
+    apart (the first columns of a wider GEMM output), with a row stride that is a
+    multiple of 4. ``kv_state`` is contiguous.
 
     A padded graph row is marked by ``raw_out_loc == 0`` and writes nothing, but
     decode and verify rows issue their ring load before that check, so a padded
