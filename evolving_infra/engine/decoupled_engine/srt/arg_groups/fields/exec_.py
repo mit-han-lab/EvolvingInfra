@@ -180,6 +180,20 @@ class ExecFeatures(msgspec.Struct):
             resolvable=True,
         ),
     ] = None
+    enable_swa_branch_replay: A[
+        Optional[bool],
+        Arg(
+            help="DeepSeek-V4.1 SWA branch replay: when a prompt's cached full KV "
+            "runs past the last cached SWA window, as at a branch inside an "
+            "earlier prompt, reuse it up to one SWA window (rounded up to pages) "
+            "before its end and recompute the rest from an empty window, instead "
+            "of backing off to that window. Defaults on for supported "
+            "configurations. Not numerically equivalent to full prefill. Use "
+            "--no-enable-swa-branch-replay to back off as before.",
+            action=argparse.BooleanOptionalAction,
+            resolvable=True,
+        ),
+    ] = None
     sampling_mask_max_tokens: A[
         int,
         "The maximum number of token IDs in a returned sampling mask. Requests "

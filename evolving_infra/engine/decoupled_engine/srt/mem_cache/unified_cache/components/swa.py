@@ -22,6 +22,7 @@ from decoupled_engine.srt.mem_cache.hicache_storage import (
     PoolTransfer,
     PoolTransferResult,
 )
+from decoupled_engine.srt.mem_cache.radix_cache import RadixKey
 from decoupled_engine.srt.mem_cache.unified_cache.cache_action import (
     FreeComponentDeviceSlot,
     FreeComponentHostSlot,
@@ -529,13 +530,15 @@ class SWAComponent(TreeComponent):
         )
 
     def _recover_from_incoming(
-        self, *, node, incoming_full, start, end, result, cache_actions
+        self, *, node, incoming_full, start, end, result, cache_actions, keep_full
     ):
         full_cd = node.component_data[BASE_COMPONENT_TYPE]
         old_full = full_cd.value
         # A locked SWA tombstone also has Full locked, so only an unlocked
-        # Full value can be replaced by the incoming ids.
-        if full_cd.lock_ref > 0:
+        # Full value can be replaced by the incoming ids. An SWA branch replay's
+        # incoming Full was recomputed from an empty window (keep_full): the
+        # node keeps its own Full and takes only the incoming SWA.
+        if full_cd.lock_ref > 0 or keep_full:
             cache_actions.append(
                 RecoverSWAWithLockedFull(node.id, old_full, incoming_full)
             )
@@ -590,6 +593,7 @@ class SWAComponent(TreeComponent):
                 end=end,
                 result=result,
                 cache_actions=cache_actions,
+                keep_full=0 < params.swa_replay_start <= live_start,
             )
             if not self._independent:
                 consumed_from = min(consumed_from, live_start - total_prefix_len)
@@ -1296,6 +1300,19 @@ class SWAComponent(TreeComponent):
         insert_params.set_evicted_seqlen(
             self.component_type, req.kv.get_evicted_seqlen(self.component_type)
         )
+        replay_start = getattr(req, "swa_valid_start", 0)
+        if replay_start:
+            # SWA branch replay: existing nodes keep their own Full KV.
+            insert_params.swa_replay_start = replay_start
+            if self._host_only_on_path(req, token_ids_len):
+                # The insert would restore that node's Full from this
+                # request's recomputed pages; insert nothing new instead. The
+                # insert then makes no leaf, so the request's own window still
+                # slides with what it has computed.
+                insert_params.swa_window_key_len = token_ids_len - int(
+                    self.tree_core.is_eagle
+                )
+                return req.kv.cache_protected_len
 
         # A recurrent checkpoint must stay attached to its exact token prefix.
         # Let MambaComponent select the insertion length for hybrid caches.
@@ -1315,6 +1332,19 @@ class SWAComponent(TreeComponent):
         insert_params.swa_branching_seqlen = branching_seqlen
         return effective_cache_len
 
+    def _host_only_on_path(self, req: Req, token_ids_len: int) -> bool:
+        """Whether the tree holds part of the request's first ``token_ids_len``
+        tokens with Full on the host tier only, past its device-resident part:
+        a node an insert would restore from the request's pages."""
+        key = RadixKey(
+            req.full_untruncated_fill_ids,
+            req.extra_key,
+            limit=token_ids_len,
+            cache_salt=req.cache_salt,
+        )
+        device_len, _, _ = self.tree_core.match_full_device_prefix(key)
+        return self.tree_core.match_full_prefix_len(key) > device_len
+
     def _free_out_of_window_slots(self, req: Req, pre_len: int) -> None:
         if self.uniform_lifecycle or self.sliding_window_size is None:
             return
@@ -1331,6 +1361,8 @@ class SWAComponent(TreeComponent):
     def free_out_of_window_slots(
         self, req: Req, pre_len: int, insert_params: InsertParams
     ) -> None:
+        if insert_params.swa_window_key_len is not None:
+            pre_len = max(pre_len, insert_params.swa_window_key_len - 1)
         self._free_out_of_window_slots(req, pre_len)
         insert_params.set_evicted_seqlen(
             self.component_type, req.kv.get_evicted_seqlen(self.component_type)
