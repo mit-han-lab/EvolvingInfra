@@ -3133,6 +3133,17 @@ class DeepseekV4AttnBackend(
             and not is_cp_active(forward_batch)
             and not self.mega_attn
         )
+        # SWA branch replay: a request reads no SWA below its swa_valid_start.
+        swa_floor = None
+        floors = getattr(forward_batch, "swa_valid_starts", None)
+        if floors is not None and request_layout is None:
+            # DP padding may add requests past the real ones; they get 0.
+            padding = [0] * (forward_batch.seq_lens.shape[0] - len(floors))
+            swa_floor = async_h2d(
+                list(floors) + padding,
+                dtype=torch.int32,
+                device=forward_batch.seq_lens.device,
+            )
         return SparsePrefillChunkCache.build(
             seq_lens=forward_batch.seq_lens.to(torch.int32),
             extend_seq_lens=extend_seq_lens.to(torch.int32),
@@ -3154,6 +3165,7 @@ class DeepseekV4AttnBackend(
             workspace_budget_rows=getattr(
                 self.sparse_prefill_kv_buffer, "budget_rows", 0
             ),
+            swa_floor=swa_floor,
         )
 
     @staticmethod

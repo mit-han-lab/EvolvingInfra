@@ -11,7 +11,8 @@ often to 0, although every FULL page was cached. With SWA branch replay the matc
 before the branch point; the request recomputes the rest from an empty window.
 
 Needs the engine (decoupled_engine), DeepSeek-V4.1's geometry: page 256, SWA window 128, so R = 256. Real paged
-pools and a real radix tree. The host-tier test needs CUDA (the HiCache controller); the others run on CPU.
+pools and a real radix tree. The host-tier tests (the HiCache controller) and the sparse-prefill test (Triton
+kernels) need CUDA; the others run on CPU.
 """
 import dataclasses
 import unittest
@@ -87,6 +88,39 @@ def _match(cache, tokens):
     return cache.match_prefix(MatchPrefixParams(key=RadixKey(array("q", tokens))))
 
 
+def _new_req(req_to_token_pool, tokens):
+    from decoupled_engine.srt.managers.schedule_batch import Req
+    from decoupled_engine.srt.sampling.sampling_params import SamplingParams
+
+    req = Req(
+        rid="replay", origin_input_text="", origin_input_ids=array("q", tokens),
+        sampling_params=SamplingParams(temperature=0, max_new_tokens=1),
+    )
+    req.full_untruncated_fill_ids = req.origin_input_ids
+    req_to_token_pool.alloc([req])
+    return req
+
+
+def _prefill_replay(cache, req, own):
+    """The scheduler's prefill of an admitted replay match: the request locks its reused prefix and computes the
+    rest of its prompt into its own slots `own`, reading no SWA below its first row (prepare_for_extend)."""
+    start = req.prefix_len
+    req.kv.cache_protected_len = start
+    req.lock = cache.lock(req.last_node)
+    row = torch.cat([cache.path_device_indices(req.last_node), own])
+    cache.req_to_token_pool.write((req.kv.req_pool_idx, slice(0, len(row))), row)
+    req.kv.kv_committed_len = len(row)
+    req.swa_valid_start, req.swa_branch_replay = start, False
+
+
+def _replay(allocator, cache, tokens):
+    """Admit `tokens` (match_kv_cache) and prefill them; returns the request and the match."""
+    req = _new_req(cache.req_to_token_pool, tokens)
+    match = match_kv_cache(req, cache, req.full_untruncated_fill_ids)
+    _prefill_replay(cache, req, allocator.alloc(len(tokens) - req.prefix_len))
+    return req, match
+
+
 def test_a_branch_inside_an_earlier_prompt_reuses_its_full_kv_up_to_one_window_before_the_branch():
     allocator, cache = _cache()
     _cache_prompt(allocator, cache, EARLIER, swa_from=KEPT_TAIL)
@@ -140,23 +174,33 @@ def test_a_branch_within_one_replay_of_the_last_window_is_a_plain_hit():
 def test_the_window_a_replay_caches_at_the_branch_point_serves_the_next_branch_there():
     allocator, cache = _cache()
     _cache_prompt(allocator, cache, EARLIER, swa_from=KEPT_TAIL)
-    prompt = EARLIER[: 5 * PAGE] + _pages(3, 100_000)
-    match = _match(cache, prompt)
-    start, branch = match.device_prefix_len, match.swa_branching_seqlen
-    # The request computed [start, branch) in its own slots; its insert at the branch point (the chunk insert
-    # of SWAComponent.prepare_for_caching_req) caches that window.
-    own = allocator.alloc(branch - start)
-    params = InsertParams(
-        key=RadixKey(array("q", prompt[:branch])),
-        value=torch.cat([cache.path_device_indices(match.last_device_node), own]),
-        prev_prefix_len=start,
-        swa_branching_seqlen=branch,
-    )
-    params.set_evicted_seqlen(SWA, start)
-    cache.insert(params)
+    req, match = _replay(allocator, cache, EARLIER[: 5 * PAGE] + _pages(3, 100_000))
+    branch = match.swa_branching_seqlen
+    # The chunk insert at the branch point (SWAComponent.prepare_for_caching_req) caches the window there.
+    cache.checkpoint(req, up_to=branch)
     again = _match(cache, EARLIER[: 5 * PAGE] + _pages(3, 200_000))
     assert again.device_prefix_len == branch
     assert not again.swa_branch_replay
+
+
+def test_a_replays_insert_keeps_the_earlier_prompts_full_kv_below_the_branch():
+    """The replay recomputed [F', F) from an empty window, so its FULL KV there is not the earlier prompt's: the
+    tree keeps its own FULL pages and takes only the request's SWA window (RecoverSWAWithLockedFull)."""
+    allocator, cache = _cache()
+    value = allocator.alloc(len(EARLIER))
+    original = value.clone()
+    _cache_prompt(allocator, cache, EARLIER, swa_from=KEPT_TAIL, value=value)
+    req, match = _replay(allocator, cache, EARLIER[: 5 * PAGE] + _pages(3, 100_000))
+    start, branch = match.device_prefix_len, match.swa_branching_seqlen
+    cache.checkpoint(req, up_to=branch)
+    # An exact continuation of the earlier prompt (no replay of its own) reads [F', F) from the tree.
+    cont = _match(cache, EARLIER + _pages(1, 300_000))
+    assert cont.device_prefix_len == len(EARLIER) and not cont.swa_branch_replay
+    path = cache.path_device_indices(cont.last_device_node)
+    assert torch.equal(path[start:branch], original[start:branch]), (
+        f"the replay's insert replaced the earlier prompt's FULL KV on [{start}, {branch}) with the pages it "
+        "recomputed from an empty window"
+    )
 
 
 def _resolve(monkeypatch, **changes):
@@ -209,19 +253,53 @@ def test_an_explicit_swa_branch_replay_on_an_unsupported_config_is_refused(monke
         _resolve(monkeypatch, enable_swa_branch_replay=True, dsv4_attn_backend="trtllm")
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="the HiCache controller needs CUDA")
-def test_a_branch_whose_full_kv_is_on_the_host_tier_loads_full_up_to_the_replay_start():
-    """The branch's FULL KV is only on the host tier (L2): the replay is a host hit, and its load-back restores
-    FULL only, since the matched path holds no SWA on any tier."""
+needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+
+
+def _host_tier_replay(kit):
+    """The earlier prompt with FULL on the host tier only (L2), and a request branching inside it at 5 pages,
+    admitted with its replay match and loaded back as the scheduler does. Returns (cache, allocator, req, match,
+    loaded, node)."""
     from unittest import mock
 
     from decoupled_engine.srt.mem_cache.unified_cache.tree_core_registry import _TREE_CORE_REGISTRY
-    from decoupled_engine.test.kits.unified_radix_cache.config import CacheConfig
     from decoupled_engine.test.kits.unified_radix_cache.fixtures import build_fixture
-    from decoupled_engine.test.kits.unified_radix_cache.mixins import UnifiedRadixCacheFixtures
     from decoupled_engine.test.kits.unified_radix_cache.unified_tree_core_inspector import (
         UnifiedTreeCoreInspector,
     )
+
+    kit_cache, allocator, req_to_token_pool = build_fixture(kit.cfg)
+    params = dataclasses.replace(kit_cache.cache_init_params, tree_core_backend="python")
+    params.swa_branch_replay = True
+    # The kit's backup and load-back steps walk the tree through its inspection interface.
+    with mock.patch.dict(_TREE_CORE_REGISTRY, {"python": UnifiedTreeCoreInspector}):
+        cache = UnifiedRadixCache(params)
+    cache.cache_init_params = params
+    kit._init_hicache(cache)
+    value = kit._alloc(allocator, len(EARLIER))
+    _cache_prompt(allocator, cache, EARLIER, swa_from=KEPT_TAIL, value=value)
+    kit._backup_tree(cache)
+    cache.evict(EvictParams(num_tokens=len(EARLIER)))  # FULL stays on the host tier only
+
+    req = kit._make_req(req_to_token_pool)
+    tokens = array("q", EARLIER[: 5 * PAGE] + _pages(3, 100_000))
+    req.origin_input_ids = req.full_untruncated_fill_ids = tokens
+    match = match_kv_cache(req, cache, tokens)
+    loaded, node = cache.init_load_back(
+        InitLoadBackParams(best_match_node=req.best_match_node, host_hit_length=req.host_hit_length, req=req)
+    )
+    if loaded:
+        assert cache.ready_to_load_host_cache() != -1
+        for ack in list(cache.cache_controller.ack_load_queue):
+            ack.finish_event.synchronize()
+        cache.loading_check()
+    kit._release_ongoing_load_back_locks(cache)
+    return cache, allocator, req, match, loaded, node
+
+
+def _host_tier_kit():
+    from decoupled_engine.test.kits.unified_radix_cache.config import CacheConfig
+    from decoupled_engine.test.kits.unified_radix_cache.mixins import UnifiedRadixCacheFixtures
 
     class Kit(UnifiedRadixCacheFixtures, unittest.TestCase):
         cfg = CacheConfig(
@@ -232,43 +310,122 @@ def test_a_branch_whose_full_kv_is_on_the_host_tier_loads_full_up_to_the_replay_
         def runTest(self):
             pass
 
-    kit = Kit()
-    try:
-        kit_cache, allocator, req_to_token_pool = build_fixture(kit.cfg)
-        params = dataclasses.replace(kit_cache.cache_init_params, tree_core_backend="python")
-        params.swa_branch_replay = True
-        # The kit's backup and load-back steps walk the tree through its inspection interface.
-        with mock.patch.dict(_TREE_CORE_REGISTRY, {"python": UnifiedTreeCoreInspector}):
-            cache = UnifiedRadixCache(params)
-        cache.cache_init_params = params
-        kit._init_hicache(cache)
-        value = kit._alloc(allocator, len(EARLIER))
-        _cache_prompt(allocator, cache, EARLIER, swa_from=KEPT_TAIL, value=value)
-        kit._backup_tree(cache)
-        cache.evict(EvictParams(num_tokens=len(EARLIER)))  # FULL stays on the host tier only
+    return Kit()
 
+
+@needs_cuda  # the HiCache controller
+def test_a_branch_whose_full_kv_is_on_the_host_tier_loads_full_up_to_the_replay_start():
+    """The branch's FULL KV is only on the host tier (L2): the replay is a host hit, and its load-back restores
+    FULL only, since the matched path holds no SWA on any tier."""
+    kit = _host_tier_kit()
+    try:
+        cache, _, req, match, loaded, node = _host_tier_replay(kit)
         branch = 5 * PAGE
-        req = kit._make_req(req_to_token_pool)
-        tokens = array("q", EARLIER[:branch] + _pages(3, 100_000))
-        req.origin_input_ids = req.full_untruncated_fill_ids = tokens
-        match = match_kv_cache(req, cache, tokens)
         assert (match.device_prefix_len, match.host_hit_length) == (0, branch - REPLAY), (
             f"device {match.device_prefix_len} + host {match.host_hit_length} although FULL is on the host "
             f"tier up to {branch}"
         )
         assert req.swa_branch_replay
-
-        loaded, node = cache.init_load_back(
-            InitLoadBackParams(
-                best_match_node=req.best_match_node, host_hit_length=req.host_hit_length, req=req
-            )
-        )
         assert loaded == branch - REPLAY
-        assert cache.ready_to_load_host_cache() != -1
-        for ack in list(cache.cache_controller.ack_load_queue):
-            ack.finish_event.synchronize()
-        cache.loading_check()
         assert len(cache.path_device_indices(node)) == branch - REPLAY
-        kit._release_ongoing_load_back_locks(cache)
     finally:
         kit.doCleanups()
+
+
+@needs_cuda  # the HiCache controller
+def test_a_replay_leaves_a_host_only_branch_with_the_earlier_prompts_full_kv():
+    """[F', F) of the earlier prompt is still on the host tier only when the replay inserts: an insert through
+    that node would put the request's recomputed pages on it as its device FULL KV, so the request inserts
+    nothing past its reused prefix. Its own SWA window still slides with what it has computed."""
+    kit = _host_tier_kit()
+    try:
+        cache, allocator, req, _, loaded, node = _host_tier_replay(kit)
+        req.prefix_len, req.last_node = loaded, node
+        computed = len(req.full_untruncated_fill_ids)
+        _prefill_replay(cache, req, kit._alloc(allocator, computed - loaded))
+        cache.checkpoint(req, up_to=computed)  # a chunk-boundary insert of the whole prompt
+        key = RadixKey(array("q", EARLIER))
+        device_len, _, _ = cache.tree_core.match_full_device_prefix(key)
+        assert device_len == loaded, (
+            f"the replay's insert restored the earlier prompt's host-only [{loaded}, {device_len}) on the GPU "
+            "from the pages it recomputed from an empty window"
+        )
+        assert cache.tree_core.match_full_prefix_len(key) == len(EARLIER)
+        # The window keeps the last ceil_page(window) rows below page_floor(computed).
+        assert req.kv.get_evicted_seqlen(SWA) == computed - 2 * PAGE
+    finally:
+        kit.doCleanups()
+
+
+@needs_cuda  # the sparse-prefill index kernels are Triton
+def test_the_sparse_prefill_of_a_replay_reads_no_swa_below_its_first_row():
+    """P's encoder layers run the sparse FlashMLA prefill, whose chunk cache gathers each request's SWA window
+    through full_to_swa. Below a replay's first row the tree holds no SWA (full_to_swa maps those pages to the
+    padding slot 0), so every row's window stops at Req.swa_valid_start, in SWA-only and compressed layers
+    (DeepseekV4AttnBackend._build_sparse_prefill_chunk_cache, shared by the BF16, Q8KV8 and MegaAttention
+    prefills). A request without a replay in the same batch keeps its whole window."""
+    from types import SimpleNamespace
+
+    from decoupled_engine.srt.layers.attention.deepseek_v4_backend import DeepseekV4AttnBackend
+
+    dev = torch.device("cuda")
+    start = 4 * PAGE  # request 0 replays from here: its prefix pages have FULL only
+    seq_lens, extend = [start + 2 * PAGE, 2 * PAGE], [2 * PAGE, PAGE]
+    req_to_token = torch.arange(2 * 4096, dtype=torch.int32).reshape(2, 4096)
+    full_to_swa = torch.zeros(2 * 4096 + 1, dtype=torch.int64)
+    full_to_swa[-1] = -1  # as SWATokenToKVPoolAllocator builds it
+    full_to_swa[start : seq_lens[0]] = torch.arange(1000, 1000 + extend[0])
+    full_to_swa[4096 : 4096 + seq_lens[1]] = torch.arange(5000, 5000 + seq_lens[1])
+    rows = torch.cat([torch.arange(s - e + 1, s + 1) for s, e in zip(seq_lens, extend)]).to(torch.int32)
+    backend = SimpleNamespace(
+        sparse_prefill_kv_buffer=SimpleNamespace(forget_head=lambda: None, budget_rows=0),
+        forward_metadata=SimpleNamespace(late_layer_tail=None),
+        mega_attn=False,
+        req_to_token=req_to_token.to(dev),
+        token_to_kv_pool=SimpleNamespace(
+            full_to_swa_index_mapping=full_to_swa.to(dev), get_swa_key_page_size=lambda: 64
+        ),
+    )
+    batch = SimpleNamespace(
+        seq_lens=torch.tensor(seq_lens, device=dev),
+        seq_lens_cpu=torch.tensor(seq_lens),
+        extend_seq_lens=torch.tensor(extend, device=dev),
+        extend_seq_lens_cpu=extend,
+        req_pool_indices=torch.tensor([0, 1], device=dev),
+        swa_valid_starts=[start, 0],  # ForwardBatch.init_new: each request's Req.swa_valid_start
+    )
+    num_rows = sum(extend)
+    cache = DeepseekV4AttnBackend._build_sparse_prefill_chunk_cache(
+        backend, batch, SimpleNamespace(request_window_layout=None, seq_lens_casual=rows.to(dev)),
+        num_qo_tokens=num_rows,
+    )
+    first_pos, offsets = cache.swa_first_pos.tolist(), cache.swa_offsets.tolist()
+    slots = cache.swa_token_ids.tolist()
+    # A compressed layer (ratio 2, one top-k column) combines the same windows behind its top-k entries.
+    cache.ensure_compressed(2, torch.zeros((num_rows, 12), dtype=torch.int32, device=dev), 64)
+    c2_indices, c2_lens = cache.combine_compressed(2, torch.full((num_rows, 1), -1, dtype=torch.int32, device=dev))
+    c2_swa_base = cache.compressed[2].swa_base.tolist()
+
+    def windows(indices, lens, swa_base, ratio, topk):
+        """Each row's SWA window, behind its top-k entries, as (positions, SWA slots)."""
+        out, indices, lens = [], indices.tolist(), lens.tolist()
+        for row, pos in enumerate((rows - 1).tolist()):
+            r = 0 if row < extend[0] else 1
+            at = [e - swa_base[r] for e in indices[row][min((pos + 1) // ratio, topk) : lens[row]]]
+            out.append(([first_pos[r] + a for a in at], [slots[offsets[r] + a] for a in at]))
+        return out
+
+    for name, got in (
+        ("SWA-only", windows(cache.c0_combined_indices, cache.c0_combined_lens, offsets[:-1], 1, 0)),
+        ("compressed", windows(c2_indices, c2_lens, c2_swa_base, 2, 1)),
+    ):
+        replay, plain = got[: extend[0]], got[extend[0] :]
+        below = [(p, s) for positions, rslots in replay for p, s in zip(positions, rslots) if p < start]
+        assert not below, (
+            f"{name}: the replay's rows read {len(below)} SWA rows below its swa_valid_start {start}, from SWA "
+            f"slot(s) {sorted({s for _, s in below})}"
+        )
+        assert replay[0] == ([start], [1000])  # the first row's window is that row alone
+        assert replay[WINDOW - 1][0] == list(range(start, start + WINDOW))
+        first = seq_lens[1] - extend[1]
+        assert plain[0][0] == list(range(first - WINDOW + 1, first + 1))

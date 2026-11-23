@@ -2373,9 +2373,10 @@ class UnifiedRadixCache(BasePrefixCache):
         at that prompt's tail. The match then ends at F - R
         (R = _swa_branch_replay_len) instead of at the window: a FULL-only match
         of that prefix, on device or host. The request recomputes the rest from
-        an empty window (Req.swa_valid_start), and its insert at F caches the
-        window there, as after a match that backs off. A match that ends at a
-        reusable window, or within R of the branch point, is unchanged.
+        an empty window (Req.swa_valid_start), and its insert at F caches its
+        window there on the tree's own FULL (InsertParams.swa_replay_start). A
+        match that ends at a reusable window, or within R of the branch point,
+        is unchanged.
 
         Adapted from DeepInfer doc/inference_deployment_qa.md (the hit backs off
         one recomputation window when the SWA cache misses) and

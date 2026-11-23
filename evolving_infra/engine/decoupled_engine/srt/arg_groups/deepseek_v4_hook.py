@@ -310,10 +310,12 @@ def validate_deepseek_v41_encoder_replay_budget(server_args: ServerArgs) -> None
 
 def resolve_swa_branch_replay(server_args: ServerArgs) -> None:
     """--enable-swa-branch-replay on DeepSeek-V4.1: on by default where the radix
-    tree owns paged SWA and the prefill attention floors a request's SWA window at
-    its swa_valid_start. The floor covers every per-position state the tree drops
+    tree owns paged SWA and every prefill attention path (paged, the sparse
+    FlashMLA prefill, the decoder tails) floors a request's SWA window at its
+    swa_valid_start. The floor covers every per-position state the tree drops
     with SWA only when no layer keeps a compressor state in SWA pages (ratios 4
-    and 128 do)."""
+    and 128 do). The radix cache can still keep the mode off and log why
+    (UnifiedRadixCache._resolve_swa_branch_replay)."""
     cfg = resolving_view(server_args)
     model_config = model_config_of(server_args)
     text_config = getattr(model_config, "hf_text_config", model_config.hf_config)

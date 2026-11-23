@@ -2063,6 +2063,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         # compressor slots as an eager prefill.
         static_forward_batch.encoder_swa_replay = forward_batch.encoder_swa_replay
         static_forward_batch.encoder_swa_row_floor = forward_batch.encoder_swa_row_floor
+        # SWA branch replay: the sparse prefill's chunk cache reads it per request.
+        static_forward_batch.swa_valid_starts = forward_batch.swa_valid_starts
         static_forward_batch.encoder_swa_compress_rows = (
             forward_batch.encoder_swa_compress_rows
         )
