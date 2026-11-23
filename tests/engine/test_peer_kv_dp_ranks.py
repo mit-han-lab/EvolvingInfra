@@ -73,13 +73,21 @@ class _Controller:
         raise AssertionError(f"the prefetch reached the cache controller ({name})")
 
 
-def tree(components, replay=False, attn_dp_size=4):
+class _GatedTree(UnifiedRadixCache):
+    """A radix cache whose other attributes fail the test: a dropped hint never gets past the pull gate."""
+
+    def __getattr__(self, name):
+        raise AssertionError(f"the prefetch went on past the pull gate ({name})")
+
+
+def tree(components, replay=False, attn_dp_size=4, cls=UnifiedRadixCache):
     # A radix cache with only what the pull gate reads (and a peer KV backend).
-    t = object.__new__(UnifiedRadixCache)
+    t = object.__new__(cls)
     t.tree_core = types.SimpleNamespace(enable_storage=True)
     t.tree_components = tuple(components)
     t.swa_branch_replay = replay
     t.attn_dp_size = attn_dp_size
+    t._peer_pull_drop_logged = False
     t.cache_controller = _Controller()
     return t
 
@@ -101,8 +109,10 @@ def test_a_dp_attention_reader_takes_only_a_pull_of_the_full_kv(components, repl
 def test_a_hint_on_a_hybrid_tree_without_branch_replay_issues_no_lookup():
     # DP attention, FULL + SWA, no replay: the hint is dropped before any lookup,
     # so no owner leases pages for it and the request computes its prefix.
-    t = tree((FULL, SWA), replay=False)
-    assert t.prefetch_from_storage(object(), 0, list(range(4096)), kv_pull_hint=dict(HINT)) is None
+    t = tree((FULL, SWA), replay=False, cls=_GatedTree)
+    request = types.SimpleNamespace(rid="rid-1")
+    assert t.prefetch_from_storage(request, 0, list(range(4096)), kv_pull_hint=dict(HINT)) is None
+    assert t._peer_pull_drop_logged
 
 
 class _Lease:

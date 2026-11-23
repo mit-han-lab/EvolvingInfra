@@ -770,6 +770,7 @@ fn log_decision_line(input: &PlaceInput, selected: &Candidate, decision: &Value)
         local_hit_tokens = selected.local_hit,
         placement_cost = decision["cost"].as_f64().unwrap_or(0.0),
         copy_price = decision["copy_price"].as_f64().unwrap_or(0.0),
+        copy_price_raw = decision["copy_price_raw"].as_f64().unwrap_or(f64::NAN),
         prefill_rate_tokens_per_s = decision["prefill_rate_tokens_per_s"].as_f64().unwrap_or(0.0),
         fallback_reason = decision["fallback_reason"].as_str().unwrap_or("none"),
         q_source = decision["q_source"].as_str().unwrap_or("-"),
