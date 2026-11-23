@@ -62,7 +62,8 @@ cost(P) = backlog(P) + uncached(P) + R · max(0, fetch_time − backlog(P) / R) 
   (`--enable-prefill-work-snapshot`). With `--prefill-wait forecast` (the default) it is `R`
   times the P's forecast wait (below).
 - `uncached(P)`: what P still has to compute for this request after any fetch.
-- `fetched(P)`: tokens P would fetch from a peer, the best holder's prefix minus P's own. Below
+- `fetched(P)`: tokens P would fetch from a peer and then not compute: the best holder's prefix,
+  less the tokens P replays at the end of a pulled prefix (below), minus P's own. Below
   `--kv-pull-hint-min-incremental-tokens` there is no fetch.
 - The fetch time (`--fetch-fixed-ms`, `--fetch-ms-per-100k-tokens`) is charged only where P's
   queue does not hide it. `R` (`--prefill-rate-tokens-per-s`) converts seconds to tokens
@@ -140,6 +141,13 @@ replays one window before the prefix's end. Without it, a P without DP attention
 owner's deepest prefix with a window. Under DP attention a P takes a pull only of the full KV (a
 model whose cache is the full KV only, or SWA branch replay); it drops any other pull hint and
 computes the prefix.
+
+Each worker reports in `/server_info` (the internal state `peer_kv_pull` of each rank) whether its
+ranks take a pull and how many tokens a request recomputes at the end of a pulled prefix (the
+replayed window, 256 on DeepSeek-V4.1; 0 for an exact pull). The cost function gives no pull hint
+to a worker whose ranks take none, so it prices no pull there, and credits a pull with the prefix
+the reader then matches: the source's prefix less that replay. A worker that does not report is
+hinted as one that takes every pull without a replay.
 
 ## Picking D
 

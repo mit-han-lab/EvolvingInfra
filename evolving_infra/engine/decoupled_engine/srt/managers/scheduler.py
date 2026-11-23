@@ -7127,6 +7127,10 @@ class Scheduler(
         tree_cache = getattr(self, "tree_cache", None)
         if getattr(tree_cache, "dsv4_uniform_swa_residency", "full") == "window":
             ei_state["dsv4_window"] = tree_cache.dsv4_window_info()
+        # The peer KV pulls this rank takes: the router hints and prices a
+        # pull only for a reader that takes one, net of its replay.
+        if hasattr(tree_cache, "peer_pull_info"):
+            ei_state["peer_kv_pull"] = tree_cache.peer_pull_info()
         if ei_state:
             from decoupled_engine.srt.utils.msgspec_utils import msgspec_to_builtins
 

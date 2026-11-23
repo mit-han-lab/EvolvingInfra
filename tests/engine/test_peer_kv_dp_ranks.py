@@ -106,6 +106,26 @@ def test_a_dp_attention_reader_takes_only_a_pull_of_the_full_kv(components, repl
     assert tree(components, replay, attn_dp_size).peer_pull_reads_full_only() is takes
 
 
+@pytest.mark.parametrize(
+    "components, replay, attn_dp_size, info",
+    [
+        ((FULL, SWA), True, 4, {"takes": True, "replay_tokens": 256}),  # V4.1: FULL-only pull, one window replayed
+        ((FULL, SWA), False, 4, {"takes": False, "replay_tokens": 0}),  # the pull would read SWA: none taken
+        ((FULL,), False, 4, {"takes": True, "replay_tokens": 0}),  # FULL-only tree: an exact pull
+        ((FULL, SWA), False, 1, {"takes": True, "replay_tokens": 0}),  # no DP attention: exact up to a window
+    ],
+)
+def test_a_rank_reports_the_pulls_it_takes_and_their_replay(components, replay, attn_dp_size, info):
+    # The router reads this (/server_info internal state `peer_kv_pull`) to hint and
+    # price a pull only for a reader that takes one, net of the tokens it replays.
+    t = tree(components, replay, attn_dp_size)
+    t._swa_branch_replay_len = 256 if replay else 0
+    assert t.peer_pull_info() == info
+    # Without a peer KV backend no rank takes a pull.
+    t.cache_controller = None
+    assert t.peer_pull_info() == {"takes": False, "replay_tokens": 0}
+
+
 def test_a_hint_on_a_hybrid_tree_without_branch_replay_issues_no_lookup():
     # DP attention, FULL + SWA, no replay: the hint is dropped before any lookup,
     # so no owner leases pages for it and the request computes its prefix.
