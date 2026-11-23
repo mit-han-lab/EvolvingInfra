@@ -238,19 +238,27 @@ class MegaMoeActiveSlots:
 def mega_moe_active_slots(experts) -> Optional[MegaMoeActiveSlots]:
     """The active-slot store of ``experts``, or None when the kernel addresses
     every resident row. Built (and filled) on first use, which
-    ``allocate_mega_moe_buffers`` makes happen before the KV cache is sized."""
+    ``allocate_mega_moe_buffers`` makes happen before the KV cache is sized.
+
+    A layer's store follows the placement it is dispatched by: the target's, or
+    for a draft layer the draft's own (``get_draft_expert_location_metadata``,
+    a balancer group of its own), indexed by the draft's layer ids."""
     cached = getattr(experts, "_mega_moe_active_slots", False)
     if cached is not False:
         return cached
     from decoupled_engine.srt.eplb.expert_location import (
+        get_draft_expert_location_metadata,
         get_global_expert_location_metadata,
     )
     from decoupled_engine.srt.runtime_context import get_parallel
 
     slots = None
-    metadata = (
-        get_global_expert_location_metadata() if experts.uses_expert_location else None
-    )
+    if experts.uses_expert_location:
+        metadata = get_global_expert_location_metadata()
+    elif getattr(experts, "is_draft", False):
+        metadata = get_draft_expert_location_metadata()
+    else:
+        metadata = None
     layout = metadata.active_layout if metadata is not None else None
     if layout is not None and layout.store:
         if experts.num_fused_shared_experts:
@@ -267,11 +275,13 @@ def mega_moe_active_slots(experts) -> Optional[MegaMoeActiveSlots]:
     return slots
 
 
-def refresh_mega_moe_active_slots() -> None:
-    """After a switch of the active set (``set_active_replicas``): copy every
-    store's new active rows."""
+def refresh_mega_moe_active_slots(metadata=None) -> None:
+    """After a switch of the active set (``set_active_replicas``): copy the new
+    active rows of every store of that placement (``metadata``), or of every
+    store. A draft switch does not copy the target's stores again."""
     for slots in _MEGA_MOE_ACTIVE_SLOTS:
-        slots.refresh()
+        if metadata is None or slots.metadata is metadata:
+            slots.refresh()
 
 
 def _mega_moe_num_experts(experts) -> int:

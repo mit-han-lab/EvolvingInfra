@@ -19,6 +19,7 @@ pytest.importorskip("decoupled_engine")
 
 import torch.distributed as dist  # noqa: E402
 
+from decoupled_engine.srt.eplb import active_replicas  # noqa: E402
 from decoupled_engine.srt.eplb import eplb_manager  # noqa: E402
 from decoupled_engine.srt.eplb import expert_distribution as ed  # noqa: E402
 from decoupled_engine.srt.eplb import expert_location as el  # noqa: E402
@@ -63,22 +64,22 @@ def decode_group():
     config.restore()
 
 
-def _experts(layer=1, shared=0):
+def _experts(layer=1, shared=0, num_rows=ROWS):
     """One layer's experts on a rank: row r of every weight holds r. The scales are MN-major,
     as DeepGEMM lays them out (strides (k * mn, 1, mn))."""
-    rows = torch.arange(ROWS, dtype=torch.float32).view(ROWS, 1, 1).expand(ROWS, 2, 3).contiguous()
-    packed = torch.arange(ROWS, dtype=torch.uint8).view(ROWS, 1).expand(ROWS, 4).contiguous()
-    scales = torch.empty_strided((ROWS, 8, 3), (24, 1, 8), dtype=torch.int32)
-    scales.copy_(torch.arange(ROWS, dtype=torch.int32).view(ROWS, 1, 1).expand(ROWS, 8, 3))
+    rows = torch.arange(num_rows, dtype=torch.float32).view(num_rows, 1, 1).expand(num_rows, 2, 3).contiguous()
+    packed = torch.arange(num_rows, dtype=torch.uint8).view(num_rows, 1).expand(num_rows, 4).contiguous()
+    scales = torch.empty_strided((num_rows, 8, 3), (24, 1, 8), dtype=torch.int32)
+    scales.copy_(torch.arange(num_rows, dtype=torch.int32).view(num_rows, 1, 1).expand(num_rows, 8, 3))
     return SimpleNamespace(
         layer_id=layer,
         uses_expert_location=True,
         num_fused_shared_experts=shared,
-        num_experts=EP * ROWS,
-        w13_weight=torch.empty(ROWS, 1),
+        num_experts=EP * num_rows,
+        w13_weight=torch.empty(num_rows, 1),
         mega_l1_weights=(packed, scales),
         mega_l2_weights=(rows[:, 1], rows[:, 1, 0]),
-        mega_l1_alphas=torch.arange(ROWS, dtype=torch.float32),
+        mega_l1_alphas=torch.arange(num_rows, dtype=torch.float32),
     )
 
 
@@ -234,3 +235,74 @@ def test_draft_layers_keep_every_row(decode_group):
 def test_the_per_rank_shared_slot_does_not_fit_the_store(decode_group):
     with _rank(5), pytest.raises(ValueError, match="enforce-shared-experts-fusion"):
         mega_moe.mega_moe_active_slots(_experts(shared=1))
+
+
+# The DSpark draft over EP24: 128 experts on every node, so 32 resident rows per rank. With the
+# store forced (SGLANG_OPT_DEEPGEMM_MEGA_MOE_ACTIVE_SLOTS=1) its kernel addresses 7 active slots
+# per rank, the 168 experts of DeepInfer's EP24 draft kernel, instead of 768 rows.
+DRAFT_LAYERS, DRAFT_LOGICAL, DRAFT_ROWS, DRAFT_SLOTS = 3, 128, 32, 7
+
+
+@pytest.fixture
+def draft_store(decode_group, monkeypatch):
+    monkeypatch.setenv("SGLANG_OPT_DEEPGEMM_MEGA_MOE_ACTIVE_SLOTS", "1")
+    with _rank(5):
+        draft = el.init_draft_expert_location_metadata(DRAFT_LAYERS, DRAFT_LOGICAL)
+    try:
+        yield decode_group, draft
+    finally:
+        el.set_draft_expert_location_metadata(None)
+
+
+def _draft_experts(layer):
+    experts = _experts(layer=layer, num_rows=DRAFT_ROWS)
+    experts.uses_expert_location, experts.is_draft = False, True
+    return experts
+
+
+def test_a_draft_layer_addresses_the_slots_of_its_own_placement(draft_store):
+    target, draft = draft_store
+    assert draft.active_layout.store and draft.active_layout.slots_per_rank == DRAFT_SLOTS
+    experts = _draft_experts(layer=2)
+    with _rank(5):
+        assert mega_moe._mega_moe_num_experts(experts) == EP * DRAFT_SLOTS == 168
+        slots = mega_moe.mega_moe_active_slots(experts)
+    # The draft's placement and layer ids, not the target's.
+    assert slots.metadata is draft and slots.ids.data_ptr() == draft.active_slot_ids[2].data_ptr()
+    rows = draft.active_slots[2, 5]
+    held = rows >= 0
+    assert bool(held.any())
+    assert torch.equal(slots.tensors["mega_l1_alphas"][held].long(), rows[held])
+    # What the draft's recorder hands the kernel matches what the kernel addresses
+    # (DeepGEMM asserts it: cumulative_local_expert_recv_stats->numel() == num_experts_per_rank).
+    with patch.object(ed, "get_device", return_value="cpu"):
+        gatherer = ed._MegaMoeSinglePassGatherer(draft, 5)
+    assert gatherer.kernel_count_row(2).shape == (DRAFT_SLOTS,)
+
+
+def test_a_draft_switch_copies_the_drafts_slots_only(draft_store):
+    target, draft = draft_store
+    with _rank(5):
+        target_slots = mega_moe.mega_moe_active_slots(_experts())
+        draft_slots = mega_moe.mega_moe_active_slots(_draft_experts(layer=0))
+    before = draft.active_slots.clone()
+    counts = torch.randint(
+        10, 30, (8, DRAFT_LAYERS, DRAFT_LOGICAL), generator=torch.Generator().manual_seed(3)
+    ).float()
+    counts[:, :, :8] *= 50  # hot experts: extra replicas move the active rows
+    extra = active_replicas.resolve_num_extra_experts(DRAFT_LOGICAL, EP, EP)  # 40: 168 = 24 x 7
+    dist.init_process_group(
+        "gloo", init_method=f"tcp://127.0.0.1:{_free_port()}", rank=0, world_size=1
+    )
+    try:
+        with patch.object(target_slots, "refresh", wraps=target_slots.refresh) as target_refresh, \
+                patch.object(draft_slots, "refresh", wraps=draft_slots.refresh) as draft_refresh:
+            eplb_manager._install_active_replicas(draft, counts, extra, label="draft active set")
+    finally:
+        dist.destroy_process_group()
+    assert draft_refresh.call_count == 1 and target_refresh.call_count == 0
+    assert not torch.equal(before, draft.active_slots)
+    rows = draft.active_slots[0, 5]
+    held = rows >= 0
+    assert int(held.sum()) == DRAFT_SLOTS  # 168 active replicas fill every rank's slots
+    assert torch.equal(draft_slots.tensors["mega_l1_alphas"][held].long(), rows[held])

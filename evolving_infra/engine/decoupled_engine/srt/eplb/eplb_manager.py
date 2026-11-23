@@ -514,9 +514,9 @@ def _install_active_replicas(
     dist.broadcast(num_valid, src=0)
     metadata.set_active_replicas(active_map, num_valid)
     if metadata.active_layout.store:
-        # Copies every store's active rows; a group without a store (the DSpark
-        # draft over EP24) does not copy the target's again.
-        refresh_mega_moe_active_slots()
+        # Copies this group's stores only: a draft switch does not copy the
+        # target's again, nor a target switch the draft's.
+        refresh_mega_moe_active_slots(metadata)
     if dist.get_rank() == 0:
         logger.info(
             "[EPLBManager] %s: %s, built in %.3fs",
