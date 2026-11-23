@@ -1757,6 +1757,19 @@ class Envs:
     # a P-leg's prompt + max_new + one page to fit in the remaining (1 - f) of
     # the pool; 0.5 suits GLM-5.2 on GB300.
     SGLANG_SYMMETRIC_PD_IMPORT_BUDGET_FRACTION = EnvFloat(0.0)
+    # Import headroom (symmetric/import_queue.py, ImportQueue.top_up_headroom):
+    # a reader keeps this many FULL-pool tokens (and, with the SWA-tail import,
+    # SWA-pool tokens) free ahead of its imports. A pass in which the rank
+    # neither admitted nor merged an import evicts radix-cache leaves toward the
+    # target for at most SGLANG_SYMMETRIC_IMPORT_HEADROOM_BUDGET_MS, so an
+    # import's own pass seldom evicts. 0 = off.
+    SGLANG_SYMMETRIC_IMPORT_HEADROOM_TOKENS = EnvInt(0)
+    SGLANG_SYMMETRIC_IMPORT_HEADROOM_SWA_TOKENS = EnvInt(0)
+    SGLANG_SYMMETRIC_IMPORT_HEADROOM_BUDGET_MS = EnvFloat(0.5)
+    # At most this many import admissions (ImportQueue._prealloc calls) per
+    # scheduler pass on a reader; the rest wait at the head of the queue for
+    # the next pass. Without late D only. 0 = no cap.
+    SGLANG_SYMMETRIC_IMPORT_ADMITS_PER_PASS = EnvInt(0)
     # F-C, reader-first exports: a P-leg enters the prefill queue only once its
     # reader admitted the import (wire BEGIN, agreed by every TP rank). A
     # finished export then always waits on a reader that already holds its own

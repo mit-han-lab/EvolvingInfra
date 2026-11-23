@@ -1169,6 +1169,16 @@ class SchedulerSymmetricMixin:
         # once per pass, after batch formation; it clears defer_admission for
         # a pass that must walk here (memory-blocked late-D claim, the escape
         # in admit_after_launch.py).
+        headroom_on = getattr(self.import_queue, "headroom_on", None)
+        if headroom_on is not None and headroom_on():
+            # SGLANG_SYMMETRIC_IMPORT_HEADROOM_TOKENS: free pages ahead of the
+            # next import, evicted in a pass with no import work of its own.
+            self.import_queue.top_up_headroom(busy=bool(ready))
+        end_pass = getattr(self.import_queue, "end_pass", None)
+        if end_pass is not None:
+            # The next pass's admissions (at arrival, then here) count afresh
+            # (SGLANG_SYMMETRIC_IMPORT_ADMITS_PER_PASS).
+            end_pass()
         binder = getattr(self, "_sym_late_binder", None)
         if binder is not None:
             # Late D: after the BEGIN pickup and the walk.
