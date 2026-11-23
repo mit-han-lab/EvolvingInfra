@@ -4293,6 +4293,25 @@ class UnifiedRadixCache(BasePrefixCache):
             others.discard(ComponentType.SWA)
         return not others
 
+    def peer_pull_info(self) -> dict:
+        """What a hinted peer pull gives this rank, for the router (the
+        `/server_info` internal state `peer_kv_pull`). `takes`: whether the
+        rank takes a pull at all (a peer KV backend, and
+        peer_pull_reads_full_only). `replay_tokens`: the tokens a request
+        recomputes at the end of a pulled prefix (the SWA branch replay window
+        after a FULL-only pull; 0 when the pull is exact)."""
+        controller = self.cache_controller
+        backend = getattr(controller, "storage_backend", None) if controller is not None else None
+        takes = bool(
+            self.enable_storage
+            and getattr(backend, "requires_kv_pull_hint", False) is True
+            and self.peer_pull_reads_full_only()
+        )
+        replay = 0
+        if takes and getattr(self, "swa_branch_replay", False):
+            replay = int(getattr(self, "_swa_branch_replay_len", 0))
+        return {"takes": takes, "replay_tokens": replay}
+
     def _note_peer_pull_dropped(self) -> None:
         """Log once that this tree drops pull hints (peer_pull_reads_full_only)."""
         if getattr(self, "_peer_pull_drop_logged", False):

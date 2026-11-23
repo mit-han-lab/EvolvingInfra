@@ -52,7 +52,9 @@
 //! holders a slot may pull from, the source is the one that saves the most
 //! prefill time net of its pull time, at the decision's rate, which counts the
 //! pulls still in their priced pull time on that source's servicer
-//! ([`PrefillWorkBook::pull_queue`]).
+//! ([`PrefillWorkBook::pull_queue`]). A worker that reports that its ranks
+//! take no pull (`/server_info` `peer_kv_pull`) gets no hint, and a pull is
+//! credited net of the tokens the reader replays after it.
 
 mod forecast;
 mod queue;
@@ -89,6 +91,23 @@ impl Slot {
     pub(crate) fn chunk(&self) -> (u64, &'static str) {
         queue::chunk_of(&self.worker)
     }
+}
+
+/// The slot a pull would go to ([`CostFunction::best_source`]): its key, its
+/// own hit, and the tokens it replays at the end of a pulled prefix.
+struct PullTarget<'a> {
+    key: &'a str,
+    local_hit: u64,
+    replay: u64,
+}
+
+/// The prefix a target matches after pulling from `source`: the source's hit
+/// up to the prompt, less the `replay` tokens the target recomputes at the end
+/// of a pulled prefix (the SWA branch replay window after a FULL-only pull).
+fn matched_after_pull(source: &HintCandidate, tokens: u64, replay: u64) -> u64 {
+    u64::from(source.expected_hit_tokens)
+        .min(tokens)
+        .saturating_sub(replay)
 }
 
 /// The `policy` label of every row of the cost-function trace.
@@ -390,7 +409,10 @@ impl CostFunction {
 
     /// One candidate per slot of `pool`: its own hit and GPU hit from
     /// `targets`, and its pull from the best source among `holders`
-    /// ([`Self::best_source`]).
+    /// ([`Self::best_source`]). A slot whose worker reports that its ranks
+    /// take no pull (`/server_info` `peer_kv_pull`) gets none; a pull is
+    /// credited with the prefix the reader then matches, the pulled prefix
+    /// less the tokens the reader replays.
     fn slot_candidates(
         &self,
         ix: &KvHintInjector,
@@ -418,13 +440,22 @@ impl CostFunction {
                         u64::from(KvHintInjector::target_hit_tokens(a, &slot.key))
                     })
                     .min(tokens);
-                let source = holders.and_then(|a| {
-                    self.best_source(ix, a, &slot.key, local_hit, tokens, &queued, &params)
-                });
+                let pull = slot.worker.peer_kv_pull();
+                let replay = pull.map_or(0, |p| p.replay_tokens);
+                let source = holders
+                    .filter(|_| pull.is_none_or(|p| p.takes))
+                    .and_then(|a| {
+                        let target = PullTarget {
+                            key: &slot.key,
+                            local_hit,
+                            replay,
+                        };
+                        self.best_source(ix, a, &target, tokens, &queued, &params)
+                    });
                 let (hint, remote_hit, pull_queued) = match source {
                     Some((source, queued)) => (
                         Some(ix.hint(source)),
-                        u64::from(source.expected_hit_tokens),
+                        matched_after_pull(source, tokens, replay),
                         queued,
                     ),
                     None => (None, 0, 0),
@@ -445,31 +476,31 @@ impl CostFunction {
     }
 
     /// The pull source of `target` among the holders of `answer` that pass the
-    /// pull gates ([`KvHintInjector::sources`]) and bring at least the pull
-    /// floor: the one with the largest `gain / R - pull_s(gain + queued)`, the
-    /// prefill time its tokens save net of the time to read them, where
-    /// `queued` is the pull work still in its priced pull time on that
+    /// pull gates ([`KvHintInjector::sources`]) and save at least the pull
+    /// floor: the one with the largest `gain / R - pull_s(gain + replay +
+    /// queued)`, the prefill time its tokens save net of the time to read
+    /// them. `gain` is what the target then does not compute: the source's
+    /// hit less the target's replay ([`matched_after_pull`]), less its own
+    /// hit. `queued` is the pull work still in its priced pull time on that
     /// source's servicer (a hot source rank serves its pulls one after
     /// another) and R is the decision's rate (`params`, auto resolved). Ties
     /// go to the larger hit, then the answer's order. Returns the source and
     /// its queued tokens; `None` without one.
-    #[allow(clippy::too_many_arguments)]
     fn best_source<'a>(
         &self,
         ix: &KvHintInjector,
         answer: &'a IndexerAnswer,
-        target: &str,
-        local_hit: u64,
+        target: &PullTarget<'_>,
         tokens: u64,
         queued: &HashMap<String, u64>,
         params: &super::placement_cost::PlacementCostParams,
     ) -> Option<(&'a HintCandidate, u64)> {
         let rate = params.prefill_rate_tokens_per_s;
         let mut best: Option<(&HintCandidate, u64, f64)> = None;
-        for source in ix.sources(answer, target) {
+        for source in ix.sources(answer, target.key) {
             let gain = fetch_tokens(
-                local_hit,
-                u64::from(source.expected_hit_tokens),
+                target.local_hit,
+                matched_after_pull(source, tokens, target.replay),
                 tokens,
                 self.fetch_floor,
             );
@@ -477,7 +508,8 @@ impl CostFunction {
                 continue;
             }
             let ahead = queued.get(&source.servicer_addr).copied().unwrap_or(0);
-            let value = gain as f64 / rate - params.pull_seconds(gain.saturating_add(ahead));
+            let read = gain.saturating_add(target.replay).saturating_add(ahead);
+            let value = gain as f64 / rate - params.pull_seconds(read);
             if best.is_none_or(|(_, _, v)| value > v) {
                 best = Some((source, ahead, value));
             }
@@ -1670,17 +1702,83 @@ mod tests {
         let answer = ix.answer_from_reply(&dp_reply(&[(0, 0, 30_000), (1, 1, 20_000)]), 1.0);
         let queued: HashMap<String, u64> =
             [("p0:18100".to_string(), 400_000)].into_iter().collect();
-        let target = slot_key(P2, Some(0));
+        let key = slot_key(P2, Some(0));
+        let target = PullTarget {
+            key: &key,
+            local_hit: 0,
+            replay: 0,
+        };
         let source = |rate: f64| {
             let params = PlacementCostParams {
                 prefill_rate_tokens_per_s: rate,
                 ..PlacementCostParams::default()
             };
-            cf.best_source(&ix, &answer, &target, 0, 40_000, &queued, &params)
+            cf.best_source(&ix, &answer, &target, 40_000, &queued, &params)
                 .map(|(s, ahead)| (s.servicer_addr.clone(), ahead))
         };
         assert_eq!(source(13_500.0), Some(("p0:18100".to_string(), 400_000)));
         assert_eq!(source(30_000.0), Some(("p1:18101".to_string(), 0)));
+    }
+
+    /// A worker whose ranks take no pull (`/server_info` `peer_kv_pull`, e.g.
+    /// a hybrid cache without SWA branch replay under DP attention) gets no
+    /// hint on any rank, so no pull is priced for it: its slots keep their
+    /// own hit. A worker that does not report keeps its hints.
+    #[test]
+    fn a_worker_whose_ranks_take_no_pull_gets_no_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let kv = dp_kv(&[P1, P2], 2);
+        let ix = KvHintInjector::new(&kv);
+        let cf = cost_function(&dir, PlacementCostParams::default(), &kv);
+        let pool = vec![worker(P1), worker(P2)];
+        pool[1].set_peer_kv_pull(Some(crate::workers::PeerKvPull {
+            takes: false,
+            replay_tokens: 0,
+        }));
+        // P1 rank 1 holds 30,000 tokens; P2 rank 0 holds 2,000.
+        let answer = ix.answer_from_reply(&dp_reply(&[(0, 1, 30_000), (1, 0, 2_000)]), 1.0);
+        let c = cf.candidates(&ix, Some(&answer), 40_000, &pool);
+        let row = |key: &str| {
+            let c = c.iter().find(|c| c.worker_url == key).unwrap();
+            (c.local_hit, c.expected_hit, c.hint.is_some())
+        };
+        assert_eq!(row(&slot_key(P1, Some(0))), (0, 30_000, true));
+        assert_eq!(row(&slot_key(P2, Some(0))), (2_000, 2_000, false));
+        assert_eq!(row(&slot_key(P2, Some(1))), (0, 0, false));
+    }
+
+    /// A reader that replays the last 256 tokens of a pulled prefix (SWA branch
+    /// replay after a FULL-only pull) is credited with the prefix it then
+    /// matches, the source's hit less 256, while the hint still names the
+    /// source's whole hit; a pull that would save less than the floor once the
+    /// replay is taken off is not made.
+    #[test]
+    fn a_pull_is_credited_net_of_the_readers_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let kv = dp_kv(&[P1, P2], 2);
+        let ix = KvHintInjector::new(&kv);
+        let cf = cost_function(&dir, PlacementCostParams::default(), &kv);
+        let pool = vec![worker(P1), worker(P2)];
+        pool[1].set_peer_kv_pull(Some(crate::workers::PeerKvPull {
+            takes: true,
+            replay_tokens: 256,
+        }));
+        // P1 rank 1 holds 30,000 tokens; P2 rank 1 holds 29,440 of them (560
+        // short: 304 tokens saved after the replay, below the 512 floor).
+        let answer = ix.answer_from_reply(&dp_reply(&[(0, 1, 30_000), (1, 1, 29_440)]), 1.0);
+        let c = cf.candidates(&ix, Some(&answer), 40_000, &pool);
+        let row = |key: &str| {
+            let c = c.iter().find(|c| c.worker_url == key).unwrap();
+            let pulled = c
+                .hint
+                .as_ref()
+                .map(|h| h["expected_hit_tokens"].as_u64().unwrap());
+            (c.local_hit, c.expected_hit, pulled)
+        };
+        assert_eq!(row(&slot_key(P2, Some(0))), (0, 29_744, Some(30_000)));
+        assert_eq!(row(&slot_key(P2, Some(1))), (29_440, 29_440, None));
+        // A reader that reports no replay is credited with the whole hit.
+        assert_eq!(row(&slot_key(P1, Some(0))), (0, 30_000, Some(30_000)));
     }
 
     /// One progress poll of a DP worker gives each rank's row to its slot; a
