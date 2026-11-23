@@ -256,6 +256,10 @@ def test_v41_6p6d_config_is_a_static_dp4_split(stack):
     assert "SGLANG_SYMMETRIC_PUBLISH_ASYNC_READBACK" not in decode_env
     assert decode_env["SGLANG_DP_SYNC_AHEAD"] == "1"
     assert "SGLANG_DP_SYNC_AHEAD" not in prefill_env
+    assert decode_env["SGLANG_SYMMETRIC_IMPORT_HEADROOM_TOKENS"] == "1048576"
+    assert decode_env["SGLANG_SYMMETRIC_IMPORT_HEADROOM_SWA_TOKENS"] == "32768"
+    assert decode_env["SGLANG_SYMMETRIC_IMPORT_ADMITS_PER_PASS"] == "1"
+    assert not any(k.startswith("SGLANG_SYMMETRIC_IMPORT_") for k in prefill_env)
     with pytest.raises(SystemExit):
         stack(["--config", "examples/gb300/v41-flash-6p6d-ep4.yaml", "--planner"])
 

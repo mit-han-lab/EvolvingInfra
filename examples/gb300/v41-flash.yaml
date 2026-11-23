@@ -83,6 +83,12 @@ roles:
       # Each decode pass's DP-attention sync rows are gathered one pass ahead, so no rank's launch waits for
       # another rank's import or finish work (scheduler_components/dp_sync_ahead.py).
       SGLANG_DP_SYNC_AHEAD: 1
+      # Free pages kept ahead of the imports (~2% of a rank's FULL and SWA pools), evicted in passes without
+      # import work, so an import's own pass seldom evicts (symmetric/import_queue.py, top_up_headroom).
+      SGLANG_SYMMETRIC_IMPORT_HEADROOM_TOKENS: 1048576
+      SGLANG_SYMMETRIC_IMPORT_HEADROOM_SWA_TOKENS: 32768
+      # A burst of imports on one rank is admitted one per pass, not all in the same pass.
+      SGLANG_SYMMETRIC_IMPORT_ADMITS_PER_PASS: 1
 router_args:
   - --pd-late-decode=off                   # late decode choice needs single-engine workers (no DP attention)
   - --symmetric-pd-p-select=cache-first    # the cost function reads single-DP-rank load snapshots
