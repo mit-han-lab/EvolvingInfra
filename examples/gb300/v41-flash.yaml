@@ -114,6 +114,9 @@ roles:
       # allowed without late D on this worker, which prefills no P-leg). It needs the decode load-consumer fix.
       SGLANG_SYMMETRIC_ADMIT_AFTER_LAUNCH: 1
       SGLANG_HICACHE_DECODE_CLEAR_CONSUMER: 1
+      # The flush's optional work (finish releases, host-tier top-up, pacing pump) runs only while this rank is
+      # ahead of its GPU; a finished request waits at most 8 flushes for such a pass.
+      SGLANG_FLUSH_SLACK_MAX_HOLD: 8
 router_args:
   - --pd-late-decode=off                   # late decode choice needs single-engine workers (no DP attention)
   # P placement: the preset's cost function, one candidate per (worker, DP rank), each rank with its own

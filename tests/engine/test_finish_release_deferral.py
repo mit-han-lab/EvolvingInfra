@@ -101,6 +101,10 @@ class _Rig:
             object.__setattr__(self.processor, name, value)
         scheduler = SimpleNamespace(tree_cache=self.tree, ps=SimpleNamespace(tp_rank=0), tp_cpu_group=None)
         scheduler.batch_result_processor = self.processor
+        # The previous forward's result, still queued at a flush after a launch: running while gpu_busy.
+        self.gpu_busy = True
+        done = SimpleNamespace(query=lambda: not self.gpu_busy)
+        scheduler.result_queue = [(None, SimpleNamespace(copy_done=done))]
         self.dws = DeferredWriteSubmit.for_loop(scheduler, "overlap") if loop else None
 
     def _release(self, req, tree_cache, *, checkpoint):
@@ -168,6 +172,42 @@ def test_a_backlog_above_its_bound_goes_at_once(monkeypatch):
     rig.finish(*[_req(str(i), 128 * K) for i in range(17)])
     rig.dws.flush()
     assert [where for _, where, _ in rig.released] == ["flush"] * 17
+
+
+def _launch_and_flush(rig):
+    rig.dws.mark_pre_launch()
+    rig.dws.flush()
+
+
+def test_a_rank_behind_its_gpu_keeps_its_releases_for_a_flush_with_slack(monkeypatch):
+    monkeypatch.setenv("SGLANG_FLUSH_SLACK_MAX_HOLD", "8")
+    rig = _Rig(monkeypatch)
+    rig.finish(_req("a", 109 * K))
+    rig.gpu_busy = False  # the forward the loop processes next has finished: this rank is behind its GPU
+    _launch_and_flush(rig)
+    assert rig.released == [], (
+        "a rank behind its GPU released a finished request at the flush after its launch: the release delays its "
+        "next launch"
+    )
+    rig.gpu_busy = True
+    _launch_and_flush(rig)
+    assert rig.rids() == ["a"]
+
+
+def test_a_release_waits_for_slack_at_most_max_hold_flushes(monkeypatch):
+    monkeypatch.setenv("SGLANG_FLUSH_SLACK_MAX_HOLD", "2")
+    rig = _Rig(monkeypatch)
+    rig.finish(_req("a", 109 * K))
+    rig.gpu_busy = False
+    _launch_and_flush(rig)
+    _launch_and_flush(rig)
+    assert rig.released == []
+    _launch_and_flush(rig)  # passed over twice: released without slack
+    assert rig.rids() == ["a"]
+    # A flush without a launch before it (an idle pass) needs no slack.
+    rig.finish(_req("b", 8 * K))
+    rig.dws.flush()
+    assert rig.rids() == ["a", "b"]
 
 
 def test_without_a_loop_that_flushes_a_finish_releases_at_once(monkeypatch):

@@ -1645,6 +1645,14 @@ class Envs:
     # (scheduler_components/finish_release_queue.py). Needs the deferred
     # write submit (6h). 0: off.
     SGLANG_FINISH_RELEASE_TOKENS_PER_PASS = EnvInt(0)
+    # > 0: the deferred write submit's flush after a launch runs its optional
+    # host work (the finish releases, the host-tier top-up, the pacing pump
+    # below its backlog bound) only while the forward the loop processes next
+    # is still running, i.e. while this rank is ahead of its GPU. A finished
+    # request then waits at most this many flushes for such a pass
+    # (scheduler_components/deferred_write_submit.py). Attention TP 1 only:
+    # the decision is rank-local. 0: off.
+    SGLANG_FLUSH_SLACK_MAX_HOLD = EnvInt(0)
     # Opt-in, --hicache-io-backend direct with --hicache-mem-layout
     # page_first_direct (MLA KV and DSA indexer host pools): HiCache
     # write-throughs use the kernel io backend's staged copy (SM relayout

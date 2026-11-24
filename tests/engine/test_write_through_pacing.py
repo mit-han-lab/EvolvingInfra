@@ -203,6 +203,8 @@ def test_a_pool_the_pacer_cannot_cut_goes_whole(monkeypatch):
 class _HostTier:
     """The host tier's free tokens as UnifiedRadixCache reads them, and the evictions asked of it."""
 
+    size_per_token = BYTES_PER_TOKEN
+
     def __init__(self, free, shared=None):
         self.free = free
         self.evictions = []
@@ -267,3 +269,30 @@ def test_no_top_up_when_off_free_enough_or_shared(monkeypatch):
     dws = _dws(monkeypatch, cc, _tree(cc, tier), SGLANG_HICACHE_HOST_HEADROOM_TOKENS=200_000)
     dws.flush()
     assert tier.evictions == [], "a shared host allocation domain evicts inside its own allocation"
+
+
+def test_a_rank_behind_its_gpu_skips_the_pump_and_the_top_up(monkeypatch):
+    cc = _controller()
+    tier = _HostTier(free=0)
+    dws = _dws(
+        monkeypatch,
+        cc,
+        _tree(cc, tier),
+        SGLANG_HICACHE_WRITE_PACE_BYTES=16 * MIB,
+        SGLANG_HICACHE_HOST_HEADROOM_TOKENS=200_000,
+        SGLANG_FLUSH_SLACK_MAX_HOLD=8,
+    )
+    busy = [False]  # the forward the loop processes next has finished: this rank is behind its GPU
+    dws.slack_probe = lambda: busy[0]
+    _write(cc, node_id=1, mib=64)
+    dws.mark_pre_launch()
+    dws.flush()
+    assert cc.l2_transfer_engine.calls == [] and tier.evictions == [], (
+        "a rank behind its GPU ran the pacing pump or the host-tier top-up at the flush after its launch: both "
+        "delay its next launch"
+    )
+    busy[0] = True
+    dws.mark_pre_launch()
+    dws.flush()
+    assert [c.bytes for c in cc.l2_transfer_engine.calls] == [16 * MIB]
+    assert tier.evictions == [(65_536, False)]

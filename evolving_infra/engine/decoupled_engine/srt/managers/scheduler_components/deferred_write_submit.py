@@ -47,14 +47,22 @@ for):
   released here (tree checkpoint, write-through backup, frees), at most that
   many prompt tokens of them a flush, after the top-up
   (finish_release_queue.py). Their writes are held for the next flush.
+- SGLANG_FLUSH_SLACK_MAX_HOLD (overlap loop, attention TP 1): after a launch,
+  the three above run only while the forward the loop processes next still
+  runs (``forward_in_flight``: its result's copy_done event has not passed),
+  i.e. while this rank is ahead of its GPU. A rank behind it skips them, so they
+  do not delay its next launch: the pump unless the backlog is above its
+  bound, the top-up, and the releases of requests passed over fewer than that
+  many times.
 """
 
 from __future__ import annotations
 
+import functools
 import logging
 import time
 from collections import Counter
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from decoupled_engine.srt.managers.scheduler_components.phase_timers import phase
 from decoupled_engine.srt.runtime_context import get_parallel
@@ -86,6 +94,18 @@ def write_controller_for_deferral(tree_cache: Any) -> Optional[Any]:
     return cc
 
 
+def forward_in_flight(scheduler: Any) -> bool:
+    """Whether the forward whose result the overlap loop processes next is
+    still running: at a flush right after a launch, the previous batch's
+    result (the last one queued) has not reached its copy_done event yet. A
+    result without the event counts as running."""
+    queue = getattr(scheduler, "result_queue", None)
+    if not queue:
+        return False
+    done = getattr(queue[-1][1], "copy_done", None)
+    return done is None or not done.query()
+
+
 class DeferredWriteSubmit:
     """Holds a loop's write-through submissions between its flush points.
 
@@ -105,6 +125,7 @@ class DeferredWriteSubmit:
         host_headroom: int = 0,
         host_headroom_per_pass: int = 0,
         finish_releases: Any = None,
+        slack_probe: Optional[Callable[[], bool]] = None,
     ):
         from decoupled_engine.srt.managers.scheduler_components.m2_lockstep_stats import (
             LockstepStats,
@@ -128,6 +149,9 @@ class DeferredWriteSubmit:
         # finished requests queued before the launch block.
         self.finish_releases = finish_releases
         self._pre_launch_finishes: Optional[int] = None
+        # SGLANG_FLUSH_SLACK_MAX_HOLD: True while the forward the loop processes
+        # next still runs (forward_in_flight). None: the optional work always runs.
+        self.slack_probe = slack_probe
 
     @classmethod
     def for_loop(cls, scheduler: Any, loop: str) -> DeferredWriteSubmit:
@@ -183,6 +207,33 @@ class DeferredWriteSubmit:
                     loop,
                     finish_releases.tokens_per_pass,
                 )
+        slack_probe = None
+        max_hold = envs.SGLANG_FLUSH_SLACK_MAX_HOLD.get()
+        if max_hold > 0 and loop == "overlap":
+            try:
+                attn_tp_size = get_parallel().attn_tp_size
+            except (AttributeError, RuntimeError, ValueError):
+                attn_tp_size = 1
+            if attn_tp_size != 1:
+                # Rank-local: TP ranks would release and submit different work.
+                logger.warning(
+                    "%s loop=%s SGLANG_FLUSH_SLACK_MAX_HOLD off: needs attention TP 1 (it is %d)",
+                    LOG_TAG,
+                    loop,
+                    attn_tp_size,
+                )
+            else:
+                slack_probe = functools.partial(forward_in_flight, scheduler)
+                if finish_releases is not None:
+                    finish_releases.max_hold = max_hold
+                if tp_rank == 0:
+                    logger.info(
+                        "%s loop=%s optional flush work only while the forward in flight runs; "
+                        "a finished request waits at most %d flushes",
+                        LOG_TAG,
+                        loop,
+                        max_hold,
+                    )
         if tp_rank == 0 and (pace_bytes > 0 or envs.SGLANG_HICACHE_HOST_HEADROOM_TOKENS.get() > 0):
             logger.info(
                 "%s loop=%s write pacing: %d bytes per flush; host headroom: %d tokens, %d per flush",
@@ -201,6 +252,7 @@ class DeferredWriteSubmit:
             host_headroom=envs.SGLANG_HICACHE_HOST_HEADROOM_TOKENS.get(),
             host_headroom_per_pass=envs.SGLANG_HICACHE_HOST_HEADROOM_TOKENS_PER_PASS.get(),
             finish_releases=finish_releases,
+            slack_probe=slack_probe,
         )
 
     @property
@@ -272,28 +324,55 @@ class DeferredWriteSubmit:
         if limit is not None and cc.write_queue:
             # The early result's writes: held for the next flush.
             STATS[(self.loop, "early_result_held")] += len(cc.write_queue)
-        if getattr(cc, "write_pacer", None) is not None:
+        # SGLANG_FLUSH_SLACK_MAX_HOLD: after a launch (mark_pre_launch ran), the
+        # optional work below runs only while the forward the loop processes
+        # next still runs. Otherwise this rank is behind its GPU, and that work
+        # would delay its next launch.
+        launched = mark is not None
+        pacer = getattr(cc, "write_pacer", None)
+        if pacer is not None:
             # Every flush, new writes or not: this pass's share of the slices.
-            with phase("write.pace"):
-                STATS[(self.loop, "paced_bytes")] += cc.pump_writes()
+            # Above the backlog bound the pump sends everything, slack or not.
+            if pacer.pending_bytes > pacer.backlog_bytes or self._has_slack(launched):
+                with phase("write.pace"):
+                    STATS[(self.loop, "paced_bytes")] += cc.pump_writes()
+            else:
+                STATS[(self.loop, "slack_skips")] += 1
         if self.host_headroom > 0:
-            with phase("write.host_headroom"):
-                STATS[(self.loop, "headroom_freed")] += self.tree.top_up_host_headroom(
-                    self.host_headroom, self.host_headroom_per_pass
-                )
+            if self._has_slack(launched):
+                with phase("write.host_headroom"):
+                    STATS[(self.loop, "headroom_freed")] += self.tree.top_up_host_headroom(
+                        self.host_headroom, self.host_headroom_per_pass
+                    )
+            else:
+                STATS[(self.loop, "slack_skips")] += 1
         if self.finish_releases is not None and len(self.finish_releases):
             # After an early result, what was queued before the launch: every
             # TP rank releases the same requests (and merges the same writes).
-            self._release_finishes(cc, finish_mark if after_early_result else None)
+            # Without slack, only the requests passed over max_hold times.
+            self._release_finishes(
+                cc,
+                finish_mark if after_early_result else None,
+                overdue_only=not self._has_slack(launched),
+            )
         self._maybe_log()
 
-    def _release_finishes(self, cc: Any, limit: Optional[int]) -> None:
+    def _has_slack(self, launched: bool) -> bool:
+        """Whether this flush may run optional work: always without the probe
+        or without a launch before it (an idle or paused pass), else while the
+        forward the loop processes next still runs."""
+        return self.slack_probe is None or not launched or self.slack_probe()
+
+    def _release_finishes(self, cc: Any, limit: Optional[int], overdue_only: bool = False) -> None:
         """This flush's share of the finished requests' releases. The writes
         their checkpoints queue stay held for the next flush."""
         held, cc.defer_start_writing = cc.defer_start_writing, True
         try:
             with phase("finish.release"):
-                STATS[(self.loop, "finish_releases")] += self.finish_releases.release(limit)
+                released = self.finish_releases.release(limit, overdue_only=overdue_only)
+            STATS[(self.loop, "finish_releases")] += released
+            if overdue_only and not released:
+                STATS[(self.loop, "slack_skips")] += 1
         finally:
             cc.defer_start_writing = held
 
@@ -307,6 +386,7 @@ class DeferredWriteSubmit:
             "paced_bytes",
             "headroom_freed",
             "finish_releases",
+            "slack_skips",
         )
         return f"{LOG_TAG} loop={self.loop} " + " ".join(
             f"{f}={STATS[(self.loop, f)]}" for f in fields
