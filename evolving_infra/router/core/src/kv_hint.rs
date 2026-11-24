@@ -47,6 +47,7 @@ pub struct KvWorkerMapEntry {
     pub url: String,
     /// Peer-KV servicer address; only the pull-hint path needs it, so the
     /// symmetric_pd placer (which maps hits to worker URLs only) may omit it.
+    /// An instance without one is never a pull source.
     #[serde(default)]
     pub servicer: String,
     /// The DP rank of this instance on a DP-attention worker. A worker whose
@@ -515,14 +516,14 @@ impl KvHintInjector {
 
     /// The holders of `answer` that may serve a pull to `selected` (a slot
     /// key or a worker URL, as in [`Self::pick`]), best hit first: every other
-    /// slot whose hit passes the minimum-hit gate and the incremental gate
-    /// against the target's own hit.
+    /// slot with a servicer whose hit passes the minimum-hit gate and the
+    /// incremental gate against the target's own hit.
     pub fn sources<'a>(&self, answer: &'a IndexerAnswer, selected: &str) -> Vec<&'a HintCandidate> {
         let target = Self::target_hit_tokens(answer, selected);
         answer
             .candidates
             .iter()
-            .filter(|c| !c.is_target(selected))
+            .filter(|c| !c.is_target(selected) && !c.servicer_addr.trim().is_empty())
             .filter(|c| c.expected_hit_tokens >= self.min_tokens)
             .filter(|c| {
                 // FULL-prefix ownership does not guarantee the target has the
@@ -985,6 +986,36 @@ mod tests {
         assert_eq!(inj.query_timeout(0), Duration::from_millis(20));
         assert_eq!(inj.query_timeout(50_000), Duration::from_millis(40));
         assert_eq!(inj.query_timeout(849_000), Duration::from_millis(359));
+    }
+
+    #[test]
+    /// A map entry without a servicer (the ranks of a static split's decode
+    /// worker, which run none) keeps its hits for placement but is never a
+    /// pull source, even with the longest prefix.
+    fn a_holder_without_a_servicer_is_no_pull_source() {
+        let mut inj = injector(256, 0);
+        inj.instances.insert(
+            3,
+            Instance {
+                url: "http://d:30000".into(),
+                dp_rank: None,
+                servicer: String::new(),
+            },
+        );
+        let ans = answer(
+            &inj,
+            json!({"instances": {"3": {"gpu": 16384, "cpu": 16384}, "1": {"cpu": 4096}}}),
+        );
+        assert_eq!(ans.candidates[0].worker_url, "http://d:30000");
+        assert_eq!(ans.observed_gpu_hits.get("http://d:30000"), Some(&16384));
+        let sources: Vec<&str> = inj
+            .sources(&ans, "http://b:30000")
+            .iter()
+            .map(|c| c.worker_url.as_str())
+            .collect();
+        assert_eq!(sources, ["http://a:30000"]);
+        let hint = inj.pick(&ans, "http://b:30000").expect("hint from a");
+        assert_eq!(hint["source_servicer_addr"], "a:18100");
     }
 
     #[test]

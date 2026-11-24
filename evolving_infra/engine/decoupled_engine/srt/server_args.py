@@ -684,6 +684,13 @@ class EiMemory(msgspec.Struct):
         "one-sided RDMA reads. Requires --enable-hierarchical-cache and the "
         "unified radix cache path with peer-enabled host pools (DeepSeek-V4 or DSA).",
     ] = False
+    disable_peer_kv: A[
+        bool,
+        "Run neither the PeerKVServicer nor the peer_kv reader: the symmetric "
+        "preset turns neither on, and --enable-peer-kv-servicer is refused. For "
+        "a worker that never prefills a P-leg (a static split's decode worker): "
+        "no pull reads its host tier and it pulls nothing.",
+    ] = False
     peer_kv_servicer_port: A[
         int,
         "Base TCP port for the PeerKVServicer's ZMQ REP listener; each TP rank "

@@ -132,7 +132,8 @@ chosen P, the router adds a `kv_pull_hint` to the P leg. P then fetches those pa
 other worker's peer KV servicer over RDMA instead of recomputing them. The servicer addresses
 come from `--kv-worker-map`, one per DP rank under DP attention, so any rank reads from any other
 rank's host tier. With `--symmetric-pd-pull-from-any-holder`, D-role workers can be pull
-sources too.
+sources too, except a decode worker with DP attention in a static split: it runs no servicer
+(`--disable-peer-kv`) and the map lists its ranks without one.
 
 A model with sliding-window attention needs the window at the end of a reused prefix. The owner
 keeps a prompt's window only at the prompt's tail, so a pulled prefix that ends inside a prompt

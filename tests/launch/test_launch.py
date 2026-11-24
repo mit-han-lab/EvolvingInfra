@@ -220,12 +220,19 @@ def test_the_worker_map_names_each_dp_rank_and_its_own_servicer(stack, tmp_path)
     s = stack(["--config", str(tmp_path / "dp.yaml")], hosts=tuple("abcd"))
     entries = s.kv_worker_map()
     assert len(entries) == 16 and len({e["id"] for e in entries}) == 16
-    # Every (worker, DP rank) has its own servicer address: the one its rank binds (servicer port + TP rank).
-    assert len({e["servicer"] for e in entries}) == 16
+    # Every (prefill worker, DP rank) has its own servicer address: the one its rank binds (servicer port + TP rank).
+    assert len({e["servicer"] for e in entries if "servicer" in e}) == 8
     p0 = sorted((e["dp_rank"], e["servicer"]) for e in entries if e["url"] == s.workers[0].url)
     assert p0 == [(r, f"10.0.0.1:{18100 + r}") for r in range(4)]
+    # This static split's decode worker runs no servicer (Stack.peer_kv): its ranks are mapped without one.
     d = s.workers[-1]
-    dmap = {e["dp_rank"]: e["servicer"] for e in entries if e["url"] == d.url}
+    assert sorted(e["dp_rank"] for e in entries if e["url"] == d.url and "servicer" not in e) == list(range(8))
+    # With decode host return it serves the KV it decoded: each rank's own servicer, on the rank's host.
+    (tmp_path / "ret.yaml").write_text(
+        (tmp_path / "dp.yaml").read_text() + "router_args: [--symmetric-pd-decode-host-return]\n")
+    s = stack(["--config", str(tmp_path / "ret.yaml")], hosts=tuple("abcd"))
+    d = s.workers[-1]
+    dmap = {e["dp_rank"]: e["servicer"] for e in s.kv_worker_map() if e["url"] == d.url}
     assert dmap[3] == "10.0.0.3:18103" and dmap[4] == "10.0.0.4:18104" and dmap[7] == "10.0.0.4:18107"
     # Each node of the decode worker reserves the servicer ports its ranks bind.
     for node in range(d.nodes):
@@ -237,6 +244,34 @@ def test_the_worker_map_names_each_dp_rank_and_its_own_servicer(stack, tmp_path)
     assert plain.kv_worker_map() == [
         {"id": 20001, "url": "http://10.0.0.1:30000", "dp_rank": 0, "servicer": "10.0.0.1:18100"},
         {"id": 20002, "url": "http://10.0.0.2:30000", "dp_rank": 0, "servicer": "10.0.0.2:18100"}]
+
+
+def test_a_static_dp_decode_worker_runs_no_peer_kv(stack, tmp_path):
+    # Stage B: the EP24 decode worker never prefills a P-leg and no pull reads it, so its engine gets
+    # --disable-peer-kv (no servicer and no reader on any of its 24 ranks); the prefill workers keep both.
+    s = stack(["--config", "examples/gb300/v41-flash-6p1d-ep24.yaml"], hosts=tuple("abcdefghijkl"))
+    d = s.workers[-1]
+    assert not s.peer_kv(d) and all(s.peer_kv(w) for w in s.workers[:-1])
+    assert all("--disable-peer-kv" in s.engine_argv(d, {}, node) for node in range(d.nodes))
+    assert not any("--disable-peer-kv" in s.engine_argv(w, {}) for w in s.workers[:-1])
+    # Without DP attention a decode worker keeps both: a pull from any holder reads it.
+    plain = stack(["--config", "examples/gb300/glm52.yaml"], hosts=("a", "b"))
+    assert all(plain.peer_kv(w) and "--disable-peer-kv" not in plain.engine_argv(w, {}) for w in plain.workers)
+    # With the planner any worker may become a prefill worker; the config's own flags decide when given.
+    (tmp_path / "dp.yaml").write_text("model: /m\npage_size: 256\ngpus_per_worker: 4\ndp_attention: true\n")
+    s = stack(["--config", str(tmp_path / "dp.yaml")], hosts=("a", "b"))
+    assert not s.peer_kv(s.workers[1]) and "--disable-peer-kv" in s.engine_argv(s.workers[1], {})
+    s = stack(["--config", str(tmp_path / "dp.yaml"), "--planner"], hosts=("a", "b"))
+    assert s.peer_kv(s.workers[1]) and "--disable-peer-kv" not in s.engine_argv(s.workers[1], {})
+    (tmp_path / "srv.yaml").write_text(
+        "base: dp.yaml\nroles:\n  decode: {engine_args: [--enable-peer-kv-servicer]}\n")
+    s = stack(["--config", str(tmp_path / "srv.yaml")], hosts=("a", "b"))
+    assert s.peer_kv(s.workers[1]) and "--disable-peer-kv" not in s.engine_argv(s.workers[1], {})
+    (tmp_path / "off.yaml").write_text("base: dp.yaml\nroles:\n  prefill: {engine_args: [--disable-peer-kv]}\n")
+    s = stack(["--config", str(tmp_path / "off.yaml")], hosts=("a", "b"))
+    argv = s.engine_argv(s.workers[0], {})
+    assert not s.peer_kv(s.workers[0]) and argv.count("--disable-peer-kv") == 1
+    assert all("servicer" not in e for e in s.kv_worker_map())
 
 
 def test_roles_give_each_starting_role_its_engine_settings(stack, tmp_path):

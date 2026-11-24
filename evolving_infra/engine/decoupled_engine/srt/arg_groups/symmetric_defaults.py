@@ -6,8 +6,9 @@ default), resolution first turns on the features of the paper's configuration
 that the other flags leave off (:func:`plan_features`): the host KV tier, the
 prefill work snapshot, late decode choice computing before the decode is
 bound, the peer KV servicer and pulls (when the RDMA devices are known; one
-servicer per DP rank under DP attention), KV session retention (FULL-only
-models) and host dedup for the model's attention kind (single-node TP).
+servicer per DP rank under DP attention; not with ``--disable-peer-kv``), KV
+session retention (FULL-only models) and host dedup for the model's attention
+kind (single-node TP).
 ``--symmetric-preset none`` leaves the flags as given.
 
 Each switch below is an environment variable that is off on its own. When the
@@ -272,7 +273,9 @@ def plan_features(
     # the port a hint names plus its own attention-TP rank: one servicer per
     # (DP rank, attention-TP rank) under DP attention. Data-parallel replicas
     # without DP attention repeat the TP ranks, and pipeline or context
-    # parallel ranks have no servicer of their own.
+    # parallel ranks have no servicer of their own. A worker that never
+    # prefills a P-leg (--disable-peer-kv, a static split's decode worker)
+    # neither serves nor takes pulls, and runs neither part.
     attention_dp = bool(getattr(cfg, "enable_dp_attention", False)) or (
         (getattr(cfg, "attn_dp_size", 1) or 1) > 1
     )
@@ -284,6 +287,7 @@ def plan_features(
     if (
         devices
         and servicer_ranks
+        and not getattr(cfg, "disable_peer_kv", False)
         and not getattr(cfg, "enable_peer_kv_servicer", False)
         and getattr(cfg, "hicache_storage_backend", None) is None
     ):
