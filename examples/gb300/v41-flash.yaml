@@ -96,6 +96,10 @@ roles:
       # (scheduler_components/deferred_write_submit.py), so no rank's step carries a whole backup.
       SGLANG_HICACHE_HOST_HEADROOM_TOKENS: 1048576
       SGLANG_HICACHE_WRITE_PACE_BYTES: 33554432
+      # The finished request's release itself (tree insert of its prompt, KV events, backup) runs right after the
+      # next launch, not between the forward's wait and that launch; at most 128 K prompt tokens of it a pass, so
+      # a rank that finishes several long prompts in one step spreads them (scheduler_components/finish_release_queue.py).
+      SGLANG_FINISH_RELEASE_TOKENS_PER_PASS: 131072
 router_args:
   - --pd-late-decode=off                   # late decode choice needs single-engine workers (no DP attention)
   # P placement: the preset's cost function, one candidate per (worker, DP rank), each rank with its own

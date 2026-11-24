@@ -341,6 +341,9 @@ def test_v41_6p6d_config_is_a_static_dp4_split(stack):
     assert decode_env["SGLANG_HICACHE_WRITE_PACE_BYTES"] == "33554432"
     assert decode_env["SGLANG_HICACHE_HOST_HEADROOM_TOKENS"] == "1048576"
     assert not any(k.startswith(("SGLANG_HICACHE_WRITE_PACE_", "SGLANG_HICACHE_HOST_HEADROOM_")) for k in prefill_env)
+    # A finished request's release runs at the next flush, at most 128 K prompt tokens of releases a flush.
+    assert decode_env["SGLANG_FINISH_RELEASE_TOKENS_PER_PASS"] == "131072"
+    assert "SGLANG_FINISH_RELEASE_TOKENS_PER_PASS" not in prefill_env
     with pytest.raises(SystemExit):
         stack(["--config", "examples/gb300/v41-flash-6p6d-ep4.yaml", "--planner"])
 

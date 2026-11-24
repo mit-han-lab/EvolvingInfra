@@ -3615,7 +3615,19 @@ class Scheduler(
             symmetric_async_seed=getattr(self, "_symmetric_copy_draft_seed", False),
             symmetric_seed_on_host=getattr(self, "_symmetric_seed_on_host", False),
             prefill_result_stamp=self._symmetric_push_result_stamp(),
+            finish_releases=self._finish_release_queue(),
         )
+
+    def _finish_release_queue(self):
+        """SGLANG_FINISH_RELEASE_TOKENS_PER_PASS: the queue of finished
+        requests released at the loop's next flush, else None (no import)."""
+        if envs.SGLANG_FINISH_RELEASE_TOKENS_PER_PASS.get() <= 0:
+            return None
+        from decoupled_engine.srt.managers.scheduler_components.finish_release_queue import (
+            FinishReleaseQueue,
+        )
+
+        return FinishReleaseQueue.from_env(self)
 
     def _symmetric_push_result_stamp(self):
         """The opt-in state push's result stamp on a symmetric worker (TP0
@@ -6897,6 +6909,13 @@ class Scheduler(
             idle &= len(self.disagg_decode_prealloc_queue.retracted_queue) == 0
 
         if not for_health_check:
+            finish_releases = getattr(
+                getattr(self, "batch_result_processor", None), "finish_releases", None
+            )
+            if finish_releases is not None:
+                # Finished requests released at the loop's next flush still
+                # hold their pages, locks and request rows.
+                idle &= len(finish_releases) == 0
             host_prefetch = getattr(self, "next_batch_host_prefetch", None)
             if host_prefetch is not None:
                 # A canceled lookahead row can still pin cache pages until

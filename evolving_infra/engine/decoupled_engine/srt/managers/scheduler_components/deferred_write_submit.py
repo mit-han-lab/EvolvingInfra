@@ -43,6 +43,10 @@ for):
   SGLANG_HICACHE_HOST_HEADROOM_TOKENS_PER_PASS a flush
   (UnifiedRadixCache.top_up_host_headroom), so a finish's backup seldom evicts
   the host tier inside its insert, on the scheduler thread, after the wait.
+- SGLANG_FINISH_RELEASE_TOKENS_PER_PASS: finished decode requests are
+  released here (tree checkpoint, write-through backup, frees), at most that
+  many prompt tokens of them a flush, after the top-up
+  (finish_release_queue.py). Their writes are held for the next flush.
 """
 
 from __future__ import annotations
@@ -100,6 +104,7 @@ class DeferredWriteSubmit:
         tree: Any = None,
         host_headroom: int = 0,
         host_headroom_per_pass: int = 0,
+        finish_releases: Any = None,
     ):
         from decoupled_engine.srt.managers.scheduler_components.m2_lockstep_stats import (
             LockstepStats,
@@ -119,6 +124,10 @@ class DeferredWriteSubmit:
         # Set by mark_pre_launch(), consumed by the next flush(): the writes
         # queued before the launch block.
         self._pre_launch_writes: Optional[int] = None
+        # FinishReleaseQueue (or None) and, like _pre_launch_writes, the
+        # finished requests queued before the launch block.
+        self.finish_releases = finish_releases
+        self._pre_launch_finishes: Optional[int] = None
 
     @classmethod
     def for_loop(cls, scheduler: Any, loop: str) -> DeferredWriteSubmit:
@@ -161,6 +170,19 @@ class DeferredWriteSubmit:
         tree = getattr(scheduler, "tree_cache", None)
         if not hasattr(tree, "top_up_host_headroom"):
             tree = None
+        # Only a loop with this flush releases them, so only it turns it on.
+        finish_releases = getattr(
+            getattr(scheduler, "batch_result_processor", None), "finish_releases", None
+        )
+        if finish_releases is not None:
+            finish_releases.enabled = True
+            if tp_rank == 0:
+                logger.info(
+                    "%s loop=%s finished requests released at the next flush: %d prompt tokens per flush",
+                    LOG_TAG,
+                    loop,
+                    finish_releases.tokens_per_pass,
+                )
         if tp_rank == 0 and (pace_bytes > 0 or envs.SGLANG_HICACHE_HOST_HEADROOM_TOKENS.get() > 0):
             logger.info(
                 "%s loop=%s write pacing: %d bytes per flush; host headroom: %d tokens, %d per flush",
@@ -178,6 +200,7 @@ class DeferredWriteSubmit:
             tree=tree,
             host_headroom=envs.SGLANG_HICACHE_HOST_HEADROOM_TOKENS.get(),
             host_headroom_per_pass=envs.SGLANG_HICACHE_HOST_HEADROOM_TOKENS_PER_PASS.get(),
+            finish_releases=finish_releases,
         )
 
     @property
@@ -207,6 +230,8 @@ class DeferredWriteSubmit:
         if self.lockstep.fix:
             cc.defer_start_writing = True
         self._pre_launch_writes = len(cc.write_queue)
+        if self.finish_releases is not None:
+            self._pre_launch_finishes = len(self.finish_releases)
         self.lockstep.mark()
 
     def flush(self, after_early_result: bool = False) -> None:
@@ -217,6 +242,7 @@ class DeferredWriteSubmit:
         if cc is None:
             return
         mark, self._pre_launch_writes = self._pre_launch_writes, None
+        finish_mark, self._pre_launch_finishes = self._pre_launch_finishes, None
         cc.defer_start_writing = False
         queued = len(cc.write_queue)
         limit = None
@@ -255,7 +281,21 @@ class DeferredWriteSubmit:
                 STATS[(self.loop, "headroom_freed")] += self.tree.top_up_host_headroom(
                     self.host_headroom, self.host_headroom_per_pass
                 )
+        if self.finish_releases is not None and len(self.finish_releases):
+            # After an early result, what was queued before the launch: every
+            # TP rank releases the same requests (and merges the same writes).
+            self._release_finishes(cc, finish_mark if after_early_result else None)
         self._maybe_log()
+
+    def _release_finishes(self, cc: Any, limit: Optional[int]) -> None:
+        """This flush's share of the finished requests' releases. The writes
+        their checkpoints queue stay held for the next flush."""
+        held, cc.defer_start_writing = cc.defer_start_writing, True
+        try:
+            with phase("finish.release"):
+                STATS[(self.loop, "finish_releases")] += self.finish_releases.release(limit)
+        finally:
+            cc.defer_start_writing = held
 
     def stats_line(self) -> str:
         fields = (
@@ -266,6 +306,7 @@ class DeferredWriteSubmit:
             "early_result_held",
             "paced_bytes",
             "headroom_freed",
+            "finish_releases",
         )
         return f"{LOG_TAG} loop={self.loop} " + " ".join(
             f"{f}={STATS[(self.loop, f)]}" for f in fields

@@ -1636,6 +1636,15 @@ class Envs:
     # whole).
     SGLANG_HICACHE_WRITE_PACE_BYTES = EnvInt(0)
     SGLANG_HICACHE_WRITE_PACE_BACKLOG_BYTES = EnvInt(0)
+    # A finished decode request's KV release (tree checkpoint, its KV
+    # events and write-through backup, the frees) waits for the loop's next
+    # flush, right after the next launch, instead of running in result
+    # processing. Each flush releases the oldest waiting requests, at most
+    # this many prompt tokens of them (at least one request); a backlog above
+    # 16 times this is released at once
+    # (scheduler_components/finish_release_queue.py). Needs the deferred
+    # write submit (6h). 0: off.
+    SGLANG_FINISH_RELEASE_TOKENS_PER_PASS = EnvInt(0)
     # Opt-in, --hicache-io-backend direct with --hicache-mem-layout
     # page_first_direct (MLA KV and DSA indexer host pools): HiCache
     # write-throughs use the kernel io backend's staged copy (SM relayout
