@@ -105,11 +105,17 @@ class _Rig:
         self.gpu_busy = True
         done = SimpleNamespace(query=lambda: not self.gpu_busy)
         scheduler.result_queue = [(None, SimpleNamespace(copy_done=done))]
+        self.scheduler = scheduler
         self.dws = DeferredWriteSubmit.for_loop(scheduler, "overlap") if loop else None
+        # Optional: a clock each release advances by release_ms (the post-launch budget's clock in a test).
+        self.clock = None
+        self.release_ms = 0.0
 
     def _release(self, req, tree_cache, *, checkpoint):
         assert tree_cache is self.tree and checkpoint is True
         self.released.append((req.rid, "result" if self.in_result else "flush", self.cc.defer_start_writing))
+        if self.clock is not None:
+            self.clock.t += self.release_ms / 1e3
 
     def finish(self, *reqs):
         """One result processing in which these requests finish."""
@@ -207,6 +213,43 @@ def test_a_release_waits_for_slack_at_most_max_hold_flushes(monkeypatch):
     # A flush without a launch before it (an idle pass) needs no slack.
     rig.finish(_req("b", 8 * K))
     rig.dws.flush()
+    assert rig.rids() == ["a", "b"]
+
+
+class _Clock:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+
+def test_a_release_does_not_follow_the_walk_s_admission_past_the_post_launch_budget(monkeypatch):
+    monkeypatch.setenv("SGLANG_FLUSH_SLACK_MAX_HOLD", "8")
+    monkeypatch.setenv("SGLANG_POST_LAUNCH_BUDGET_MS", "3")
+    rig = _Rig(monkeypatch)
+    budget = getattr(rig.scheduler, "post_launch_budget", None)
+    clock = _Clock()
+    if budget is not None:
+        budget.clock = clock
+    rig.clock, rig.release_ms = clock, 4.0
+    rig.finish(_req("a", 100 * K))
+    _launch_and_flush(rig)  # alone after its launch: released (4 ms, larger than the budget)
+    assert rig.rids() == ["a"]
+    rig.finish(_req("b", 100 * K))
+    rig.dws.mark_pre_launch()
+    if budget is not None:
+        # The walk after this launch admitted an import first, in 2.5 ms.
+        budget.open()
+        clock.t += 0.0025
+        budget.ran("walk", 0.0025)
+    rig.dws.flush()
+    assert rig.rids() == ["a"], (
+        "a ~4 ms release ran right after the walk's 2.5 ms admission in the same post-launch window: together they "
+        "outlast the 3 ms budget, and the rank launches its next step late"
+    )
+    rig.dws.hold()
+    _launch_and_flush(rig)  # the next pass, nothing before it: released
     assert rig.rids() == ["a", "b"]
 
 

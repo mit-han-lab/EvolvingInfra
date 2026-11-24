@@ -219,6 +219,9 @@ class ImportEntry(msgspec.Struct, kw_only=True):
     req: Any  # Req
     transfer_id: int
     added_at: float
+    # ImportQueue.pass_index at add(): how many passes the import has waited
+    # (SGLANG_POST_LAUNCH_BUDGET_MS).
+    added_pass: int = 0
     admitted_at: Optional[float] = None
     # Prefix tokens admission started loading back from the host tier.
     host_loaded_tokens: int = 0
@@ -349,6 +352,12 @@ class ImportQueue:
             ),
         )
         self.stats_admits_deferred = 0
+        # Passes ended so far (end_pass); ImportEntry.added_pass reads it.
+        self.pass_index = 0
+        # SGLANG_POST_LAUNCH_BUDGET_MS: admissions past the per-pass cap, and
+        # walks the budget limited that stopped at a recent import.
+        self.stats_admits_past_cap = 0
+        self.stats_admits_held_for_slack = 0
         self._admits_logged_at: Optional[float] = None
         self.stats_headroom_passes = 0
         self.stats_headroom_skipped = 0
@@ -744,7 +753,10 @@ class ImportQueue:
             return
         req.bootstrap_room = mark.transfer_id
         entry = ImportEntry(
-            req=req, transfer_id=mark.transfer_id, added_at=self.clock()
+            req=req,
+            transfer_id=mark.transfer_id,
+            added_at=self.clock(),
+            added_pass=self.pass_index,
         )
         self.pending.append(entry)
         if self.late_d is not None:
@@ -762,18 +774,36 @@ class ImportQueue:
         self.admit_pending()
 
     @timed_phase("sym.import.admit")
-    def admit_pending(self) -> int:
+    def admit_pending(
+        self,
+        more: Optional[Callable[[], bool]] = None,
+        hold_passes: Optional[int] = None,
+    ) -> int:
         """Allocate pages for waiting imports while the prealloc budget allows.
-        Returns the number admitted this call."""
+        Returns the number admitted this call.
+
+        SGLANG_POST_LAUNCH_BUDGET_MS (the walk after a launch, without late D):
+        ``more`` lets the walk go past the per-pass cap while it returns True;
+        with ``hold_passes`` the walk admits only imports that have waited more
+        than that many passes (the queue is FIFO, so it stops at the first
+        recent one)."""
         if self.late_d is not None:
             return self._admit_pending_late()
         admitted = 0
         while self.pending:
-            if 0 < self.admits_per_pass <= self._admission_work:
-                # SGLANG_SYMMETRIC_IMPORT_ADMITS_PER_PASS: the rest of the
-                # queue waits for the next pass (end_pass).
-                self.stats_admits_deferred += 1
+            if (
+                hold_passes is not None
+                and self.pass_index - self.pending[0].added_pass <= hold_passes
+            ):
+                self.stats_admits_held_for_slack += 1
                 break
+            if 0 < self.admits_per_pass <= self._admission_work:
+                if more is None or not more():
+                    # SGLANG_SYMMETRIC_IMPORT_ADMITS_PER_PASS: the rest of the
+                    # queue waits for the next pass (end_pass).
+                    self.stats_admits_deferred += 1
+                    break
+                self.stats_admits_past_cap += 1
             entry = self.pending[0]
             if not self._can_admit(entry.req):
                 break
@@ -1138,16 +1168,21 @@ class ImportQueue:
         into one pass. Without late D only (its walk is a lockstep of its
         own)."""
         self._admission_work = 0
+        self.pass_index += 1
         if self.admits_per_pass > 0 and self.stats_admits_deferred:
             now = self.clock()
             if self._admits_logged_at is None or now - self._admits_logged_at >= 60.0:
                 self._admits_logged_at = now
                 logger.info(
                     "symmetric-pd import admissions capped at %d per pass: %d admission "
-                    "walks stopped at the cap so far; pending=%d",
+                    "walks stopped at the cap so far; pending=%d; past the cap within "
+                    "the post-launch budget=%d; budget-held walks stopped at a recent "
+                    "import=%d",
                     self.admits_per_pass,
                     self.stats_admits_deferred,
                     len(self.pending),
+                    self.stats_admits_past_cap,
+                    self.stats_admits_held_for_slack,
                 )
 
     # -- headroom -------------------------------------------------------

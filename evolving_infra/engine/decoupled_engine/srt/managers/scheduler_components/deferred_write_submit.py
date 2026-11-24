@@ -126,6 +126,7 @@ class DeferredWriteSubmit:
         host_headroom_per_pass: int = 0,
         finish_releases: Any = None,
         slack_probe: Optional[Callable[[], bool]] = None,
+        budget: Any = None,
     ):
         from decoupled_engine.srt.managers.scheduler_components.m2_lockstep_stats import (
             LockstepStats,
@@ -152,6 +153,9 @@ class DeferredWriteSubmit:
         # SGLANG_FLUSH_SLACK_MAX_HOLD: True while the forward the loop processes
         # next still runs (forward_in_flight). None: the optional work always runs.
         self.slack_probe = slack_probe
+        # SGLANG_POST_LAUNCH_BUDGET_MS: PostLaunchBudget (post_launch_budget.py)
+        # or None; with it, the optional work also fits a per-pass time budget.
+        self.budget = budget
 
     @classmethod
     def for_loop(cls, scheduler: Any, loop: str) -> DeferredWriteSubmit:
@@ -234,6 +238,32 @@ class DeferredWriteSubmit:
                         loop,
                         max_hold,
                     )
+        budget = None
+        budget_ms = envs.SGLANG_POST_LAUNCH_BUDGET_MS.get()
+        if budget_ms > 0 and slack_probe is not None:
+            from decoupled_engine.srt.managers.scheduler_components.post_launch_budget import (
+                PostLaunchBudget,
+            )
+
+            budget = PostLaunchBudget(budget_ms, slack_probe, max_hold)
+            # The import walk after the launch (admit_after_launch.py) uses it too.
+            scheduler.post_launch_budget = budget
+            if tp_rank == 0:
+                logger.info(
+                    "%s loop=%s post-launch work within %g ms a pass (a larger item "
+                    "nearly alone); an import waits at most %d passes",
+                    LOG_TAG,
+                    loop,
+                    budget_ms,
+                    max_hold,
+                )
+        elif budget_ms > 0:
+            logger.warning(
+                "%s loop=%s SGLANG_POST_LAUNCH_BUDGET_MS off: needs SGLANG_FLUSH_SLACK_MAX_HOLD "
+                "(overlap loop, attention TP 1)",
+                LOG_TAG,
+                loop,
+            )
         if tp_rank == 0 and (pace_bytes > 0 or envs.SGLANG_HICACHE_HOST_HEADROOM_TOKENS.get() > 0):
             logger.info(
                 "%s loop=%s write pacing: %d bytes per flush; host headroom: %d tokens, %d per flush",
@@ -253,6 +283,7 @@ class DeferredWriteSubmit:
             host_headroom_per_pass=envs.SGLANG_HICACHE_HOST_HEADROOM_TOKENS_PER_PASS.get(),
             finish_releases=finish_releases,
             slack_probe=slack_probe,
+            budget=budget,
         )
 
     @property
@@ -263,6 +294,9 @@ class DeferredWriteSubmit:
         """Hold write-through submissions until the next flush()."""
         if self.cc is not None:
             self.cc.defer_start_writing = True
+        if self.budget is not None:
+            # The post-launch window ends at the WAR barrier.
+            self.budget.disarm()
 
     def mark_pre_launch(self) -> None:
         """Right before the launch block's gate-pending reorder
@@ -284,6 +318,8 @@ class DeferredWriteSubmit:
         self._pre_launch_writes = len(cc.write_queue)
         if self.finish_releases is not None:
             self._pre_launch_finishes = len(self.finish_releases)
+        if self.budget is not None:
+            self.budget.arm()
         self.lockstep.mark()
 
     def flush(self, after_early_result: bool = False) -> None:
@@ -293,6 +329,9 @@ class DeferredWriteSubmit:
         cc = self.cc
         if cc is None:
             return
+        if self.budget is not None:
+            # The first post-launch step if the loop ran no walk after the launch.
+            self.budget.open()
         mark, self._pre_launch_writes = self._pre_launch_writes, None
         finish_mark, self._pre_launch_finishes = self._pre_launch_finishes, None
         cc.defer_start_writing = False
@@ -333,17 +372,25 @@ class DeferredWriteSubmit:
         if pacer is not None:
             # Every flush, new writes or not: this pass's share of the slices.
             # Above the backlog bound the pump sends everything, slack or not.
-            if pacer.pending_bytes > pacer.backlog_bytes or self._has_slack(launched):
+            if pacer.pending_bytes > pacer.backlog_bytes or self._may_run("pace", launched):
+                t0 = self._clock()
                 with phase("write.pace"):
-                    STATS[(self.loop, "paced_bytes")] += cc.pump_writes()
+                    sent = cc.pump_writes()
+                STATS[(self.loop, "paced_bytes")] += sent
+                if sent:
+                    self._ran("pace", self._clock() - t0)
             else:
                 STATS[(self.loop, "slack_skips")] += 1
         if self.host_headroom > 0:
-            if self._has_slack(launched):
+            if self._may_run("top_up", launched):
+                t0 = self._clock()
                 with phase("write.host_headroom"):
-                    STATS[(self.loop, "headroom_freed")] += self.tree.top_up_host_headroom(
+                    freed = self.tree.top_up_host_headroom(
                         self.host_headroom, self.host_headroom_per_pass
                     )
+                STATS[(self.loop, "headroom_freed")] += freed
+                if freed:
+                    self._ran("top_up", self._clock() - t0)
             else:
                 STATS[(self.loop, "slack_skips")] += 1
         if self.finish_releases is not None and len(self.finish_releases):
@@ -353,7 +400,7 @@ class DeferredWriteSubmit:
             self._release_finishes(
                 cc,
                 finish_mark if after_early_result else None,
-                overdue_only=not self._has_slack(launched),
+                overdue_only=not self._may_run("release", launched),
             )
         self._maybe_log()
 
@@ -363,13 +410,31 @@ class DeferredWriteSubmit:
         forward the loop processes next still runs."""
         return self.slack_probe is None or not launched or self.slack_probe()
 
+    def _may_run(self, item: str, launched: bool) -> bool:
+        """SGLANG_POST_LAUNCH_BUDGET_MS: the budget decides (it knows whether
+        a launch came before); else the slack probe alone."""
+        if self.budget is not None:
+            return self.budget.allows(item)
+        return self._has_slack(launched)
+
+    def _ran(self, item: str, seconds: float, units: int = 1) -> None:
+        if self.budget is not None:
+            self.budget.ran(item, seconds, units)
+
+    def _clock(self) -> float:
+        """The clock the items are timed with: the budget's when it is on."""
+        return self.budget.clock() if self.budget is not None else time.perf_counter()
+
     def _release_finishes(self, cc: Any, limit: Optional[int], overdue_only: bool = False) -> None:
         """This flush's share of the finished requests' releases. The writes
         their checkpoints queue stay held for the next flush."""
         held, cc.defer_start_writing = cc.defer_start_writing, True
         try:
+            t0 = self._clock()
             with phase("finish.release"):
                 released = self.finish_releases.release(limit, overdue_only=overdue_only)
+            if released:
+                self._ran("release", self._clock() - t0)
             STATS[(self.loop, "finish_releases")] += released
             if overdue_only and not released:
                 STATS[(self.loop, "slack_skips")] += 1
@@ -388,9 +453,12 @@ class DeferredWriteSubmit:
             "finish_releases",
             "slack_skips",
         )
-        return f"{LOG_TAG} loop={self.loop} " + " ".join(
+        line = f"{LOG_TAG} loop={self.loop} " + " ".join(
             f"{f}={STATS[(self.loop, f)]}" for f in fields
         )
+        if self.budget is not None:
+            line += " " + self.budget.stats_text()
+        return line
 
     def _maybe_log(self) -> None:
         now = time.monotonic()

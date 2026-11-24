@@ -252,6 +252,94 @@ def test_without_a_cap_a_burst_is_admitted_in_one_pass():
     assert begun == ["r0", "r1", "r2"]
 
 
+class _Clock:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+
+def _budget(ms, *, ahead, max_hold, clock):
+    """The loop's post-launch budget (None before SGLANG_POST_LAUNCH_BUDGET_MS existed)."""
+    try:
+        from decoupled_engine.srt.managers.scheduler_components.post_launch_budget import PostLaunchBudget
+    except ImportError:
+        return None
+    return PostLaunchBudget(ms, lambda: ahead, max_hold, clock=clock)
+
+
+class _Loop:
+    """The overlap loop's passes around a reader queue: the walk right after each launch (SGLANG_SYMMETRIC_ADMIT_
+    AFTER_LAUNCH), with the post-launch budget its deferred write submit owns."""
+
+    def __init__(self, queue, budget):
+        from decoupled_engine.srt.disaggregation.symmetric.admit_after_launch import SymmetricAdmitAfterLaunch
+
+        self.queue, self.budget = queue, budget
+        self.batch = SimpleNamespace(reqs=[])
+        self.sched = SimpleNamespace(
+            last_batch=self.batch,
+            result_queue=[object()],
+            running_batch=self.batch,
+            chunked_req=None,
+            post_launch_budget=budget,
+        )
+        self.walker = SymmetricAdmitAfterLaunch(self.sched, queue)
+
+    def one_pass(self):
+        self.queue.end_pass()  # the pass's pre-schedule
+        if self.budget is not None:
+            self.budget.arm()  # mark_pre_launch
+        self.walker.before_launch(self.sched, self.batch, False)
+        self.walker.after_launch(self.sched, self.batch, False)
+        if self.budget is not None:
+            self.budget.disarm()  # the hold after the WAR barrier
+
+
+def _timed_burst(n, *, admit_ms, clock):
+    queue, begun = _burst(n, per_pass=1)
+    prealloc = queue._prealloc
+
+    def timed(req):
+        clock.t += admit_ms / 1e3
+        return prealloc(req)
+
+    queue._prealloc = timed
+    return queue, begun
+
+
+def test_a_rank_ahead_of_its_gpu_admits_past_the_cap_within_the_post_launch_budget():
+    clock = _Clock()
+    queue, begun = _timed_burst(3, admit_ms=2.0, clock=clock)
+    budget = _budget(5.0, ahead=True, max_hold=8, clock=clock)
+    if budget is not None:
+        budget.estimate_s["walk"] = 0.002
+    _Loop(queue, budget).one_pass()
+    # 2 ms an admission: the second ends 4 ms after the launch, inside 5 ms; a third would end at 6.
+    assert begun == ["r0", "r1"], (
+        f"{begun}: the walk after the launch stopped at the per-pass cap although the forward in flight still ran "
+        "and the post-launch budget had room for another import; a burst waits a pass per import"
+    )
+
+
+def test_a_rank_behind_its_gpu_admits_only_imports_that_waited_longer_than_the_hold():
+    clock = _Clock()
+    queue, begun = _timed_burst(2, admit_ms=2.0, clock=clock)
+    loop = _Loop(queue, _budget(3.0, ahead=False, max_hold=2, clock=clock))
+    loop.one_pass()
+    assert begun == [], (
+        "a rank behind its GPU admitted an import that had waited one pass, right after its launch: the walk "
+        "delays its next launch"
+    )
+    loop.one_pass()
+    assert begun == []
+    loop.one_pass()  # waited 3 passes, more than the hold: admitted, one a pass (the cap)
+    assert begun == ["r0"]
+    loop.one_pass()
+    assert begun == ["r0", "r1"]
+
+
 def test_prealloc_counts_the_pass_s_admission_work():
     allocator, cache, _ = _cached_pools()
     queue = _queue(allocator, cache)

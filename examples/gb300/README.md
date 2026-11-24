@@ -57,7 +57,8 @@ after the next launch, at most 128 K prompt tokens of releases a pass
 (`SGLANG_FINISH_RELEASE_TOKENS_PER_PASS`), not between the forward's wait and that launch. A new
 request's import admission runs there too, once a pass, not at its arrival
 (`SGLANG_SYMMETRIC_ADMIT_AFTER_LAUNCH`). The releases, the host-tier top-up and the pacing run only
-while the rank is still ahead of its GPU (`SGLANG_FLUSH_SLACK_MAX_HOLD`). A decode worker also gathers each decode pass's DP-attention sync rows one pass ahead
+while the rank is still ahead of its GPU (`SGLANG_FLUSH_SLACK_MAX_HOLD`). They share 3 ms a pass with the import
+admission, so they do not pile up on one rank after one launch (`SGLANG_POST_LAUNCH_BUDGET_MS`). A decode worker also gathers each decode pass's DP-attention sync rows one pass ahead
 (`SGLANG_DP_SYNC_AHEAD`), so no rank's launch waits for another rank's import or finish work;
 prefill workers keep the per-pass sync. Every node keeps the Engram tables in its host memory,
 sharded over its 4 GPUs, in either role ([DeepSeek-V4.1 Engram tables](../../docs/configuration.md#deepseek-v41-engram-tables)), so

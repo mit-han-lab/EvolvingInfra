@@ -117,6 +117,9 @@ roles:
       # The flush's optional work (finish releases, host-tier top-up, pacing pump) runs only while this rank is
       # ahead of its GPU; a finished request waits at most 8 flushes for such a pass.
       SGLANG_FLUSH_SLACK_MAX_HOLD: 8
+      # That work and the import walk after the launch also share 3 ms a pass (a larger item runs nearly alone), so
+      # they do not pile up on one rank's post-launch window; an import waits at most 8 passes.
+      SGLANG_POST_LAUNCH_BUDGET_MS: 3
 router_args:
   - --pd-late-decode=off                   # late decode choice needs single-engine workers (no DP attention)
   # P placement: the preset's cost function, one candidate per (worker, DP rank), each rank with its own

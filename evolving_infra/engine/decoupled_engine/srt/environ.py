@@ -1653,6 +1653,15 @@ class Envs:
     # (scheduler_components/deferred_write_submit.py). Attention TP 1 only:
     # the decision is rank-local. 0: off.
     SGLANG_FLUSH_SLACK_MAX_HOLD = EnvInt(0)
+    # > 0, with SGLANG_FLUSH_SLACK_MAX_HOLD: the deferrable host work after a
+    # launch (the import walk after the launch, the pacing pump, the host-tier
+    # top-up, the finish releases) also shares a time budget of this many ms
+    # per pass. While the forward in flight runs, an item starts if the time
+    # since the launch plus its running cost estimate fits in the budget, or,
+    # larger than that, while at most half of the budget is used. An import
+    # then waits at most SGLANG_FLUSH_SLACK_MAX_HOLD passes
+    # (scheduler_components/post_launch_budget.py). 0: off.
+    SGLANG_POST_LAUNCH_BUDGET_MS = EnvFloat(0.0)
     # Opt-in, --hicache-io-backend direct with --hicache-mem-layout
     # page_first_direct (MLA KV and DSA indexer host pools): HiCache
     # write-throughs use the kernel io backend's staged copy (SM relayout
