@@ -333,6 +333,9 @@ def test_v41_6p6d_config_is_a_static_dp4_split(stack):
     assert prefill_env["SGLANG_HICACHE_WRITE_BACK_SM_COPY"] == "1"
     assert prefill_env["SGLANG_SYMMETRIC_PUBLISH_ASYNC_READBACK"] == "1"
     assert "SGLANG_SYMMETRIC_PUBLISH_ASYNC_READBACK" not in decode_env
+    # A long prompt's chunks share each pass with the waiting prompts that fit; only prefill workers chunk prompts.
+    assert prefill_env["SGLANG_PREFILL_CHUNK_SHARE"] == "0.5"
+    assert "SGLANG_PREFILL_CHUNK_SHARE" not in decode_env
     assert decode_env["SGLANG_DP_SYNC_AHEAD"] == "1"
     assert "SGLANG_DP_SYNC_AHEAD" not in prefill_env
     assert decode_env["SGLANG_SYMMETRIC_IMPORT_HEADROOM_TOKENS"] == "1048576"

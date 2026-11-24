@@ -899,6 +899,11 @@ class Envs:
     # Scheduler token budgeting and admission
     # ===================================================================
     SGLANG_ENABLE_WAITING_PREFIX_REFRESH = EnvBool(True)
+    # FCFS chunk sharing (EI): while a long prompt's chunked prefill runs on past a
+    # pass, the waiting prompts that fit whole beside it join that pass, in arrival
+    # order, skipping (not reordering) the ones that do not fit; the chunk keeps at
+    # least this share of the pass's budget. 0: off (plain FCFS).
+    SGLANG_PREFILL_CHUNK_SHARE = EnvFloat(0.0)
     SGLANG_INIT_NEW_TOKEN_RATIO = EnvFloat(0.7)
     SGLANG_MIN_NEW_TOKEN_RATIO_FACTOR = EnvFloat(0.14)
     SGLANG_NEW_TOKEN_RATIO_DECAY_STEPS = EnvInt(600)

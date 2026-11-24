@@ -244,6 +244,7 @@ from decoupled_engine.srt.managers.schedule_batch import (
     retract_all,
 )
 from decoupled_engine.srt.managers.schedule_policy import (
+    CHUNK_SHARE_SCAN,
     AddReqResult,
     PrefillAdder,
     SchedulePolicy,
@@ -5412,12 +5413,18 @@ class Scheduler(
 
         if self.chunked_req is not None:
             self.chunked_req.init_next_round_input()
-            adder.chunked_req_limit = self.policy.shortest_prefill_chunk_limit(
+            limit_args = (
                 self.chunked_req,
                 self.waiting_queue,
                 adder.rem_chunk_tokens or 0,
                 self.page_size,
             )
+            adder.chunked_req_limit = self.policy.shortest_prefill_chunk_limit(
+                *limit_args
+            )
+            if adder.chunked_req_limit is None:
+                # FCFS chunk sharing (SGLANG_PREFILL_CHUNK_SHARE); None when off.
+                adder.chunked_req_limit = self.policy.chunk_share_limit(*limit_args)
             self.chunked_req = adder.add_chunked_req(self.chunked_req)
             if not adder.can_run_list:
                 if routing_tracker is not None:
@@ -5453,6 +5460,15 @@ class Scheduler(
             else self.waiting_queue
         )
         buffer_pipeline = self.tree_cache.buffer_pipeline
+        # FCFS chunk sharing: while the chunk runs on past this pass, requests that
+        # do not fit whole beside it are skipped (they keep their place), up to
+        # CHUNK_SHARE_SCAN of them; otherwise the scan stops at the first misfit.
+        share_skips = (
+            CHUNK_SHARE_SCAN
+            if self.chunked_req is not None
+            and envs.SGLANG_PREFILL_CHUNK_SHARE.get() > 0
+            else 0
+        )
         # Get requests from the waiting queue to a new prefill batch
         for req in scan_order:
             # A spent pass budget admits no one, even before the first
@@ -5541,6 +5557,19 @@ class Scheduler(
             # Screen unbound requests before allocating tokens or starting a
             # new partial request.
             if need_mode and self.late_d_need_skip(req, adder):
+                self._revert_unadded_mamba(req, adder)
+                continue
+            if (
+                share_skips > 0
+                and adder.rem_chunk_tokens is not None
+                and len(req.full_untruncated_fill_ids)
+                - req.prefix_len
+                - req.host_hit_length
+                > adder.rem_chunk_tokens
+            ):
+                # Too large to fit whole beside the running chunk, which owns the
+                # only partial slot: skip it before add_one_req touches its state.
+                share_skips -= 1
                 self._revert_unadded_mamba(req, adder)
                 continue
             res = adder.add_one_req(
