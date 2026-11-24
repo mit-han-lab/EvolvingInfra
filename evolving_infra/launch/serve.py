@@ -296,10 +296,10 @@ class Stack:
         indexer = self.write("indexer.json", {
             "model_name": cfg["served_model_name"], "block_size": page, "eagle": self.eagle,
             "indexer_port": INDEXER_PORT, "query_port": INDEXER_QUERY_PORT, "threads": 4,
+            # Each worker's event bridge binds OS-assigned loopback ports (router/indexer/services.py).
             "workers": [{"instance_id": iid, "events_endpoint": f"tcp://{w.rank_ip(r)}:{w.events_port + r}",
-                         "replay_endpoint": f"tcp://{w.rank_ip(r)}:{w.replay_port + r}",
-                         "bridge_pub_port": 26100 + 2 * k, "bridge_replay_port": 26101 + 2 * k}
-                        for iid, w, r, k in self.kv_instances()]})
+                         "replay_endpoint": f"tcp://{w.rank_ip(r)}:{w.replay_port + r}"}
+                        for iid, w, r, _ in self.kv_instances()]})
         shutil.rmtree(self.dir / "indexer", ignore_errors=True)
         self.start("indexer", [sys.executable, "-m", "evolving_infra.router.indexer", "--config", indexer,
                                "--output", str(self.dir / "indexer")])

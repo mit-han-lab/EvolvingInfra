@@ -18,8 +18,10 @@ python -m evolving_infra.router.indexer --config deployment.json --output new-lo
 ```
 
 [dynamo-services.example.json](dynamo-services.example.json) shows the
-deployment file: each worker gives an instance ID, event/replay endpoints, two
-unique local bridge ports and an optional topic. This command does not install
+deployment file: each worker gives an instance ID, event/replay endpoints and an
+optional topic. Each worker's bridge binds two OS-assigned loopback ports and
+writes them to its stats file; the supervisor registers those with the indexer
+(fixed `bridge_pub_port` / `bridge_replay_port` keys are ignored). This command does not install
 Dynamo or start an engine. Check `ready.json` and supervisor liveness together:
 readiness is historical evidence once the supervisor has exited.
 

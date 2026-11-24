@@ -57,10 +57,8 @@ answers on both nodes; the first start takes about 15 minutes.
 cat > indexer.json <<EOF
 {"model_name": "glm-5.2", "block_size": 64, "eagle": false, "indexer_port": 8090, "query_port": 8091, "threads": 4,
  "workers": [
-  {"instance_id": 20001, "events_endpoint": "tcp://$A_IP:5557", "replay_endpoint": "tcp://$A_IP:5558",
-   "bridge_pub_port": 26100, "bridge_replay_port": 26101},
-  {"instance_id": 20002, "events_endpoint": "tcp://$B_IP:5557", "replay_endpoint": "tcp://$B_IP:5558",
-   "bridge_pub_port": 26102, "bridge_replay_port": 26103}]}
+  {"instance_id": 20001, "events_endpoint": "tcp://$A_IP:5557", "replay_endpoint": "tcp://$A_IP:5558"},
+  {"instance_id": 20002, "events_endpoint": "tcp://$B_IP:5557", "replay_endpoint": "tcp://$B_IP:5558"}]}
 EOF
 /opt/indexer-venv/bin/python -m evolving_infra.router.indexer --config indexer.json --output indexer &
 until [ -e indexer/ready.json ]; do sleep 2; done

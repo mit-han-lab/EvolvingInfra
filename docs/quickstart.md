@@ -64,10 +64,8 @@ cat > indexer.json <<'EOF'
 {"model_name": "deepseek-v4-flash", "block_size": 256, "eagle": false,
  "indexer_port": 8090, "query_port": 8091, "threads": 4,
  "workers": [
-  {"instance_id": 20001, "events_endpoint": "tcp://127.0.0.1:5557", "replay_endpoint": "tcp://127.0.0.1:5558",
-   "bridge_pub_port": 26100, "bridge_replay_port": 26101},
-  {"instance_id": 20002, "events_endpoint": "tcp://127.0.0.1:6557", "replay_endpoint": "tcp://127.0.0.1:6558",
-   "bridge_pub_port": 26102, "bridge_replay_port": 26103}]}
+  {"instance_id": 20001, "events_endpoint": "tcp://127.0.0.1:5557", "replay_endpoint": "tcp://127.0.0.1:5558"},
+  {"instance_id": 20002, "events_endpoint": "tcp://127.0.0.1:6557", "replay_endpoint": "tcp://127.0.0.1:6558"}]}
 EOF
 /opt/indexer-venv/bin/python -m evolving_infra.router.indexer --config indexer.json --output indexer &
 ```
