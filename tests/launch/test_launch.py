@@ -437,10 +437,10 @@ def test_v41_6p1d_config_is_one_ep24_decode_worker_over_six_nodes(stack):
     assert "--cuda-graph-backend-prefill=breakable" in p and "--cuda-graph-backend-prefill=breakable" not in d
     assert d[d.index("--nnodes") + 1] == "6" and "--enable-request-time-stats-logging" in d
     # The base's decode role sets 4 tokenizer workers, for a one-host decode worker. This worker spans 6 hosts; its
-    # 25 serving tokenizer workers run on the 5 prefill hosts without the router (remote frontends), and its first
-    # host keeps 2 for health checks. The launcher still adds one detokenizer worker per host.
+    # 40 serving tokenizer workers run on the 5 prefill hosts without the router (remote frontends, 8 each), and its
+    # first host keeps 2 for health checks. The launcher still adds one detokenizer worker per host.
     assert "--tokenizer-worker-num=2" in d and not any(a.startswith("--tokenizer-worker-num") for a in p)
-    assert s.remote == [(s.workers[-1], h, 30500, 5) for h in range(1, 6)]
+    assert s.remote == [(s.workers[-1], h, 30500, 8) for h in range(1, 6)]
     assert d[d.index("--detokenizer-worker-num") + 1] == "6"
     with pytest.raises(SystemExit):
         stack(["--config", "examples/gb300/v41-flash-6p1d-ep24.yaml", "--planner"])

@@ -30,8 +30,9 @@ roles:
       - --tokenizer-worker-num=2
     # Every request's prompt arrives, and every decode step's output leaves, through a tokenizer
     # worker: ~90 ms of CPU per real-trace request (0.32 us per prompt token + 0.21 ms per streamed
-    # step), so 25 workers at 3,072 sessions. On the decode worker's first host they shared the CPU
-    # (and ~80 GB of memory) with the 4 ranks every EP24 step waits for. They run on the 5 prefill
-    # hosts that do not run the router instead, 5 each; the router sends the decode legs to them in
-    # turn.
-    remote_frontends: {hosts: [1, 2, 3, 4, 5], workers: 5, port: 30500}
+    # step). On the decode worker's first host they shared the CPU (and ~80 GB of memory) with the
+    # 4 ranks every EP24 step waits for. They run on the 5 prefill hosts that do not run the router
+    # instead; the router sends the decode legs to them in turn. 8 each: with 5 each, at 3,072
+    # sessions every worker ran at 0.8-0.9 of a core (one thread), and the busiest host's queue set
+    # the first-token tail. These hosts have ~125 of their 144 cores idle.
+    remote_frontends: {hosts: [1, 2, 3, 4, 5], workers: 8, port: 30500}
