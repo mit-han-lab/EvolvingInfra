@@ -327,8 +327,10 @@ def test_v41_6p6d_config_is_a_static_dp4_split(stack):
                for argv in (p, d))
     assert all("--enable-dp-attention-local-control-broadcast" in argv for argv in (p, d))
     prefill_env, decode_env = (s.engine_env(w) for w in s.workers)
+    # Both roles write HiCache write-throughs back with SM kernels: the staged path's per-page copies ran on the
+    # scheduler thread right after each launch (~100 ms a flush on prefill).
     assert decode_env["SGLANG_HICACHE_WRITE_BACK_SM_COPY"] == "1"
-    assert "SGLANG_HICACHE_WRITE_BACK_SM_COPY" not in prefill_env
+    assert prefill_env["SGLANG_HICACHE_WRITE_BACK_SM_COPY"] == "1"
     assert prefill_env["SGLANG_SYMMETRIC_PUBLISH_ASYNC_READBACK"] == "1"
     assert "SGLANG_SYMMETRIC_PUBLISH_ASYNC_READBACK" not in decode_env
     assert decode_env["SGLANG_DP_SYNC_AHEAD"] == "1"
@@ -337,10 +339,12 @@ def test_v41_6p6d_config_is_a_static_dp4_split(stack):
     assert decode_env["SGLANG_SYMMETRIC_IMPORT_HEADROOM_SWA_TOKENS"] == "32768"
     assert decode_env["SGLANG_SYMMETRIC_IMPORT_ADMITS_PER_PASS"] == "1"
     assert not any(k.startswith("SGLANG_SYMMETRIC_IMPORT_") for k in prefill_env)
-    # A finished request's write-through goes out in 32 MiB slices a flush, with host-tier room kept ahead of it.
-    assert decode_env["SGLANG_HICACHE_WRITE_PACE_BYTES"] == "33554432"
-    assert decode_env["SGLANG_HICACHE_HOST_HEADROOM_TOKENS"] == "1048576"
-    assert not any(k.startswith(("SGLANG_HICACHE_WRITE_PACE_", "SGLANG_HICACHE_HOST_HEADROOM_")) for k in prefill_env)
+    # A write-through goes out in 32 MiB slices a flush, with host-tier room kept ahead of it, and that optional
+    # flush work runs while the forward in flight runs: a finished request's on decode, each chunk's on prefill.
+    for env in (prefill_env, decode_env):
+        assert env["SGLANG_HICACHE_WRITE_PACE_BYTES"] == "33554432"
+        assert env["SGLANG_HICACHE_HOST_HEADROOM_TOKENS"] == "1048576"
+        assert env["SGLANG_FLUSH_SLACK_MAX_HOLD"] == "8"
     # A finished request's release runs at the next flush, at most 128 K prompt tokens of releases a flush.
     assert decode_env["SGLANG_FINISH_RELEASE_TOKENS_PER_PASS"] == "131072"
     assert "SGLANG_FINISH_RELEASE_TOKENS_PER_PASS" not in prefill_env

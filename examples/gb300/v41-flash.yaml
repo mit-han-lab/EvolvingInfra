@@ -62,6 +62,15 @@ roles:
       # its whole step. An 8K chunk replays in ~80 ms at about the same GPU time per token.
       - --chunked-prefill-size=32768
     engine_env:
+      # Each prefill chunk's KV is written through to the host tier. The staged path issued the DSv4 pools'
+      # per-page rows one cudaMemcpyAsync each on the scheduler thread, ~100 ms a flush, right after the launch:
+      # 2-3% of a prefill rank's time as GPU idle before the next forward (GB300 1P1D, CC 512). As on the decode
+      # role: an SM copy, at most 32 MiB of it a flush, with host-tier room kept ahead of it, and that optional
+      # flush work only while the forward in flight runs (scheduler_components/deferred_write_submit.py).
+      SGLANG_HICACHE_WRITE_BACK_SM_COPY: 1
+      SGLANG_HICACHE_HOST_HEADROOM_TOKENS: 1048576
+      SGLANG_HICACHE_WRITE_PACE_BYTES: 33554432
+      SGLANG_FLUSH_SLACK_MAX_HOLD: 8
       # An exported chunk's page ids and generations are read on a copy-engine side stream after the last
       # pre-WAR mark. The scheduler thread then does not wait for the forward it has just launched. Only a
       # worker that exports P-legs reads them.
