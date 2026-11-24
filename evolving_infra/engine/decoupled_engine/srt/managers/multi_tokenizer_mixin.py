@@ -767,11 +767,15 @@ class MultiTokenizerRouter:
 class MultiDetokenizerRouter:
     """Route scheduler outputs to one of N DetokenizerManager workers.
 
-    Each request is pinned to a worker by hashing its ``http_worker_ipc`` with
-    ``zlib.crc32`` (deterministic across runs), so all outputs of the same rid
-    always land on the same detokenizer and ``decode_status`` stays consistent.
-    With a single tokenizer worker no ``http_worker_ipc`` is stamped, and the
-    ``rid`` is hashed instead.
+    Each request is pinned to a worker by hashing its ``rid`` with
+    ``zlib.crc32``, so all outputs of the same rid always land on the same
+    detokenizer and ``decode_status`` stays consistent, and the requests of
+    every tokenizer worker spread over all detokenizers. Pinning a whole
+    tokenizer worker (its ``http_worker_ipc``) to one detokenizer splits the
+    load by how the worker names hash: remote frontends' names carry random
+    TCP ports, and at CC c=3072 one of 6 detokenizers took 15 of 42 workers,
+    ran out of CPU and held those requests' first tokens for seconds. An
+    output without a rid goes by its ``http_worker_ipc``.
     """
 
     def __init__(self, ipc_name_list: List[str], port_args: PortArgs):
@@ -789,8 +793,8 @@ class MultiDetokenizerRouter:
     def _send(self, ipc_name: str, obj: Any) -> None:
         self.socket_mapping.send_output(ipc_name, obj, is_tokenizer=False)
 
-    def _pick_for(self, http_worker_ipc: Optional[str], rid: str) -> str:
-        return self._pick(rid if http_worker_ipc is None else http_worker_ipc)
+    def _pick_for(self, http_worker_ipc: Optional[str], rid: Optional[str]) -> str:
+        return self._pick(http_worker_ipc if rid is None else rid)
 
     def _send_batch(self, recv_obj: BaseBatchReq) -> None:
         ipcs = recv_obj.http_worker_ipcs
