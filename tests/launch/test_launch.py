@@ -344,6 +344,12 @@ def test_v41_6p6d_config_is_a_static_dp4_split(stack):
     # A finished request's release runs at the next flush, at most 128 K prompt tokens of releases a flush.
     assert decode_env["SGLANG_FINISH_RELEASE_TOKENS_PER_PASS"] == "131072"
     assert "SGLANG_FINISH_RELEASE_TOKENS_PER_PASS" not in prefill_env
+    # DSpark's draft-to-verify glue switches: decode steps only.
+    dspark_glue = ("SGLANG_OPT_DSV41_TARGET_VERIFY_METADATA_GLUE", "SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW",
+                   "SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE", "SGLANG_OPT_DSV41_DSPARK_MID_FOLD",
+                   "SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS")
+    assert all(decode_env[k] == "1" for k in dspark_glue)
+    assert not any(k in prefill_env for k in dspark_glue)
     with pytest.raises(SystemExit):
         stack(["--config", "examples/gb300/v41-flash-6p6d-ep4.yaml", "--planner"])
 
