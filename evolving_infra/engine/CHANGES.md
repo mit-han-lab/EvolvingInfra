@@ -1,7 +1,7 @@
 # Changes from SGLang
 
 The engine is SGLang's `python/sglang` at upstream release v0.5.23 (commit `297e54fd10`), renamed to
-`decoupled_engine`. Of its 6153 files, 91 are new and 167 are modified upstream files; the
+`decoupled_engine`. Of its 6153 files, 91 are new and 169 are modified upstream files; the
 rest differ from upstream only by the rename. Paths below are relative to `decoupled_engine/`.
 [README.md](README.md#relation-to-sglang) says what the changes do.
 
@@ -35,7 +35,7 @@ git grep -l 'Adapted from SGLang' -- evolving_infra/engine/decoupled_engine
 | `srt/sampling/` | `token_blacklist.py` |
 | `srt/speculative/dspark_components/` | `dspark_synthetic_oracle.py` |
 
-## Modified upstream files (167)
+## Modified upstream files (169)
 
 Each carries the header `Adapted from SGLang <upstream path> (commit 297e54fd10)`.
 
@@ -46,7 +46,9 @@ Each carries the header `Adapted from SGLang <upstream path> (commit 297e54fd10)
 | `kernels/ops/attention/dsa/` | `transform_index.py` |
 | `kernels/ops/attention/dsv4/` | `attn_metadata_kernels.py`, `fp4_indexer_rope.py`, `low_ratio_compress.py`, `sparse_prefill_kernels.py` |
 | `kernels/ops/kvcache/` | `dsa_index_k_cache.py` |
+| `kernels/ops/layernorm/` | `rmsnorm_mxfp8.py` |
 | `kernels/ops/memory/` | `allocator.py`, `common.py` |
+| `kernels/ops/quantization/` | `mxfp8_epilogue.py` |
 | `kernels/ops/speculative/dspark/` | `blockwise_rejection.py`, `dspark_accept.py`, `dspark_verify_window.py` |
 | `multimodal_gen/runtime/utils/` | `hf_diffusers_utils.py` |
 | `srt/` | `environ.py`, `runtime_context.py`, `server_args.py` |

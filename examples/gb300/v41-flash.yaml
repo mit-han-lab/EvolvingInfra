@@ -35,6 +35,7 @@ engine_env:
   SGLANG_OPT_DSV41_MERGE_INDEX_Q: 1                      # one wq_b GEMM also makes the indexer's queries
   SGLANG_OPT_DSV41_MERGE_INDEX_WEIGHTS: 1                # one compressor GEMM also makes the indexer's head weights
   SGLANG_OPT_DSV41_DSPARK_MHC_FUSIONS: 1                 # one mega mHC per seam in the DSpark draft, as the target
+  SGLANG_OPT_DSV41_WQ_B_DEEPGEMM: 1                      # wq_b on DeepGEMM at the decode tiers where it is faster
   # Engram tables in host memory, sharded over each node's GPUs (docs/configuration.md): the same
   # rows on every node in either role, read in place with no collective; the GPU memory they
   # would take (51 GB per GPU on a 4-GPU worker) goes to the KV cache.

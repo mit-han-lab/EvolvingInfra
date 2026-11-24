@@ -3116,6 +3116,10 @@ class Envs:
     # one GEMM over the hidden state makes the compressor's projection and the indexer's
     # head weights (weights_proj rows appended after load), as DeepInfer's current_hidden_proj.
     SGLANG_OPT_DSV41_MERGE_INDEX_WEIGHTS = EnvBool(False)
+    # DeepSeek V4.1 on Blackwell with a FlashInfer MXFP8 wq_b in a MegaAttention layer: at
+    # the measured shapes where DeepGEMM's MXFP8 GEMM is faster (deepseek_v4.wq_b_deepgemm_rows),
+    # the q-norm writes DeepGEMM-packed scales and wq_b runs on DeepGEMM, as DeepInfer's does.
+    SGLANG_OPT_DSV41_WQ_B_DEEPGEMM = EnvBool(False)
     # DSpark decode: build the verify window and the draft anchor column in one
     # launch instead of two adds, assign_extend_cache_locs and a copy.
     SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE = EnvBool(False)

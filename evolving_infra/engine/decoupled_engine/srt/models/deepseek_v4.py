@@ -1015,6 +1015,25 @@ bcg_deepseek_v4_exit_late_layer_tail = eager_on_graph(True)(
 )
 
 
+# wq_b's MXFP8 GEMM in the served decode engine (GB300, 1P1D, kernel profiles at fixed decode
+# batches), DeepGEMM against FlashInfer CuTe-DSL as the engine runs it (standalone FlashInfer timings
+# do not reproduce the engine's): the row counts of the decode graph tiers (6 verify rows per
+# sequence) where DeepGEMM was faster by more than 0.5 us per call, per output width (32768: the
+# attention's queries; 36864: with the indexer's queries merged). Tiers 30-88 were profiled; at 32,
+# 52 and 60, which one kernel did not reach, its neighbouring tiers' times stand in. Every other
+# shape, prefill included, keeps FlashInfer.
+_WQ_B_DEEPGEMM_ROWS = {
+    32768: frozenset({264, 288, 312, 336, 360, 384, 432, 480}),
+    36864: frozenset({180, 192, 264, 288, 312, 336, 360, 384, 432, 528}),
+}
+
+
+def wq_b_deepgemm_rows(rows: int, width: int) -> bool:
+    """Whether wq_b's GEMM with this many rows and output columns runs on DeepGEMM
+    (SGLANG_OPT_DSV41_WQ_B_DEEPGEMM)."""
+    return rows in _WQ_B_DEEPGEMM_ROWS.get(width, ())
+
+
 def merged_index_q_rows(
     config, layer_id: int, compress_ratio: int, attn_tp_size: int, quant_config
 ) -> int:
@@ -1633,6 +1652,10 @@ class MQALayer(MqaAttentionBase):
             )
             if self.fuse_wqa_wkv:
                 self.wqkv_a.deepgemm_mxfp8_input = True
+            # wq_b also keeps DeepGEMM-packed weight scales (packed after setup_mega_attention's
+            # row permutation, which runs first), so _normalize_q_lora can hand it a DeepGEMM pair.
+            if self.is_dsv41 and envs.SGLANG_OPT_DSV41_WQ_B_DEEPGEMM.get():
+                self.wq_b.deepgemm_mxfp8_input = True
 
         self.use_fused_qk_norm_rope = _is_hip and _hip.use_fused_qk_norm_rope(self)
         # Static eligibility; token count and wo_b's output format are checked
@@ -1878,6 +1901,17 @@ class MQALayer(MqaAttentionBase):
             ):
                 from decoupled_engine.kernels.ops.layernorm.rmsnorm_mxfp8 import rmsnorm_mxfp8
 
+                if self.wq_b.deepgemm_mxfp8_input and wq_b_deepgemm_rows(
+                    q.shape[0], self.wq_b.weight.shape[0]
+                ):
+                    # A (q, DeepGEMM-packed scale) pair: Fp8LinearMethod.apply runs DeepGEMM.
+                    y, quant, scale = rmsnorm_mxfp8(
+                        q,
+                        self.q_norm.weight,
+                        self.q_norm.variance_epsilon,
+                        deepgemm_scales=True,
+                    )
+                    return y, (quant, scale)
                 y, quant, scale = rmsnorm_mxfp8(
                     q, self.q_norm.weight, self.q_norm.variance_epsilon
                 )
