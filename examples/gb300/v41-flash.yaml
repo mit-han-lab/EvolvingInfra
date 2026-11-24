@@ -130,9 +130,10 @@ router_args:
   - --global-queue=false
   - --copy-price=auto
   - --prefill-rate-tokens-per-s=auto
-  # A pull's time, measured on GB300 with this config (2 P + 1 D serving 64 CC sessions) on random-token prompts
-  # that no trace sends: from the prefetch's start to the scheduler seeing it done, 8k-131k tokens, across workers
-  # and across the ranks of one worker, 3 repeats each. Least squares over the 24 pulls (the mean, which a cost
-  # charges): 24 ms + 106 ms per 100k tokens, median residual 12 ms, largest 102 ms (Theil-Sen: 10 + 124).
-  - --fetch-fixed-ms=24
-  - --fetch-ms-per-100k-tokens=106
+  # A pull's time under load, measured on GB300 with this config in DeepSeek's 12-node layout (6 P + one EP24 D,
+  # v41-flash-6p1d-ep24.yaml) on the CC trace at c = 2048 and 3072: from the prefetch's start to the scheduler
+  # seeing it done, the 9,097 pulls of four scored windows, each joined by its request to the router's decision.
+  # Median 125-145 ms below 4k tokens (most pulls top up a few pages) and 164-180 ms at 64k or more: ~135 ms per
+  # pull and ~35 ms per 100k tokens. A single pull on an idle stack takes 24 ms + 106 ms per 100k.
+  - --fetch-fixed-ms=135
+  - --fetch-ms-per-100k-tokens=35

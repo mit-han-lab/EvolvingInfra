@@ -79,8 +79,8 @@ The router places each prefill leg on one DP rank of a prefill worker with its c
 pricing every (worker, DP rank) by its queue, its prefix hit and a fetch from the rank that holds
 the prefix (each rank has its own peer KV servicer; [placement](../../docs/placement.md)), with
 the token-count wait and no global queue, the copy price and rate measured (`auto`), and a
-fetch's time as measured on GB300 with this config on prompts outside any trace
-(`--fetch-fixed-ms 24`, `--fetch-ms-per-100k-tokens 106`). It
+fetch's time as measured on GB300 with this config under load, in DeepSeek's 12-node layout on
+the CC trace (`--fetch-fixed-ms 135`, `--fetch-ms-per-100k-tokens 35`). It
 chooses the decode worker at arrival (`--pd-late-decode=off`): late decode choice needs workers
 without DP attention. Each worker's DP controller sends a prefill leg to the rank the router
 names and places decode legs on its DP ranks
