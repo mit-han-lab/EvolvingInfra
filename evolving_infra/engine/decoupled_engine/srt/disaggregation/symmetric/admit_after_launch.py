@@ -104,7 +104,11 @@ Refused at startup (``startup_refusal``, from ``dispatch_event_loop``):
 
 - any loop other than ``event_loop_overlap``: the flag would be inert;
 - late D off: only late D's claim reserve keeps memory for an import that the
-  pass's prefill admissions would take first;
+  pass's prefill admissions would take first. Except on a worker that never
+  prefills a P-leg (``--disable-peer-kv``, a static split's decode worker):
+  its only prefill admissions are the local recomputes of failed or retracted
+  imports, which may go first. There an import's admission at arrival
+  (``ImportQueue.add``) also moves into the walk after the launch;
 - M4 (CPU page book, load quarantine): untested, and its release epochs and
   clean-page accounting would move with the walk;
 - the bootstrap-window prefetch (SGLANG_SYMMETRIC_BWP): its load submit,
@@ -179,6 +183,15 @@ def admit_after_launch_enabled() -> bool:
     return bool(envs.SGLANG_SYMMETRIC_ADMIT_AFTER_LAUNCH.get())
 
 
+def never_prefills_p_legs() -> bool:
+    """Whether this worker never prefills a P-leg (``--disable-peer-kv``: a
+    static split's decode worker), so no P-leg admission of a pass competes
+    with the pass's import walk for memory."""
+    from decoupled_engine.srt.runtime_context import get_memory
+
+    return bool(getattr(get_memory(), "disable_peer_kv", False))
+
+
 def startup_refusal(scheduler: Any, pp_size: int) -> Optional[str]:
     """Why a symmetric worker must not start with the flag on (None: it may
     start). ``dispatch_event_loop`` raises ValueError with this text."""
@@ -193,10 +206,14 @@ def startup_refusal(scheduler: Any, pp_size: int) -> Optional[str]:
     ):
         # Only event_loop_overlap moves the walk: elsewhere it would be inert.
         return f"{FLAG} needs the symmetric overlap loop (event_loop_overlap)"
-    if getattr(getattr(scheduler, "import_queue", None), "late_d", None) is None:
+    if (
+        getattr(getattr(scheduler, "import_queue", None), "late_d", None) is None
+        and not never_prefills_p_legs()
+    ):
         return (
-            f"{FLAG} needs late D (--disaggregation-late-d alloc or choose): the "
-            "walk follows the pass's prefill admissions, and only late D's claim "
+            f"{FLAG} needs late D (--disaggregation-late-d alloc or choose) or a "
+            "worker that never prefills a P-leg (--disable-peer-kv): the walk "
+            "follows the pass's prefill admissions, and only late D's claim "
             "reserve keeps memory for an import that they would take first"
         )
     if m4_flags_set():

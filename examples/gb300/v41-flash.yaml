@@ -109,6 +109,11 @@ roles:
       SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE: 1
       SGLANG_OPT_DSV41_DSPARK_MID_FOLD: 1
       SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS: 1
+      # A new D-leg's admission (its pages' allocation and the start of its pull) runs once per pass right after
+      # the launch, in the forward's shadow, not at its arrival before the launch (symmetric/admit_after_launch.py;
+      # allowed without late D on this worker, which prefills no P-leg). It needs the decode load-consumer fix.
+      SGLANG_SYMMETRIC_ADMIT_AFTER_LAUNCH: 1
+      SGLANG_HICACHE_DECODE_CLEAR_CONSUMER: 1
 router_args:
   - --pd-late-decode=off                   # late decode choice needs single-engine workers (no DP attention)
   # P placement: the preset's cost function, one candidate per (worker, DP rank), each rank with its own

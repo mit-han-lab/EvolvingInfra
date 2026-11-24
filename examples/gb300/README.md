@@ -54,8 +54,9 @@ for. That write-through is a whole prompt's KV. Each pass sends at most 32 MiB o
 (`SGLANG_HICACHE_HOST_HEADROOM_TOKENS`), so no rank's step carries a whole copy or its host-tier
 eviction. The finished request's release itself (its prompt's tree insert and backup) runs right
 after the next launch, at most 128 K prompt tokens of releases a pass
-(`SGLANG_FINISH_RELEASE_TOKENS_PER_PASS`), not between the forward's wait and that launch. A
-decode worker also gathers each decode pass's DP-attention sync rows one pass ahead
+(`SGLANG_FINISH_RELEASE_TOKENS_PER_PASS`), not between the forward's wait and that launch. A new
+request's import admission runs there too, once a pass, not at its arrival
+(`SGLANG_SYMMETRIC_ADMIT_AFTER_LAUNCH`). A decode worker also gathers each decode pass's DP-attention sync rows one pass ahead
 (`SGLANG_DP_SYNC_AHEAD`), so no rank's launch waits for another rank's import or finish work;
 prefill workers keep the per-pass sync. Every node keeps the Engram tables in its host memory,
 sharded over its 4 GPUs, in either role ([DeepSeek-V4.1 Engram tables](../../docs/configuration.md#deepseek-v41-engram-tables)), so
