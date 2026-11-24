@@ -184,7 +184,7 @@ def test_off_by_default_evicts_nothing():
 def _scheduler(queue, ready):
     calls = []
     sched = SimpleNamespace(
-        export_table=SimpleNamespace(poll_released=lambda: []),
+        export_table=SimpleNamespace(poll_released=lambda: [], begin_waiting=lambda: []),
         chunked_req=None,
         req_to_token_pool=SimpleNamespace(size=8),
         max_running_requests=8,

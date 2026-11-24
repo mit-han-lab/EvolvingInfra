@@ -199,7 +199,10 @@ def test_the_merge_of_landed_imports_stays_within_the_row():
 
     sched = types.SimpleNamespace(
         export_table=types.SimpleNamespace(
-            poll_released=lambda: [], compute_before_allocation=False, await_reader=False
+            poll_released=lambda: [],
+            begin_waiting=lambda: [],
+            compute_before_allocation=False,
+            await_reader=False,
         ),
         chunked_req=None,
         req_to_token_pool=types.SimpleNamespace(size=64),
