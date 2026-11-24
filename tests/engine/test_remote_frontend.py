@@ -30,8 +30,30 @@ def test_a_remote_frontend_takes_the_schedulers_fields_of_node0s_server_info():
 
 
 def test_a_remote_worker_takes_its_outputs_on_a_tcp_socket_of_its_host():
-    host, port = rf.worker_output_endpoint("10.1.2.3").removeprefix("tcp://").rsplit(":", 1)
-    assert host == "10.1.2.3" and 0 < int(port) < 65536
+    # The bind takes the port (ZMQ's wildcard), not a pick made seconds before it.
+    assert rf.worker_output_endpoint("10.1.2.3") == "tcp://10.1.2.3:*"
+    assert rf.worker_output_endpoint("fd00::7") == "tcp://[fd00::7]:*"
+
+
+def test_workers_starting_together_on_one_host_bind_distinct_ports_and_stamp_them():
+    zmq = pytest.importorskip("zmq")
+    ctx = zmq.Context()
+    socks = [ctx.socket(zmq.PULL) for _ in range(8)]
+    try:
+        endpoints = []
+        for s in socks:
+            endpoint = rf.worker_output_endpoint("127.0.0.1")
+            s.bind(endpoint)
+            endpoints.append(rf.bound_endpoint(endpoint, s))
+        hosts_ports = [e.removeprefix("tcp://").rsplit(":", 1) for e in endpoints]
+        assert {h for h, _ in hosts_ports} == {"127.0.0.1"}
+        assert len({int(p) for _, p in hosts_ports}) == 8
+        # Node 0's own workers' ipc endpoints are stamped as they are.
+        assert rf.bound_endpoint("ipc:///tmp/w", socks[0]) == "ipc:///tmp/w"
+    finally:
+        for s in socks:
+            s.close(linger=0)
+        ctx.term()
 
 
 @pytest.fixture

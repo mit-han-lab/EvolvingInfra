@@ -74,11 +74,25 @@ def fetch_scheduler_info(
 
 
 def worker_output_endpoint(host_ip: str) -> str:
-    """The TCP endpoint a remote tokenizer worker binds for its outputs, and stamps on its requests
-    for node 0's detokenizers to push to."""
-    from decoupled_engine.srt.utils.network import NetworkAddress, get_free_port
+    """The TCP endpoint a remote tokenizer worker binds for its outputs: this host's IP with ZMQ's
+    wildcard port, so that the bind itself takes a free port. A port picked before the bind (bind
+    to 0, close, bind again after the tokenizer loads) can go to two workers that start together;
+    the second bind then fails, and uvicorn stops every worker of the host. The worker stamps
+    ``bound_endpoint`` on its requests for node 0's detokenizers to push to."""
+    from decoupled_engine.srt.utils.network import is_valid_ipv6_address
 
-    return NetworkAddress(host_ip, get_free_port()).to_tcp()
+    host = f"[{host_ip}]" if is_valid_ipv6_address(host_ip) else host_ip
+    return f"tcp://{host}:*"
+
+
+def bound_endpoint(endpoint: str, socket: Any) -> str:
+    """The endpoint ``socket`` was bound to: ``endpoint`` itself, or for a wildcard port the
+    address and port the bind took (ZMQ_LAST_ENDPOINT)."""
+    if not endpoint.endswith(":*"):
+        return endpoint
+    import zmq
+
+    return socket.getsockopt_string(zmq.LAST_ENDPOINT)
 
 
 def fetch_node0_loads(query: str) -> Tuple[int, str, bytes]:

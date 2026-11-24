@@ -266,7 +266,8 @@ async def init_multi_tokenizer() -> ServerArgs:
 
     # Create a new ipc name for the current process. A remote frontend's worker
     # (entrypoints/remote_frontend.py) takes a TCP socket on its own host
-    # instead: node 0's detokenizers push its outputs there.
+    # instead, on the port its bind takes (TokenizerManager.init_ipc_channels):
+    # node 0's detokenizers push its outputs there.
     remote_ip = envs.SGLANG_REMOTE_FRONTEND_IP.get()
     if remote_ip:
         from decoupled_engine.srt.entrypoints.remote_frontend import (
@@ -286,6 +287,11 @@ async def init_multi_tokenizer() -> ServerArgs:
     # Launch multi-tokenizer manager process
     tokenizer_worker_class = get_tokenizer_worker_class(server_args)
     tokenizer_manager = tokenizer_worker_class(server_args, port_args)
+    if remote_ip:
+        logger.info(
+            f"Remote tokenizer worker {os.getpid()} takes its outputs on "
+            f"{port_args.tokenizer_ipc_name}"
+        )
     template_manager = TemplateManager()
     template_manager.initialize_templates(
         tokenizer_manager=tokenizer_manager,

@@ -730,6 +730,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.recv_from_detokenizer = get_zmq_socket(
             context, zmq.PULL, port_args.tokenizer_ipc_name, True
         )
+        if port_args.tokenizer_ipc_name.endswith(":*"):
+            # A remote frontend's worker binds a wildcard port (entrypoints/remote_frontend.py):
+            # it registers, and stamps on its requests, the port the bind took.
+            from decoupled_engine.srt.entrypoints.remote_frontend import bound_endpoint
+
+            port_args.tokenizer_ipc_name = bound_endpoint(
+                port_args.tokenizer_ipc_name, self.recv_from_detokenizer
+            )
         if get_serving().tokenizer_worker_num == 1:
             self.send_to_scheduler = get_zmq_socket(
                 context, zmq.PUSH, port_args.scheduler_input_ipc_name, True
