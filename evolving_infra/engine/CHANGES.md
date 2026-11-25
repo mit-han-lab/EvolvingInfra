@@ -1,7 +1,7 @@
 # Changes from SGLang
 
 The engine is SGLang's `python/sglang` at upstream release v0.5.23 (commit `297e54fd10`), renamed to
-`decoupled_engine`. Of its 6153 files, 91 are new and 169 are modified upstream files; the
+`decoupled_engine`. Of its 6153 files, 91 are new and 170 are modified upstream files; the
 rest differ from upstream only by the rename. Paths below are relative to `decoupled_engine/`.
 [README.md](README.md#relation-to-sglang) says what the changes do.
 
@@ -35,7 +35,7 @@ git grep -l 'Adapted from SGLang' -- evolving_infra/engine/decoupled_engine
 | `srt/sampling/` | `token_blacklist.py` |
 | `srt/speculative/dspark_components/` | `dspark_synthetic_oracle.py` |
 
-## Modified upstream files (169)
+## Modified upstream files (170)
 
 Each carries the header `Adapted from SGLang <upstream path> (commit 297e54fd10)`.
 
@@ -89,6 +89,7 @@ Each carries the header `Adapted from SGLang <upstream path> (commit 297e54fd10)
 | `srt/mem_cache/unified_cache/components/` | `__init__.py`, `base.py`, `full.py`, `swa.py` |
 | `srt/model_executor/` | `forward_batch_info.py`, `model_runner.py`, `pool_configurator.py` |
 | `srt/model_executor/model_runner_components/` | `moe_ep_setup.py` |
+| `srt/model_executor/runner_backend/` | `full_cuda_graph_backend.py` |
 | `srt/model_loader/` | `loader.py` |
 | `srt/models/` | `deepseek_v2.py`, `deepseek_v4.py`, `deepseek_v4_dspark.py`, `deepseek_v4_replay_tail.py`, `kimi_k25.py` |
 | `srt/multimodal/processors/` | `kimi_k25.py` |

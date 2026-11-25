@@ -131,6 +131,9 @@ roles:
       SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE: 1
       SGLANG_OPT_DSV41_DSPARK_MID_FOLD: 1
       SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS: 1
+      # The decode graphs drop the memset in front of each of a step's ~80 mega mHC kernels (DeepGEMM's
+      # launcher zeroes split barriers the kernel sets itself per launch; DeepInfer's DeepGEMM does not).
+      SGLANG_OPT_DROP_MEGA_MHC_BARRIER_MEMSETS: 1
       # A new D-leg's admission (its pages' allocation and the start of its pull) runs once per pass right after
       # the launch, in the forward's shadow, not at its arrival before the launch (symmetric/admit_after_launch.py;
       # allowed without late D on this worker, which prefills no P-leg). It needs the decode load-consumer fix.

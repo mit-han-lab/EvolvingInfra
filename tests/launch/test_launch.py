@@ -364,6 +364,9 @@ def test_v41_6p6d_config_is_a_static_dp4_split(stack):
                    "SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS")
     assert all(decode_env[k] == "1" for k in dspark_glue)
     assert not any(k in prefill_env for k in dspark_glue)
+    # The decode graphs drop DeepGEMM mega mHC's split-barrier memsets.
+    assert decode_env["SGLANG_OPT_DROP_MEGA_MHC_BARRIER_MEMSETS"] == "1"
+    assert "SGLANG_OPT_DROP_MEGA_MHC_BARRIER_MEMSETS" not in prefill_env
     with pytest.raises(SystemExit):
         stack(["--config", "examples/gb300/v41-flash-6p6d-ep4.yaml", "--planner"])
 

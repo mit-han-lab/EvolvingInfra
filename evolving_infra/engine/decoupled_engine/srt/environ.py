@@ -3004,6 +3004,10 @@ class Envs:
     SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE = EnvBool(False)
     SGLANG_OPT_ENGRAM_EXTEND_HASH = EnvBool(False)
     SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(False)
+    # Full CUDA graphs drop the memset nodes that zero DeepGEMM mega mHC's split
+    # barriers before every mHC kernel (the kernel sets its barriers per launch;
+    # full_cuda_graph_backend.drop_mega_mhc_barrier_memsets).
+    SGLANG_OPT_DROP_MEGA_MHC_BARRIER_MEMSETS = EnvBool(False)
     # "shared" is one buffer per node, mapped by every rank on it, with no lookup
     # all-reduce (the ranks on a node must share a PID namespace); "per_rank" is
     # one anonymous mapping per rank holding only its TP shard's rows, gathered
