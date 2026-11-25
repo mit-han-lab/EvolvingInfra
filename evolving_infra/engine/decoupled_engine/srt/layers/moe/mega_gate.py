@@ -128,8 +128,11 @@ def _ones(num_experts: int, device: torch.device) -> torch.Tensor:
 
 def _physical_dispatch_maps(info) -> tuple[torch.Tensor, torch.Tensor]:
     if info.ep_dispatch_algorithm == "static":
-        rank_map = info.partial_logical_to_rank_dispatch_physical_map
-        return rank_map.to(torch.int32)[:, None], _ones(len(rank_map), rank_map.device)
+        # The metadata's int32 copy: no cast kernel in front of every gate.
+        rank_map = info.partial_logical_to_rank_dispatch_physical_map_int32
+        if rank_map is None:
+            rank_map = info.partial_logical_to_rank_dispatch_physical_map.to(torch.int32)
+        return rank_map[:, None], _ones(len(rank_map), rank_map.device)
     return (
         info.partial_logical_to_all_physical_map.to(torch.int32),
         info.partial_logical_to_all_physical_map_num_valid.to(torch.int32),

@@ -42,6 +42,8 @@ class ExpertLocationDispatchInfo:
     # logical expert several times. With one, each rank dispatches only its own
     # tokens and is free to disagree.
     rank_invariant: bool = False
+    # partial_logical_to_rank_dispatch_physical_map in int32 (the Mega MoE gate's).
+    partial_logical_to_rank_dispatch_physical_map_int32: Optional[torch.Tensor] = None
 
     @classmethod
     def init_new(cls, layer_id: int, *, is_draft: bool = False):
@@ -81,6 +83,14 @@ class ExpertLocationDispatchInfo:
             partial_logical_to_all_physical_map=replicas[layer_id, :],
             partial_logical_to_all_physical_map_num_valid=num_valid[layer_id, :],
             num_physical_experts=expert_location_metadata.num_physical_experts,
+            partial_logical_to_rank_dispatch_physical_map_int32=(
+                expert_location_metadata.logical_to_rank_dispatch_physical_map_int32[
+                    layer_id, :
+                ]
+                if expert_location_metadata.logical_to_rank_dispatch_physical_map_int32
+                is not None
+                else None
+            ),
         )
 
 

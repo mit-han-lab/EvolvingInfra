@@ -200,6 +200,10 @@ class ExpertLocationMetadata:
     active_slot_physical_ids: Optional[torch.Tensor] = None
     # The EP rank logical_to_all_physical_map was built for (None: the full lists).
     moe_ep_rank: Optional[int] = None
+    # logical_to_rank_dispatch_physical_map in int32, the Mega MoE gate's map dtype.
+    # Built with the metadata and updated in place with it, so a captured gate reads
+    # it instead of casting the map in every MoE layer of every replay.
+    logical_to_rank_dispatch_physical_map_int32: Optional[torch.Tensor] = None
 
     # -------------------------------- properties ------------------------------------
 
@@ -232,6 +236,13 @@ class ExpertLocationMetadata:
         assert num_layers_0 == num_layers_1 == num_layers_2
         assert num_logical_experts_0 == num_logical_experts_1
         assert num_physical_experts_0 == num_physical_experts_1
+        if (
+            self.logical_to_rank_dispatch_physical_map is not None
+            and self.logical_to_rank_dispatch_physical_map_int32 is None
+        ):
+            self.logical_to_rank_dispatch_physical_map_int32 = (
+                self.logical_to_rank_dispatch_physical_map.to(torch.int32)
+            )
 
     # -------------------------------- construction ------------------------------------
 
@@ -635,6 +646,7 @@ class ExpertLocationMetadata:
             "logical_to_all_physical_map_cpu",
             "logical_to_all_physical_map_num_valid",
             "logical_to_rank_dispatch_physical_map",
+            "logical_to_rank_dispatch_physical_map_int32",
             "logical_to_active_physical_map",
             "logical_to_active_physical_map_num_valid",
             "active_slots",
