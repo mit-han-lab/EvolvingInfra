@@ -7186,6 +7186,10 @@ class Scheduler(
         # pull only for a reader that takes one, net of its replay.
         if hasattr(tree_cache, "peer_pull_info"):
             ei_state["peer_kv_pull"] = tree_cache.peer_pull_info()
+        # Prefetch outcome counters (cumulative, this rank), among them the peer
+        # pulls whose host pages were bound at issue and their fallbacks.
+        if hasattr(tree_cache, "prefetch_outcome_stats_snapshot"):
+            ei_state["prefetch_outcomes"] = tree_cache.prefetch_outcome_stats_snapshot()
         if ei_state:
             from decoupled_engine.srt.utils.msgspec_utils import msgspec_to_builtins
 
