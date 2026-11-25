@@ -579,8 +579,9 @@ class SchedulePolicy:
         in arrival order and skipping the ones that do not fit; none is reordered.
         The chunk keeps at least the share of the budget (page-aligned, at least one
         page). The scheduler's admission scan skips the same requests while the chunk
-        runs on (CHUNK_SHARE_SCAN bounds both scans). Returns None when off or when
-        no waiting request fits."""
+        runs on (CHUNK_SHARE_SCAN bounds both scans). A waiting request not matched
+        yet is matched once for its estimate (_match_for_chunk_share). Returns None
+        when off or when no waiting request fits."""
         share = envs.SGLANG_PREFILL_CHUNK_SHARE.get()
         if (
             share <= 0
@@ -600,6 +601,7 @@ class SchedulePolicy:
         remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
         reserved = 0
         for req in waiting_queue[:CHUNK_SHARE_SCAN]:
+            self._match_for_chunk_share(req)
             # The last match's estimate: a stale (short) match only makes a request
             # look larger, so it is not reserved and keeps waiting, as under FCFS.
             work = self._shortest_prefill_work(req)
@@ -610,6 +612,28 @@ class SchedulePolicy:
         if not reserved:
             return None
         return (budget - reserved) // page_size * page_size
+
+    def _match_for_chunk_share(self, req: Req) -> None:
+        """Match a waiting request's prefix once for chunk sharing's estimate.
+
+        Under FCFS on a cache without fast matching, nothing matches a waiting
+        request before the admission scan reaches it, and while a chunk takes
+        whole passes the scan reaches none. A short uncached suffix on a long
+        cached prefix would then count at its full prompt length, never be
+        reserved, and wait for every chunk of the prompt ahead. Matched once
+        here, a probe match as the arrival prefetch's (admission matches it
+        again). A request matched already (an arrival prefetch, an earlier scan)
+        or with its storage prefetch in flight keeps its estimate."""
+        tree_cache = getattr(self, "tree_cache", None)
+        if tree_cache is None or getattr(req, "chunk_share_matched", True):
+            return
+        req.chunk_share_matched = True
+        if req.num_matched_prefix_tokens > 0:
+            return
+        ongoing = getattr(tree_cache, "has_ongoing_prefetch", None)
+        if ongoing is not None and ongoing(getattr(req, "cache_request_handle", None)):
+            return
+        req.init_next_round_input(tree_cache, cow_mamba=False)
 
     @staticmethod
     def _sort_by_longest_prefix(

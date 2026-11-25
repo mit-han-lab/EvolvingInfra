@@ -1280,6 +1280,9 @@ class Req(ReqDllmMixin):
         # time and used to estimate uncached tokens / sort by longest prefix for
         # load reporting.
         self.num_matched_prefix_tokens = 0
+        # EI, FCFS chunk sharing: its cap matched this waiting request once for
+        # its estimate (SchedulePolicy._match_for_chunk_share).
+        self.chunk_share_matched = False
         # Tokens loaded from storage backend (L3) during prefetch for this request
         self.storage_hit_length = 0
         self.storage_hit_start: Optional[int] = None
@@ -2327,6 +2330,7 @@ class Req(ReqDllmMixin):
         self.kv.cache_inserted_len = 0
         self.kv_rotation_base = None
         self.num_matched_prefix_tokens = 0
+        self.chunk_share_matched = False
         self.lock = None
         self.swa_lag_lock = None
         self.swa_branching_seqlen = None
