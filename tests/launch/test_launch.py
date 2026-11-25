@@ -339,6 +339,9 @@ def test_v41_6p6d_config_is_a_static_dp4_split(stack):
     # A chunked prompt is passed by at most a tenth of its own uncached tokens.
     assert prefill_env["SGLANG_PREFILL_CHUNK_SHARE_ALLOWANCE"] == "0.1"
     assert "SGLANG_PREFILL_CHUNK_SHARE_ALLOWANCE" not in decode_env
+    # A peer pull's host pages are bound when the prefill engine takes the P-leg: the role that pulls.
+    assert prefill_env["SGLANG_PEER_PULL_ALLOC_AT_ISSUE"] == "1"
+    assert "SGLANG_PEER_PULL_ALLOC_AT_ISSUE" not in decode_env
     assert decode_env["SGLANG_DP_SYNC_AHEAD"] == "1"
     assert "SGLANG_DP_SYNC_AHEAD" not in prefill_env
     assert decode_env["SGLANG_SYMMETRIC_IMPORT_HEADROOM_TOKENS"] == "1048576"

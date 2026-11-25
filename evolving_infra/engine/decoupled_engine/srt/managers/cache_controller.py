@@ -2127,11 +2127,14 @@ class HiCacheController:
         ]
         all_success = True
         completed_pages = 0
+        # A pull bound at issue whose synced hit is below the threshold reads
+        # nothing but still ACKs every batch.
+        declined = getattr(operation, "reads_declined", False)
         for i in range(0, len(operation.hash_value), STORAGE_BATCH_SIZE):
             # When an error is occurred, we should keep looping and produce the same number of
             # PrefetchAck as other ranks do, because prefetch_sync_thread (i.e. consumer of
             # prefetch_sync_queue) perform reduce on the results.  This is so tricky.
-            if all_success and operation.is_terminated():
+            if all_success and (declined or operation.is_terminated()):
                 all_success = False
                 # Let lease-based backends give the owner its pins back now
                 # instead of waiting for TTL expiry (peer_kv).
@@ -2363,6 +2366,25 @@ class HiCacheController:
                 hash_value, storage_hit_count = self._synchronize_storage_hit(
                     operation, hash_value, storage_hit_count
                 )
+                bound_at_issue = getattr(operation, "pulled_at_issue", False)
+                if bound_at_issue:
+                    # SGLANG_PEER_PULL_ALLOC_AT_ISSUE: read at most what the
+                    # pages bound at issue hold (the same on every rank), and
+                    # nothing for a hit below the threshold, which the hit
+                    # drain then revokes. Only the IO thread reads this flag:
+                    # termination stays the scheduler's, at rank-agreed points.
+                    storage_hit_count = min(
+                        storage_hit_count, len(operation.host_indices)
+                    )
+                    storage_hit_count -= storage_hit_count % self.page_size
+                    operation.reads_declined = (
+                        storage_hit_count < self.prefetch_threshold
+                    )
+                read_count = (
+                    0
+                    if bound_at_issue and operation.reads_declined
+                    else storage_hit_count
+                )
 
                 # Lease-based backends (peer_kv): tell the backend what will
                 # actually be fetched after the TP MIN so a rank that was
@@ -2381,7 +2403,7 @@ class HiCacheController:
                             options["attempt_id"] = operation.prefetch_attempt_id
                         reconcile(
                             operation.request_id,
-                            storage_hit_count // self.page_size,
+                            read_count // self.page_size,
                             **options,
                         )
                     except Exception:
@@ -2399,7 +2421,14 @@ class HiCacheController:
                     # F3: the LOOKUP phase ends here (after the TP sync); the
                     # timeout's per-page clock starts now.
                     operation.hit_known_at = time.monotonic()
+                if bound_at_issue:
+                    operation.hit_synced = True
                 self.prefetch_hit_queue.put(operation)
+                if bound_at_issue:
+                    # The IO thread takes it now, not at the next hit drain.
+                    # After the hit item: a drain counts the ACK queue first,
+                    # so it never takes this operation's ACK before its hit.
+                    self.prefetch_buffer.put(operation)
             finally:
                 prefetch_queue.task_done()
 

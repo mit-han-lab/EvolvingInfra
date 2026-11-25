@@ -104,6 +104,7 @@ from decoupled_engine.srt.mem_cache.peer_kv_demote import (
     scope_mode,
 )
 from decoupled_engine.srt.mem_cache.peer_kv_touch import PeerKVTouchReq
+from decoupled_engine.srt.mem_cache.pool_host.base import uses_shared_host_layout
 from decoupled_engine.srt.mem_cache.radix_cache import RadixKey
 from decoupled_engine.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
 from decoupled_engine.srt.mem_cache.swa_memory_pool import SWAKVPool
@@ -621,6 +622,13 @@ class UnifiedRadixCache(BasePrefixCache):
             "l3_demand_requests": 0,
             "l3_miss_tokens": 0,
             "l1l2_miss_tokens": 0,
+            # SGLANG_PEER_PULL_ALLOC_AT_ISSUE: pulls whose pages were bound at
+            # issue, their tokens, the issues that fell back to the hit drain
+            # (host pool short), and the tokens evicted to bind them.
+            "alloc_at_issue": 0,
+            "alloc_at_issue_tokens": 0,
+            "alloc_at_issue_fallbacks": 0,
+            "alloc_at_issue_evicted_tokens": 0,
         }
 
         self.reset()
@@ -4637,6 +4645,25 @@ class UnifiedRadixCache(BasePrefixCache):
 
         aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
         aux_xfers.extend(sidecar_xfers)
+        # SGLANG_PEER_PULL_ALLOC_AT_ISSUE: the pull's pages are bound before
+        # the prefetch thread can see the operation.
+        bound: list[torch.Tensor] = []
+        submit_options = {}
+        if kv_pull_hint is not None and self._pull_alloc_at_issue_on():
+
+            def prepare(operation) -> None:
+                host_indices = self._alloc_pull_at_issue(
+                    request,
+                    operation,
+                    kv_pull_hint,
+                    storage_start,
+                    prefetch_length,
+                    comp_xfers,
+                )
+                if host_indices is not None:
+                    bound.append(host_indices)
+
+            submit_options["prepare"] = prepare
         submission = self.cache_controller.submit_prefetch(
             request,
             prefetch_key,
@@ -4646,6 +4673,7 @@ class UnifiedRadixCache(BasePrefixCache):
             aux_xfers or None,
             assume_stored=assume_stored,
             kv_pull_hint=kv_pull_hint,
+            **submit_options,
         )
         operation = submission.operation
         if operation is None:
@@ -4678,7 +4706,7 @@ class UnifiedRadixCache(BasePrefixCache):
         self.ongoing_prefetch[request] = _OngoingPrefetch(
             last_host_node_id,
             prefetch_key,
-            None,
+            bound[0] if bound else None,
             operation,
             anchor_lock_params,
             comp_xfers,
@@ -4697,6 +4725,82 @@ class UnifiedRadixCache(BasePrefixCache):
             # grants occupancy later at hit-alloc time, sized to the hit.
             self.cache_controller.prefetch_tokens_occupied += len(prefetch_key)
 
+    def _pull_alloc_at_issue_on(self) -> bool:
+        """SGLANG_PEER_PULL_ALLOC_AT_ISSUE applies: cache mode, PP size 1 and a
+        host layout whose KV pool allocates apart from the side pools."""
+        if (
+            not envs.SGLANG_PEER_PULL_ALLOC_AT_ISSUE.get()
+            or self.host_memory_mode == "buffer_only"
+        ):
+            return False
+        cc = self.cache_controller
+        if getattr(cc, "pp_prefetch_command_group", None) is not None:
+            return False
+        anchor = getattr(cc.mem_pool_host, "anchor_entry", None)
+        return anchor is not None and not uses_shared_host_layout(anchor.host_pool)
+
+    def _alloc_pull_at_issue(
+        self,
+        request: CacheRequestHandle,
+        operation: PrefetchOperation,
+        kv_pull_hint: dict,
+        storage_start: int,
+        prefetch_length: int,
+        comp_xfers: dict[ComponentType, list[PoolTransfer]],
+    ) -> Optional[torch.Tensor]:
+        """Bind a peer pull's host pages to its new operation, before the
+        prefetch thread sees it: the KV pages for the hint's expected tokens
+        beyond the local match, and the side-pool staging the hit drain would
+        bind, all or nothing. Returns the KV host indices, or None to leave the
+        allocation to the hit drain (an exact-endpoint pull, a span below the
+        threshold, a host pool short of pages).
+
+        From here the IO thread owns the pages: the operation always ends with
+        an IO-thread ACK, whose drain frees what was not landed. The intake runs
+        in the same order on every rank, so the allocation is rank-identical."""
+        cc = self.cache_controller
+        if cc._prefetch_requires_exact_endpoint(operation):
+            return None
+        tokens = min(
+            prefetch_length,
+            max(0, int(kv_pull_hint.get("expected_hit_tokens") or 0) - storage_start),
+        )
+        tokens -= tokens % self.page_size
+        if tokens < self.prefetch_threshold:
+            return None
+        stats = self._prefetch_outcome_stats
+        evicted = 0
+
+        def evict(num_tokens: int) -> int:
+            nonlocal evicted
+            freed = self.evict_host(num_tokens, exclude_rid=request.rid) or 0
+            evicted += freed
+            return freed
+
+        host_indices, _ = cc.allocate_storage_hit(
+            operation,
+            tokens,
+            allow_partial=False,
+            min_tokens=tokens,
+            evict_host=evict,
+        )
+        stats["alloc_at_issue_evicted_tokens"] += evicted
+        staging = _OngoingPrefetch(None, None, host_indices, operation, None, comp_xfers)
+        if host_indices is None or not self._alloc_prefetch_aux_staging(
+            staging, tokens
+        ):
+            if host_indices is not None:
+                cc.append_host_mem_release(host_indices=host_indices)
+            stats["alloc_at_issue_fallbacks"] += 1
+            return None
+        operation.host_indices = host_indices
+        operation.pulled_at_issue = True
+        operation.hit_synced = False
+        operation.reads_declined = False
+        stats["alloc_at_issue"] += 1
+        stats["alloc_at_issue_tokens"] += tokens
+        return host_indices
+
     def _start_storage_prefetch_wait(self, operation: PrefetchOperation) -> None:
         if (
             self.prefetch_stop_policy == "timeout"
@@ -4712,8 +4816,13 @@ class UnifiedRadixCache(BasePrefixCache):
             self._storage_prefetch_wait[operation.handle] = wait
 
     def _prefetch_deadline_expired(self, operation: PrefetchOperation) -> bool:
-        if operation.host_indices is not None and (
-            operation.completed_tokens >= len(operation.hash_value) * self.page_size
+        if (
+            operation.host_indices is not None
+            # Pages bound at issue exist before the LOOKUP answers: its
+            # empty hash list is not a landed span.
+            and getattr(operation, "hit_synced", True)
+            and operation.completed_tokens
+            >= len(operation.hash_value) * self.page_size
         ):
             # KV landed: cutting the pending sidecar read would salvage nothing.
             return False
@@ -5053,6 +5162,9 @@ class UnifiedRadixCache(BasePrefixCache):
             return
 
         allocated_tokens = len(host_indices)
+        if getattr(operation, "pulled_at_issue", False):
+            # Bound at issue for the hint's span: the hit is what was asked.
+            allocated_tokens = min(allocated_tokens, operation.storage_hit_count)
         if completed_tokens < allocated_tokens:
             self._resolve_storage_prefetch_tokens(
                 request,
@@ -5650,6 +5762,13 @@ class UnifiedRadixCache(BasePrefixCache):
         info = self.ongoing_prefetch.get(request)
         if info is None:
             return
+        if getattr(info.operation, "pulled_at_issue", False):
+            # Its pages (KV and side-pool staging) were bound at issue and
+            # belong to the IO thread until its ACK, whose drain frees what was
+            # not landed: stop it and retire it here without a release.
+            self.cache_controller.terminate_prefetch(info.operation)
+            self._retire_ongoing_prefetch(request, None, None)
+            return
         # This revoke runs before IO is queued. Return leases for declined
         # hits as well as explicitly cancelled requests (EI peer KV).
         self.cache_controller.terminate_prefetch(info.operation)
@@ -6004,6 +6123,10 @@ class UnifiedRadixCache(BasePrefixCache):
                     self.revoke_pending_prefetch(request)
                     continue
                 self._account_prefetch_outcome(operation, revoked=False)
+                if getattr(operation, "pulled_at_issue", False):
+                    # Its pages were bound at issue and the IO thread already
+                    # reads them: the hit drain only accounts for it.
+                    continue
                 # A parked hit keeps its turn: a newer hit must not take the
                 # staging or anchor budget the parked head is waiting for.
                 parked_ahead = buffer_mode and bool(
@@ -6107,9 +6230,12 @@ class UnifiedRadixCache(BasePrefixCache):
         cc = self.cache_controller
         extra_release_queues = getattr(cc, "extra_host_mem_release_queues", {})
         extra_pool_names = list(extra_release_queues)
+        # The ACKs first: a pull bound at issue queues its hit item before its
+        # IO starts, so every ACK counted here has its hit item counted too.
+        n_ack_prefetch = cc.ack_prefetch_queue.qsize()
         local_qsize_list = [
             cc.prefetch_hit_queue.qsize(),
-            cc.ack_prefetch_queue.qsize(),
+            n_ack_prefetch,
             cc.ack_backup_queue.qsize(),
             cc.host_mem_release_queue.qsize(),
             *[
@@ -6327,10 +6453,12 @@ class UnifiedRadixCache(BasePrefixCache):
         else:
             write_acks = self._count_ready_acks(cc.ack_write_queue)
             load_acks = self._count_ready_acks(cc.ack_load_queue)
+            # The ACKs first, as in drain_storage_control_queues.
+            n_ack_prefetch = cc.ack_prefetch_queue.qsize() if self.enable_storage else 0
             storage_queue_sizes = (
                 (
                     cc.prefetch_hit_queue.qsize(),
-                    cc.ack_prefetch_queue.qsize(),
+                    n_ack_prefetch,
                     cc.ack_backup_queue.qsize(),
                     cc.host_mem_release_queue.qsize(),
                     *(extra_release_queues[name].qsize() for name in extra_pool_names),
@@ -7022,10 +7150,19 @@ class UnifiedRadixCache(BasePrefixCache):
             track_idle=track_idle,
             backfill_fields=len(backfill_fields),
         )
+        storage_sizes: list[int] = []
+        if storage_queues:
+            # The ACKs first, as in drain_storage_control_queues.
+            n_ack_prefetch = storage_queues[1].qsize()
+            storage_sizes = [
+                storage_queues[0].qsize(),
+                n_ack_prefetch,
+                *(q.qsize() for q in storage_queues[2:]),
+            ]
         fields = [
             len(write_acks),
             len(load_acks),
-            *(q.qsize() for q in storage_queues),
+            *storage_sizes,
             *(
                 [
                     -int(

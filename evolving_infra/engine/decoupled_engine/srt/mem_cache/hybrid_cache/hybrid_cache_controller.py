@@ -1224,7 +1224,10 @@ class HybridCacheController(BaseHiCacheController):
         extra_pools: Optional[list[PoolTransfer]] = None,
         assume_stored: bool = False,
         kv_pull_hint: Optional[dict] = None,
+        prepare: Optional[Callable[[PrefetchOperation], None]] = None,
     ) -> PrefetchOperation:
+        """``prepare`` runs on the new operation before the prefetch thread
+        can see it (the allocation at issue, SGLANG_PEER_PULL_ALLOC_AT_ISSUE)."""
         operation = PrefetchOperation(
             handle,
             new_input_tokens,
@@ -1234,6 +1237,8 @@ class HybridCacheController(BaseHiCacheController):
             assume_stored=assume_stored,
             kv_pull_hint=kv_pull_hint,
         )
+        if prepare is not None:
+            prepare(operation)
         self.prefetch_queue.put(operation)
         return operation
 
@@ -1261,6 +1266,7 @@ class HybridCacheController(BaseHiCacheController):
         pool_transfers: Optional[list[PoolTransfer]],
         assume_stored: bool = False,
         kv_pull_hint: Optional[dict] = None,
+        prepare: Optional[Callable[[PrefetchOperation], None]] = None,
     ) -> PrefetchSubmission:
         if self.pp_prefetch_command_group is None:
             return PrefetchSubmission(
@@ -1272,6 +1278,7 @@ class HybridCacheController(BaseHiCacheController):
                     extra_pools=pool_transfers,
                     assume_stored=assume_stored,
                     kv_pull_hint=kv_pull_hint,
+                    prepare=prepare,
                 )
             )
 
@@ -1907,8 +1914,10 @@ class HybridCacheController(BaseHiCacheController):
         # (IO failure, timeout, TP mismatch), skip extra IO entirely to avoid
         # data misalignment.
         pool_hits: dict[str, int] = {}
-        if not operation.is_terminated() and kv_completed_pages == len(
-            operation.hash_value
+        if (
+            not operation.is_terminated()
+            and not getattr(operation, "reads_declined", False)
+            and kv_completed_pages == len(operation.hash_value)
         ):
             # KV-derived sidecar pools are handled in CacheController._page_transfer_kv_batch.
             # Only handle non-KV-derived sidecar pools here.

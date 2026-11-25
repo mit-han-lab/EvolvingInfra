@@ -499,6 +499,15 @@ class Envs:
     # request while its last pull's LOOKUP has not reached the hit drain
     # (bounded by LOOKUP_HOLD_MAX_PASSES scheduler passes). Off: as before.
     SGLANG_JIT_PULL_LOOKUP_AWARE_HOLD = EnvBool(False)
+    # A peer pull's host pages (KV and side-pool staging) are allocated when
+    # the scheduler issues the prefetch, all or nothing, instead of at the
+    # next pass's hit drain: the prefetch thread hands the operation to the
+    # IO thread right after its TP-synced LOOKUP, so the pull lands a pass
+    # earlier. Every such operation ends with an IO-thread ACK, whose drain
+    # frees the pages it did not land. Cache mode, unshared host layout, no
+    # exact-endpoint pull, PP size 1; otherwise the hit drain allocates, as
+    # with the flag off.
+    SGLANG_PEER_PULL_ALLOC_AT_ISSUE = EnvBool(False)
     SGLANG_JIT_PULL_LOOKUP_PHASE_MAX_S = EnvFloat(10.0)
     SGLANG_JIT_PULL_LOOKUP_HOLD_MAX_PASSES = EnvInt(400)
     # Optional lookahead lead for peer pulls; count preserves the old policy.

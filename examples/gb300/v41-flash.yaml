@@ -84,6 +84,9 @@ roles:
       # c=3072 (two same-rack pairs each against chunk sharing alone): server-side TTFT p99 -36% and -30%, prompts
       # over 32K tokens +4% and +2% at p99. A quarter cost those prompts +8% and +15%.
       SGLANG_PREFILL_CHUNK_SHARE_ALLOWANCE: 0.1
+      # A peer pull's host pages are bound when the prefill engine takes the P-leg, so its reads start right
+      # after the owner's LOOKUP instead of at the next scheduler pass, and the pull lands a pass earlier.
+      SGLANG_PEER_PULL_ALLOC_AT_ISSUE: 1
   decode:
     engine_args:
       - --max-running-requests=512
