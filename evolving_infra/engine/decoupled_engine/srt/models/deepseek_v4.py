@@ -1020,11 +1020,15 @@ bcg_deepseek_v4_exit_late_layer_tail = eager_on_graph(True)(
 # do not reproduce the engine's): the row counts of the decode graph tiers (6 verify rows per
 # sequence) where DeepGEMM was faster by more than 0.5 us per call, per output width (32768: the
 # attention's queries; 36864: with the indexer's queries merged). Tiers 30-88 were profiled; at 32,
-# 52 and 60, which one kernel did not reach, its neighbouring tiers' times stand in. Every other
-# shape, prefill included, keeps FlashInfer.
+# 52 and 60, which one kernel did not reach, its neighbouring tiers' times stand in. The tiers every
+# 2 sequences (46, 50, 54, 58, 62) lie between profiled tiers where DeepGEMM was faster on both
+# sides: FlashInfer runs one pinned tactic per power-of-two row bucket and slows past 256 rows
+# (tier 42 is 252 rows and keeps it). Every other shape, prefill included, keeps FlashInfer.
 _WQ_B_DEEPGEMM_ROWS = {
-    32768: frozenset({264, 288, 312, 336, 360, 384, 432, 480}),
-    36864: frozenset({180, 192, 264, 288, 312, 336, 360, 384, 432, 528}),
+    32768: frozenset({264, 276, 288, 300, 312, 324, 336, 348, 360, 372, 384, 432, 480}),
+    36864: frozenset(
+        {180, 192, 264, 276, 288, 300, 312, 324, 336, 348, 360, 372, 384, 432, 528}
+    ),
 }
 
 

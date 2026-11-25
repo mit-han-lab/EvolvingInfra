@@ -34,6 +34,15 @@ def test_deepgemm_runs_only_the_shapes_measured_faster():
     assert not v4.wq_b_deepgemm_rows(6 * 44, 16384), "an unmeasured width keeps FlashInfer"
 
 
+def test_the_tiers_every_two_sequences_follow_the_bucket():
+    # The decode graph tiers every 2 sequences up to 64: past FlashInfer's 256-row bucket (tiers 46-62)
+    # DeepGEMM, as at the profiled tiers around them; tier 42 (252 rows) stays in the bucket.
+    for width in (Q_ROWS, Q_ROWS + INDEX_ROWS):
+        for tier in (46, 50, 54, 58, 62):
+            assert v4.wq_b_deepgemm_rows(6 * tier, width), f"tier {tier}"
+        assert not v4.wq_b_deepgemm_rows(6 * 42, width), "tier 42: 252 rows, FlashInfer's fast bucket"
+
+
 @pytest.fixture
 def q_norm_env(monkeypatch):
     """A Blackwell CUDA deployment, with the fused norm stubbed: records which scale layout it was asked for."""
