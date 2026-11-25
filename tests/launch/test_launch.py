@@ -336,8 +336,8 @@ def test_v41_6p6d_config_is_a_static_dp4_split(stack):
     # A long prompt's chunks share each pass with the waiting prompts that fit; only prefill workers chunk prompts.
     assert prefill_env["SGLANG_PREFILL_CHUNK_SHARE"] == "0.5"
     assert "SGLANG_PREFILL_CHUNK_SHARE" not in decode_env
-    # A chunked prompt is passed by at most a quarter of its own uncached tokens.
-    assert prefill_env["SGLANG_PREFILL_CHUNK_SHARE_ALLOWANCE"] == "0.25"
+    # A chunked prompt is passed by at most a tenth of its own uncached tokens.
+    assert prefill_env["SGLANG_PREFILL_CHUNK_SHARE_ALLOWANCE"] == "0.1"
     assert "SGLANG_PREFILL_CHUNK_SHARE_ALLOWANCE" not in decode_env
     assert decode_env["SGLANG_DP_SYNC_AHEAD"] == "1"
     assert "SGLANG_DP_SYNC_AHEAD" not in prefill_env
