@@ -248,7 +248,9 @@ from decoupled_engine.srt.managers.schedule_policy import (
     AddReqResult,
     PrefillAdder,
     SchedulePolicy,
+    chunk_share_allowance,
     mamba_prefill_chunk_grid,
+    spend_chunk_share,
 )
 from decoupled_engine.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
@@ -5411,6 +5413,8 @@ class Scheduler(
         if routing_tracker is not None:
             routing_tracker.on_admission(self, adder, "before_scan")
 
+        # The chunk this pass's other requests join (FCFS chunk sharing's allowance).
+        share_owner = self.chunked_req
         if self.chunked_req is not None:
             self.chunked_req.init_next_round_input()
             limit_args = (
@@ -5631,10 +5635,13 @@ class Scheduler(
             for req in adder.preempt_list:
                 self._add_request_to_queue(req)
 
+        spend_chunk_share(share_owner, can_run_list)
+
         if adder.new_chunked_req is not None:
             # Update chunked prefill
             assert self.chunked_req is None
             self.chunked_req = adder.new_chunked_req
+            self.chunked_req.chunk_share_left = chunk_share_allowance(self.chunked_req)
 
         batch_chunked_req = self.chunked_req
         if batch_chunked_req is not None:

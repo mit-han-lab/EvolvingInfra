@@ -904,6 +904,11 @@ class Envs:
     # order, skipping (not reordering) the ones that do not fit; the chunk keeps at
     # least this share of the pass's budget. 0: off (plain FCFS).
     SGLANG_PREFILL_CHUNK_SHARE = EnvFloat(0.0)
+    # Its pass allowance: a chunked prompt lets other prompts' tokens join its
+    # passes up to this many times its own uncached tokens, then takes whole
+    # passes again, so it ends at most that fraction later than under plain FCFS.
+    # 0: no cap.
+    SGLANG_PREFILL_CHUNK_SHARE_ALLOWANCE = EnvFloat(0.0)
     SGLANG_INIT_NEW_TOKEN_RATIO = EnvFloat(0.7)
     SGLANG_MIN_NEW_TOKEN_RATIO_FACTOR = EnvFloat(0.14)
     SGLANG_NEW_TOKEN_RATIO_DECAY_STEPS = EnvInt(600)

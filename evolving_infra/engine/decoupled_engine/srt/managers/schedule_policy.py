@@ -150,6 +150,26 @@ WAITING_PREFIX_REFRESH_INTERVAL = 32
 CHUNK_SHARE_SCAN = 32
 
 
+def chunk_share_allowance(req: Req) -> Optional[float]:
+    """EI, FCFS chunk sharing's pass allowance for a request that has just become
+    the chunked request: SGLANG_PREFILL_CHUNK_SHARE_ALLOWANCE x its uncached
+    tokens (the whole prompt beyond its cached prefix) may join its passes, so it
+    ends at most that fraction later than under plain FCFS. None without the cap
+    or without sharing."""
+    alpha = envs.SGLANG_PREFILL_CHUNK_SHARE_ALLOWANCE.get()
+    if alpha <= 0 or envs.SGLANG_PREFILL_CHUNK_SHARE.get() <= 0:
+        return None
+    return alpha * (len(req.full_untruncated_fill_ids) - req.prefix_len)
+
+
+def spend_chunk_share(owner: Optional[Req], admitted: List[Req]) -> None:
+    """The requests admitted into a pass beside the chunk that owns it spend that
+    chunk's pass allowance (chunk_share_allowance), by their tokens in the pass."""
+    if owner is None or owner.chunk_share_left is None:
+        return
+    owner.chunk_share_left -= sum(r.extend_len for r in admitted if r is not owner)
+
+
 def _ceil_div(value: int, divisor: int) -> int:
     return -(-value // divisor)
 
@@ -569,6 +589,14 @@ class SchedulePolicy:
         ):
             return None
         floor = max(page_size, _ceil_div(int(budget * min(share, 1.0)), page_size) * page_size)
+        room = budget - floor
+        # The pass allowance (SGLANG_PREFILL_CHUNK_SHARE_ALLOWANCE): what other
+        # prompts may still take of this request's passes. Spent: whole passes.
+        left = getattr(chunked_req, "chunk_share_left", None)
+        if left is not None:
+            if left < page_size:
+                return None
+            room = min(room, int(left) // page_size * page_size)
         remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
         reserved = 0
         for req in waiting_queue[:CHUNK_SHARE_SCAN]:
@@ -576,7 +604,7 @@ class SchedulePolicy:
             # look larger, so it is not reserved and keeps waiting, as under FCFS.
             work = self._shortest_prefill_work(req)
             charge = _ceil_div(work, page_size) * page_size
-            if work >= remaining or reserved + charge > budget - floor:
+            if work >= remaining or reserved + charge > room:
                 continue
             reserved += charge
         if not reserved:

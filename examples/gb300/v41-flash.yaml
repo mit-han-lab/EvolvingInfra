@@ -79,6 +79,9 @@ roles:
       # them join each pass in arrival order (none is reordered), and the chunk keeps at least half the pass. Under
       # plain FCFS they waited for all its chunks: at CC c=3072, 98% of the P-legs that queued >= 1 s did so.
       SGLANG_PREFILL_CHUNK_SHARE: 0.5
+      # A chunked prompt lets other prompts join its passes up to a quarter of its own uncached tokens, then takes
+      # whole passes again: it ends at most 25% later than under plain FCFS, however many short prompts arrive.
+      SGLANG_PREFILL_CHUNK_SHARE_ALLOWANCE: 0.25
   decode:
     engine_args:
       - --max-running-requests=512

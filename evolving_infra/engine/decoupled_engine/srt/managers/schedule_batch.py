@@ -1339,6 +1339,10 @@ class Req(ReqDllmMixin):
         # it is chunked, and decrement whenever chunked request is
         # processed.
         self.inflight_middle_chunks = 0
+        # EI, FCFS chunk sharing's pass allowance (SGLANG_PREFILL_CHUNK_SHARE_ALLOWANCE):
+        # the tokens of other prompts that may still join this request's chunks.
+        # None without the cap.
+        self.chunk_share_left: Optional[float] = None
 
         # For retraction
         self.is_retracted = False
