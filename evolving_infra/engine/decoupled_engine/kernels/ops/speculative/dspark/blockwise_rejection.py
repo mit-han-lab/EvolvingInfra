@@ -48,7 +48,7 @@ _STEP_SEED_MULT = tl.constexpr(0x632BE59BD9B4E019)
 _TL_RAND_MIN = tl.constexpr(4.6566127342e-10)
 _STATS_BLOCK = 8192
 _RESAMPLE_BLOCK = 1024
-_TOPK_RADIX_BLOCK = 8192
+_TOPK_RADIX_BLOCK = 4096
 
 
 @triton.jit
@@ -187,7 +187,7 @@ def fast_bf16_top_k_thresholds(
         hist[0],
         vocab,
         BLOCK=_TOPK_RADIX_BLOCK,
-        num_warps=4,
+        num_warps=8,
     )
     _bf16_radix_select_hi_kernel[(rows,)](
         hist[0],
@@ -206,7 +206,7 @@ def fast_bf16_top_k_thresholds(
         hist[1],
         vocab,
         BLOCK=_TOPK_RADIX_BLOCK,
-        num_warps=4,
+        num_warps=8,
     )
     _bf16_radix_select_lo_kernel[(rows,)](
         hist[1],
