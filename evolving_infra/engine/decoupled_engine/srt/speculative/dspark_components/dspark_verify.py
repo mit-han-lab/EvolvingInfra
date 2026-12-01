@@ -54,6 +54,7 @@ from decoupled_engine.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from decoupled_engine.srt.speculative.dflash_utils import apply_dflash_verify_logits_adjustments
 from decoupled_engine.srt.speculative.dspark_components.dspark_deferred_commit import (
     DeferredContextCommit,
+    OverlappedCommitKvProj,
 )
 from decoupled_engine.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
 from decoupled_engine.srt.speculative.dspark_components.dspark_kv_inject import (
@@ -163,6 +164,7 @@ class TargetVerifyExecutor:
         simulated_correct_len: Optional[torch.Tensor] = None,
         block_verification: bool = False,
         rejection_noise: Optional[RejectionNoise] = None,
+        overlap_commit_kv: Optional[OverlappedCommitKvProj] = None,
     ) -> None:
         self.target_worker = target_worker
         # candidate_max_seq_len_upper_bound only feeds the V4.1 candidate graphs.
@@ -180,6 +182,7 @@ class TargetVerifyExecutor:
         # Block-wise rejection draws (blockwise_rejection.py); None keeps the classic kernel.
         self._rejection_noise = rejection_noise
         self._simulated_correct_len = simulated_correct_len
+        self._overlap_commit_kv = overlap_commit_kv
 
     def accept_and_finalize(
         self,
@@ -422,6 +425,7 @@ class TargetVerifyExecutor:
         commit_lens: torch.Tensor,
         bs: int,
         run_compact: bool,
+        can_run_cuda_graph: bool = False,
     ) -> None:
         if run_compact:
             self.kv_injector.inject_ragged(
@@ -433,10 +437,6 @@ class TargetVerifyExecutor:
                 kv_loc_plan=verify_window.kv_loc_plan,
             )
             return
-        hidden = logits_output.hidden_states
-        if hidden is None:
-            raise RuntimeError("DSpark verify requires target hidden states, got None.")
-        hidden = hidden.view(bs, self.verify_num_draft_tokens, -1)
         state_slot = None
         if self.kv_injector.swa_ring_size is not None:
             # A SWA ring needs the per-token draft req slot to address it
@@ -448,6 +448,23 @@ class TargetVerifyExecutor:
                 batch.req_pool_indices[:bs].view(-1, 1).expand(bs, vlen).reshape(-1)
             )
         cache_loc = self.kv_injector.ids_for(verify_window.kv_loc_plan)
+        if can_run_cuda_graph and self._overlap_commit_kv is not None:
+            graph_runner = self.target_worker.model_runner.decode_cuda_graph_runner
+            capture_bs = None if graph_runner is None else graph_runner.capture_bs
+            if self._overlap_commit_kv.can_use(bs, capture_bs):
+                self.kv_injector.store_preprojected_target_hidden(
+                    kvs=self._overlap_commit_kv.kvs_for(bs),
+                    cache_loc=cache_loc,
+                    cache_loc_2d=cache_loc.view(verify_window.verify_cache_loc_2d.shape),
+                    positions=verify_window.positions_2d.reshape(-1),
+                    commit_lens=commit_lens,
+                    state_slot=state_slot,
+                )
+                return
+        hidden = logits_output.hidden_states
+        if hidden is None:
+            raise RuntimeError("DSpark verify requires target hidden states, got None.")
+        hidden = hidden.view(bs, self.verify_num_draft_tokens, -1)
         self.kv_injector.inject_target_hidden(
             target_hidden=hidden.reshape(-1, hidden.shape[-1]),
             cache_loc=cache_loc,

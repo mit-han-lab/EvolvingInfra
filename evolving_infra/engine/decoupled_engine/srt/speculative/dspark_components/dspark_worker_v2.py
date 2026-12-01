@@ -54,6 +54,7 @@ from decoupled_engine.srt.speculative.dspark_components.dspark_config import (
 )
 from decoupled_engine.srt.speculative.dspark_components.dspark_deferred_commit import (
     DeferredContextCommit,
+    OverlappedCommitKvProj,
     defer_context_kv_refusal,
 )
 from decoupled_engine.srt.speculative.dspark_components.dspark_draft import (
@@ -499,6 +500,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 f"{self._simulate_acc_len}."
             )
 
+        self._overlap_commit_kv = self._maybe_build_overlap_commit_kv()
         self._verify_executor = TargetVerifyExecutor(
             target_worker=self.target_worker,
             gamma=self.gamma,
@@ -511,6 +513,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             simulated_correct_len=self._simulated_correct_len,
             block_verification=get_spec().speculative_use_block_verification,
             rejection_noise=self._rejection_noise,
+            overlap_commit_kv=self._overlap_commit_kv,
         )
 
         self._forced_budget_frac: Optional[float] = None
@@ -682,6 +685,33 @@ class DSparkWorkerV2(BaseSpecWorker):
     def _deferred_commit(self):
         epilogue = self._verify_epilogue
         return None if epilogue is None else epilogue.deferred_commit
+
+    def _maybe_build_overlap_commit_kv(self) -> Optional[OverlappedCommitKvProj]:
+        if not envs.SGLANG_OPT_DSV41_OVERLAP_COMMIT_KV_PROJ.get():
+            return None
+        if (
+            self._deferred_commit() is not None
+            or not self._draft_is_moe
+            or self._verify_planner.mode_value != "static"
+            or not self._decode_graph_allowed
+            or not is_cuda()
+            or get_parallel().pp_size != 1
+            or not hasattr(self.draft_model, "project_commit_kv")
+            or not hasattr(self.draft_model, "store_commit_kv")
+        ):
+            return None
+        lp = getattr(self.model_runner.model, "logits_processor", None)
+        if lp is None:
+            return None
+        overlap = OverlappedCommitKvProj(
+            max_bs=max(get_exec().graph.cuda_graph_config.decode.bs),
+            stride=self.verify_num_draft_tokens,
+            device=self.device,
+            kv_injector=self._kv_injector,
+        )
+        lp.register_forward_pre_hook(overlap.logits_pre_hook, with_kwargs=True)
+        self.model_runner.capture_tail_hooks.append(overlap.capture_tail_hook)
+        return overlap
 
     def _wire_deferred_commit(self, commit) -> None:
         """Draft side of SGLANG_DSPARK_DEFER_CONTEXT_KV: the draft graph forks the
@@ -1333,6 +1363,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 commit_lens=accept.commit_lens,
                 bs=bs,
                 run_compact=run_compact,
+                can_run_cuda_graph=can_run_cuda_graph,
             )
         logits_output.hidden_states = None
 

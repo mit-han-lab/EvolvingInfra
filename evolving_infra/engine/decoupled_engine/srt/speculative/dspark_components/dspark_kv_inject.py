@@ -230,6 +230,57 @@ class TargetHiddenKvInjector:
                 target_hidden_is_projected=target_hidden_is_projected,
             )
 
+    def store_preprojected_target_hidden(
+        self,
+        *,
+        kvs: list[torch.Tensor],
+        cache_loc: torch.Tensor,
+        positions: torch.Tensor,
+        cache_loc_2d: Optional[torch.Tensor] = None,
+        commit_lens: Optional[torch.Tensor] = None,
+        state_slot: Optional[torch.Tensor] = None,
+        final_pos: Optional[torch.Tensor] = None,
+    ) -> None:
+        """Store pre-projected per-stage commit KVs (skipping ``project_commit_kv``)."""
+        if not kvs or positions.numel() == 0:
+            return
+        device = self.model_runner.device
+        cache_loc = cache_loc.to(device=device, dtype=torch.int64, non_blocking=True)
+        positions = positions.to(device=device, dtype=torch.int64, non_blocking=True)
+        if cache_loc_2d is not None:
+            cache_loc_2d = cache_loc_2d.to(
+                device=device, dtype=torch.int64, non_blocking=True
+            )
+        if commit_lens is not None:
+            commit_lens = commit_lens.to(
+                device=device, dtype=torch.int32, non_blocking=True
+            )
+        if state_slot is not None:
+            state_slot = state_slot.to(
+                device=device, dtype=torch.int64, non_blocking=True
+            )
+        if final_pos is not None:
+            final_pos = final_pos.to(
+                device=device, dtype=torch.int64, non_blocking=True
+            )
+        pool = self.draft_model_runner.token_to_kv_pool
+        swa_loc = self.committed_swa_loc(
+            pool=pool,
+            cache_loc=cache_loc,
+            positions=positions,
+            cache_loc_2d=cache_loc_2d,
+            commit_lens=commit_lens,
+            state_slot=state_slot,
+            final_pos=final_pos,
+        )
+        with torch.inference_mode():
+            self.draft_model.store_commit_kv(
+                kvs=kvs,
+                swa_loc=swa_loc,
+                positions=positions,
+                pool=pool,
+            )
+
     def _inject_mla(
         self,
         *,

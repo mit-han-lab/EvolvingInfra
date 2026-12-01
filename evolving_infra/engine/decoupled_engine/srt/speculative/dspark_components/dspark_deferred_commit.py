@@ -24,6 +24,7 @@ Contract:
 
 from __future__ import annotations
 
+import bisect
 import logging
 from typing import List, Optional
 
@@ -275,6 +276,118 @@ class DeferredContextCommit:
 
 def _capturing() -> bool:
     return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+
+
+class OverlappedCommitKvProj:
+    """Same-step overlap of draft ``project_commit_kv`` with target ``lm_head``
+    inside static target-verify CUDA graphs (``SGLANG_OPT_DSV41_OVERLAP_COMMIT_KV_PROJ``).
+
+    Unlike ``DeferredContextCommit``, the forked projection joins at the tail of
+    the same target-verify CUDA graph and stores eagerly after accept in the same
+    step, leaving zero cross-step state (safe under ``attn_dp``, HiCache, and P/D).
+    """
+
+    def __init__(
+        self,
+        *,
+        max_bs: int,
+        stride: int,
+        device,
+        kv_injector,
+    ) -> None:
+        self.stride = int(stride)
+        self._max_rows = int(max_bs) * self.stride
+        self._device = device
+        self._kv_injector = kv_injector
+        self.kvs: Optional[List[torch.Tensor]] = None
+        self._proj_stream: Optional[torch.cuda.Stream] = None
+        self._proj_done: Optional[torch.cuda.Event] = None
+        self._proj_unjoined = False
+        self._captured_bs: set[int] = set()
+        self._logged_capture = False
+
+    def _pool(self):
+        return self._kv_injector.draft_model_runner.token_to_kv_pool
+
+    def logits_pre_hook(self, module, args, kwargs) -> None:
+        """Forward pre-hook on target logits_processor: fork ``project_commit_kv``
+        onto a side stream so it overlaps target ``lm_head`` inside verify graphs."""
+        from decoupled_engine.srt.model_executor.runner import get_is_capture_mode
+
+        metadata = args[3] if len(args) > 3 else kwargs.get("logits_metadata")
+        aux = args[4] if len(args) > 4 else kwargs.get("aux_hidden_states")
+        if (
+            aux is None
+            or metadata is None
+            or not metadata.forward_mode.is_target_verify()
+            or not get_is_capture_mode()
+        ):
+            return
+        pool = self._pool()
+        if pool is None or not hasattr(pool, "set_swa_key_buffer_radix_fused_norm_rope"):
+            return
+        packed = pack_aux_hidden_states(aux)
+        n = int(packed.shape[0])
+        if n <= 0 or n > self._max_rows:
+            return
+        if self._proj_stream is None:
+            self._proj_stream = torch.cuda.Stream(device=self._device)
+            self._proj_done = torch.cuda.Event()
+        self._proj_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(self._proj_stream), torch.inference_mode():
+            kvs = self._kv_injector.draft_model.project_commit_kv(
+                main_hidden=packed, pool=pool
+            )
+            if self.kvs is None:
+                assert not _capturing(), (
+                    "OverlappedCommitKvProj buffers must be allocated during warmup"
+                )
+                self.kvs = [kv.new_zeros((self._max_rows, kv.shape[1])) for kv in kvs]
+            for buf, kv in zip(self.kvs, kvs):
+                buf[:n].copy_(kv)
+            self._proj_done.record()
+        self._proj_unjoined = True
+
+    def capture_tail_hook(self, runner, out, forward_batch, num_tokens) -> None:
+        """Join the forked ``project_commit_kv`` stream before the CUDA graph ends."""
+        del out, num_tokens
+        if not self._proj_unjoined:
+            return
+        torch.cuda.current_stream().wait_event(self._proj_done)
+        self._proj_unjoined = False
+        if (
+            _capturing()
+            and not runner.model_runner.is_draft_worker
+            and forward_batch.forward_mode.is_target_verify()
+            and not runner.ragged_verify_mode
+        ):
+            self._captured_bs.add(int(forward_batch.batch_size))
+            if not self._logged_capture:
+                self._logged_capture = True
+                logger.info(
+                    "DSpark target verify graph: overlapping project_commit_kv "
+                    "with lm_head (same-step, first captured bs=%d).",
+                    int(forward_batch.batch_size),
+                )
+
+    def can_use(self, bs: int, capture_bs: Optional[list[int]]) -> bool:
+        if (
+            self.kvs is None
+            or not self._captured_bs
+            or not capture_bs
+            or bs <= 0
+            or bs * self.stride > self._max_rows
+        ):
+            return False
+        idx = bisect.bisect_left(capture_bs, bs)
+        if idx >= len(capture_bs):
+            return False
+        return int(capture_bs[idx]) in self._captured_bs
+
+    def kvs_for(self, bs: int) -> List[torch.Tensor]:
+        assert self.kvs is not None
+        n = int(bs) * self.stride
+        return [kv[:n] for kv in self.kvs]
 
 
 def defer_context_kv_refusal(

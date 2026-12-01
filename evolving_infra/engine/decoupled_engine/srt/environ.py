@@ -3159,6 +3159,11 @@ class Envs:
     # quant for wq_b, and fuse inverse-RoPE+MXFP8 quant into DeepGEMM fp8_einsum
     # wo_a -> DeepGEMM wo_b (strictly draft-only; target verify stays untouched).
     SGLANG_OPT_DSV41_DSPARK_ATTN_MXFP8 = EnvBool(False)
+    # DSpark static verify on CUDA: fork draft project_commit_kv (main_proj +
+    # main_norm + CommitKvProj) onto a side stream inside the target-verify CUDA
+    # graph before target lm_head and join at graph end (same-step, no cross-step
+    # deferral, safe under attn_dp, hicache, and disaggregated P/D).
+    SGLANG_OPT_DSV41_OVERLAP_COMMIT_KV_PROJ = EnvBool(False)
     # DSpark decode: build the verify window and the draft anchor column in one
     # launch instead of two adds, assign_extend_cache_locs and a copy.
     SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE = EnvBool(False)
