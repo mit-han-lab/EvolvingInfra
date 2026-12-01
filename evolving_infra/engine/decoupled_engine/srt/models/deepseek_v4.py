@@ -1025,9 +1025,59 @@ bcg_deepseek_v4_exit_late_layer_tail = eager_on_graph(True)(
 # sides: FlashInfer runs one pinned tactic per power-of-two row bucket and slows past 256 rows
 # (tier 42 is 252 rows and keeps it). Every other shape, prefill included, keeps FlashInfer.
 _WQ_B_DEEPGEMM_ROWS = {
-    32768: frozenset({264, 276, 288, 300, 312, 324, 336, 348, 360, 372, 384, 432, 480}),
+    32768: frozenset(
+        {
+            260,
+            264,
+            270,
+            276,
+            280,
+            288,
+            290,
+            300,
+            310,
+            312,
+            320,
+            324,
+            336,
+            340,
+            348,
+            360,
+            372,
+            384,
+            400,
+            432,
+            440,
+            480,
+            528,
+            560,
+            576,
+            640,
+            672,
+            768,
+        }
+    ),
     36864: frozenset(
-        {180, 192, 264, 276, 288, 300, 312, 324, 336, 348, 360, 372, 384, 432, 528}
+        {
+            180,
+            192,
+            264,
+            276,
+            288,
+            300,
+            312,
+            324,
+            336,
+            348,
+            360,
+            372,
+            384,
+            432,
+            528,
+            576,
+            672,
+            768,
+        }
     ),
 }
 
