@@ -145,6 +145,10 @@ roles:
       # That work and the import walk after the launch also share 3 ms a pass (a larger item runs nearly alone), so
       # they do not pile up on one rank's post-launch window; an import waits at most 8 passes.
       SGLANG_POST_LAUNCH_BUDGET_MS: 3
+      # Each DP-attention rank owns its requests for their whole decode lifetime, so ranks push directly to
+      # detokenizer[dp_rank % N] on node 0 instead of funneling through a single Python MultiDetokenizerRouter
+      # (which hit 105.5% CPU at EP24 and hard-saturated at 132.5% CPU with a 9s egress queue at EP32 on Putnam).
+      SGLANG_DIRECT_DP_DETOKENIZER: 1
 router_args:
   - --pd-late-decode=off                   # late decode choice needs single-engine workers (no DP attention)
   # P placement: the preset's cost function, one candidate per (worker, DP rank), each rank with its own

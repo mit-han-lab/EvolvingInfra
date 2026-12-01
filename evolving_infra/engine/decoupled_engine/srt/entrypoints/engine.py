@@ -1069,6 +1069,26 @@ class Engine(EngineScoreMixin, EngineBase):
             names.append("detokenizer")
             return processes, names
 
+        if len(port_args.detokenizer_ipc_names) > 1:
+            logger.info(
+                "Direct DP detokenizer enabled: binding %d detokenizer workers directly "
+                "(bypassing MultiDetokenizerRouter): %s",
+                len(port_args.detokenizer_ipc_names),
+                port_args.detokenizer_ipc_names,
+            )
+            for i, worker_ipc in enumerate(port_args.detokenizer_ipc_names):
+                worker_port_args = dataclasses.replace(
+                    port_args, detokenizer_ipc_name=worker_ipc
+                )
+                proc = mp.Process(
+                    target=run_detokenizer_process_func,
+                    args=(server_args, worker_port_args),
+                )
+                proc.start()
+                processes.append(proc)
+                names.append(f"detokenizer_{i}")
+            return processes, names
+
         router_ipc_name = port_args.detokenizer_ipc_name
         worker_ipc_names: List[str] = []
         try:

@@ -1179,6 +1179,28 @@ ZMQ_TCP_PORT_DELTA = 233
 DP_ATTENTION_HANDSHAKE_PORT_DELTA = 13
 
 
+def direct_dp_detokenizer_enabled(server_args: ServerArgs) -> bool:
+    """Return True when DP-attention ranks push outputs directly to per-worker
+    detokenizer TCP endpoints instead of routing through MultiDetokenizerRouter."""
+    if not envs.SGLANG_DIRECT_DP_DETOKENIZER.get():
+        return False
+    cfg = resolving_view(server_args)
+    if not attn_dp_enabled_of(cfg):
+        return False
+    num_detok = server_args.detokenizer_worker_num
+    if num_detok <= 1 or num_detok > num_dp_ranks_of(cfg):
+        return False
+    if ep_joiner_of(cfg) or server_args.elastic_ep_backend is not None:
+        return False
+    if (
+        envs.SGLANG_RUST_SERVER.get()
+        or server_args.skip_tokenizer_init
+        or server_args.use_ray
+    ):
+        return False
+    return True
+
+
 @dataclasses.dataclass
 class PortArgs:
     # The ipc filename for tokenizer to receive inputs from detokenizer (zmq)
@@ -1215,6 +1237,10 @@ class PortArgs:
     # other hosts (SGLANG_REMOTE_FRONTENDS, dp-attention TCP mode only); empty
     # when off.
     tokenizer_worker_tcp_name: str = ""
+
+    # Direct per-worker detokenizer TCP endpoints on node 0
+    # (SGLANG_DIRECT_DP_DETOKENIZER, dp-attention TCP mode only); empty when off.
+    detokenizer_ipc_names: tuple[str, ...] = ()
 
     @staticmethod
     def init_new(
@@ -1314,6 +1340,28 @@ class PortArgs:
             # port_base + 6: remote tokenizer workers (the Rust server's per-rank
             # slots, which would take it, never run with a Python frontend).
             tokenizer_worker_tcp_port = port_base + 6
+            direct_dp_detok = direct_dp_detokenizer_enabled(server_args)
+            if direct_dp_detok:
+                num_detok = server_args.detokenizer_worker_num
+                if (
+                    dist_init_port
+                    + DP_ATTENTION_HANDSHAKE_PORT_DELTA
+                    + (num_detok - 1)
+                    <= 65535
+                ):
+                    extra_detokenizer_ports = tuple(
+                        dist_init_port + DP_ATTENTION_HANDSHAKE_PORT_DELTA + i
+                        for i in range(1, num_detok)
+                    )
+                else:
+                    below = min(port_base, dist_init_port)
+                    extra_detokenizer_ports = tuple(
+                        below - i for i in range(1, num_detok)
+                    )
+                detokenizer_ports = (detokenizer_port, *extra_detokenizer_ports)
+            else:
+                extra_detokenizer_ports = ()
+                detokenizer_ports = ()
             if dp_rank is None:
                 # TokenizerManager to DataParallelController
                 scheduler_input_port = port_base + 4
@@ -1339,6 +1387,8 @@ class PortArgs:
                         wait_port_available(dist_init_port, "dist_init_port")
                     wait_port_available(port_base, "port_base")
                     wait_port_available(detokenizer_port, "detokenizer_port")
+                    for idx, extra_port in enumerate(extra_detokenizer_ports, start=1):
+                        wait_port_available(extra_port, f"detokenizer_port_{idx}")
                     if not dist_init_overridden:
                         wait_port_available(nccl_port, "nccl_port")
                     wait_port_available(rpc_port, "rpc_port")
@@ -1359,14 +1409,24 @@ class PortArgs:
                 )
                 raise
 
+            detokenizer_ipc_names = tuple(
+                NetworkAddress(dist_init_host, p).to_tcp() for p in detokenizer_ports
+            )
+            if direct_dp_detok and dp_rank is not None:
+                selected_detokenizer_ipc = detokenizer_ipc_names[
+                    dp_rank % len(detokenizer_ipc_names)
+                ]
+            else:
+                selected_detokenizer_ipc = NetworkAddress(
+                    dist_init_host, detokenizer_port
+                ).to_tcp()
+
             return PortArgs(
                 tokenizer_ipc_name=NetworkAddress(dist_init_host, port_base).to_tcp(),
                 scheduler_input_ipc_name=NetworkAddress(
                     dist_init_host, scheduler_input_port
                 ).to_tcp(),
-                detokenizer_ipc_name=NetworkAddress(
-                    dist_init_host, detokenizer_port
-                ).to_tcp(),
+                detokenizer_ipc_name=selected_detokenizer_ipc,
                 nccl_port=nccl_port,
                 rpc_ipc_name=NetworkAddress(dist_init_host, rpc_port).to_tcp(),
                 metrics_ipc_name=NetworkAddress(dist_init_host, metrics_port).to_tcp(),
@@ -1381,4 +1441,5 @@ class PortArgs:
                     if remote_frontends
                     else ""
                 ),
+                detokenizer_ipc_names=detokenizer_ipc_names,
             )

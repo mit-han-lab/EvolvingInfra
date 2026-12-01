@@ -84,7 +84,7 @@ class Worker:
         dp = [r for r in range(self.dp) if r * self.nodes // self.dp == node]
         first = [self.late_decode_port] if node == 0 else []
         if node == 0 and self.nodes > 1:
-            first += list(range(self.dist_init_port, self.dist_init_port + 14))
+            first += list(range(self.dist_init_port, self.dist_init_port + 14 + max(0, self.nodes - 1)))
         return ([self.port] + first
                 + [self.events_port + r for r in dp] + [self.replay_port + r for r in dp]
                 + [self.bootstrap_port + 2 * r + c for r in tp for c in (0, 1)]

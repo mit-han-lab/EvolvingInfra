@@ -2874,6 +2874,12 @@ class Envs:
     # and the IP its tokenizer workers bind their output sockets on.
     SGLANG_REMOTE_FRONTEND_OF = EnvStr("")
     SGLANG_REMOTE_FRONTEND_IP = EnvStr("")
+    # Direct DP-rank -> detokenizer routing: under DP attention with
+    # detokenizer_worker_num > 1 (and <= num_dp_ranks), bind each detokenizer
+    # worker directly to its own TCP endpoint on node 0 and connect each DP
+    # rank scheduler to detokenizer[dp_rank % N], bypassing the single-process
+    # MultiDetokenizerRouter (which saturates 1 CPU core at EP >= 24-32).
+    SGLANG_DIRECT_DP_DETOKENIZER = EnvBool(False)
     # Encode long rendered chat prompts as chunks on the tokenizers thread pool.
     SGLANG_PARALLEL_PROMPT_ENCODE = EnvBool(True)
     # Shorter prompts use the single-call encode; below this the gain is eaten

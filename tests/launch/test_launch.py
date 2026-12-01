@@ -82,7 +82,7 @@ def test_each_node_of_a_worker_binds_the_ports_of_its_own_ranks():
     d = workers([f"10.0.0.{i}" for i in range(4)], 4, 4, 1, True, {"decode": 3})[1]
     nodes = [set(d.ports(n)) for n in range(3)]
     assert all(30000 in ports for ports in nodes), "the first host serves HTTP; the others answer health"
-    assert set(range(30233, 30247)) <= nodes[0] and not set(range(30233, 30247)) & (nodes[1] | nodes[2])
+    assert set(range(30233, 30249)) <= nodes[0] and not set(range(30233, 30249)) & (nodes[1] | nodes[2])
     # DP rank r publishes on events_port + r and replays on events_port + 12 + r, on node r // 4.
     assert {5557 + r for r in range(4, 8)} | {5569 + r for r in range(4, 8)} <= nodes[1]
     assert not {5557 + r for r in range(4, 8)} & (nodes[0] | nodes[2])
