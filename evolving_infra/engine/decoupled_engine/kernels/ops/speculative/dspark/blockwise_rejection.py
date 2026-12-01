@@ -34,6 +34,7 @@ import triton.language as tl
 from triton.language.extra import libdevice
 
 from decoupled_engine.kernels.ops.speculative.dspark.dispatch import inputs_on_cuda
+from decoupled_engine.srt.environ import envs
 from decoupled_engine.utils import LazyImport
 
 # FlashInfer's radix top-k: graph-safe with dsa_graph_safe=True, ~3x torch.topk on 129K-token rows.
@@ -47,6 +48,174 @@ _STEP_SEED_MULT = tl.constexpr(0x632BE59BD9B4E019)
 _TL_RAND_MIN = tl.constexpr(4.6566127342e-10)
 _STATS_BLOCK = 8192
 _RESAMPLE_BLOCK = 1024
+_TOPK_RADIX_BLOCK = 8192
+
+
+@triton.jit
+def _bf16_radix_hist_hi_kernel(
+    logits_u16_ptr,
+    logits_stride,
+    hist_hi_ptr,
+    V,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    blk = tl.program_id(1)
+    offs = blk * BLOCK + tl.arange(0, BLOCK)
+    m = offs < V
+    bits = tl.load(logits_u16_ptr + row * logits_stride + offs, mask=m, other=0)
+    # Canonicalize -0.0 -> +0.0 so order matches IEEE float >=.
+    bits = tl.where(bits == 0x8000, 0x0000, bits)
+    u = bits.to(tl.int32)
+    key = tl.where((u & 0x8000) != 0, (~u) & 0xFFFF, u | 0x8000)
+    hi = (key >> 8) & 0xFF
+    h = tl.histogram(tl.where(m, hi, 0), 256)
+    unmasked = BLOCK - tl.sum(m.to(tl.int32), axis=0)
+    bins = tl.arange(0, 256)
+    h = h - tl.where(bins == 0, unmasked, 0)
+    tl.atomic_add(hist_hi_ptr + row * 256 + bins, h)
+
+
+@triton.jit
+def _bf16_radix_select_hi_kernel(
+    hist_hi_ptr,
+    top_ks_ptr,
+    target_hi_ptr,
+    rem_k_ptr,
+    V,
+    STRIDE: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    req = row // STRIDE
+    k64 = tl.load(top_ks_ptr + req).to(tl.int64)
+    if k64 >= V:
+        tl.store(target_hi_ptr + row, 0)
+        tl.store(rem_k_ptr + row, 0)
+        return
+    k = tl.maximum(k64.to(tl.int32), 1)
+    bins = tl.arange(0, 256)
+    rev = 255 - bins
+    c = tl.load(hist_hi_ptr + row * 256 + rev)
+    csum = tl.cumsum(c, axis=0)
+    idx = tl.min(tl.where(csum >= k, bins, 256), axis=0)
+    hi_bucket = 255 - idx
+    before = tl.sum(tl.where(bins < idx, c, 0), axis=0)
+    tl.store(target_hi_ptr + row, hi_bucket)
+    tl.store(rem_k_ptr + row, k - before)
+
+
+@triton.jit
+def _bf16_radix_hist_lo_kernel(
+    logits_u16_ptr,
+    logits_stride,
+    target_hi_ptr,
+    rem_k_ptr,
+    hist_lo_ptr,
+    V,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    rem_k = tl.load(rem_k_ptr + row)
+    if rem_k <= 0:
+        return
+    t_hi = tl.load(target_hi_ptr + row)
+    blk = tl.program_id(1)
+    offs = blk * BLOCK + tl.arange(0, BLOCK)
+    m = offs < V
+    bits = tl.load(logits_u16_ptr + row * logits_stride + offs, mask=m, other=0)
+    bits = tl.where(bits == 0x8000, 0x0000, bits)
+    u = bits.to(tl.int32)
+    key = tl.where((u & 0x8000) != 0, (~u) & 0xFFFF, u | 0x8000)
+    hi = (key >> 8) & 0xFF
+    lo = key & 0xFF
+    match = m & (hi == t_hi)
+    h = tl.histogram(tl.where(match, lo, 0), 256)
+    unmatched = BLOCK - tl.sum(match.to(tl.int32), axis=0)
+    bins = tl.arange(0, 256)
+    h = h - tl.where(bins == 0, unmatched, 0)
+    tl.atomic_add(hist_lo_ptr + row * 256 + bins, h)
+
+
+@triton.jit
+def _bf16_radix_select_lo_kernel(
+    hist_lo_ptr,
+    target_hi_ptr,
+    rem_k_ptr,
+    out_ptr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    rem_k = tl.load(rem_k_ptr + row)
+    if rem_k <= 0:
+        tl.store(out_ptr + row, float("-inf"))
+        return
+    t_hi = tl.load(target_hi_ptr + row)
+    bins = tl.arange(0, 256)
+    rev = 255 - bins
+    c = tl.load(hist_lo_ptr + row * 256 + rev)
+    csum = tl.cumsum(c, axis=0)
+    idx = tl.min(tl.where(csum >= rem_k, bins, 256), axis=0)
+    lo_bucket = 255 - idx
+    key = (t_hi << 8) | lo_bucket
+    raw = tl.where((key & 0x8000) != 0, key & 0x7FFF, (~key) & 0xFFFF)
+    val = ((raw << 16).to(tl.uint32)).to(tl.float32, bitcast=True)
+    tl.store(out_ptr + row, val)
+
+
+def fast_bf16_top_k_thresholds(
+    target_logits: torch.Tensor,
+    top_ks: torch.Tensor,
+    *,
+    stride: int,
+) -> torch.Tensor:
+    """Bit-exact per-row k-th largest BF16 logit (fp32, or -inf when k >= vocab)
+    via a 2-pass 8-bit radix histogram. Graph-safe and zero host sync."""
+    rows, vocab = target_logits.shape
+    assert target_logits.is_cuda
+    assert target_logits.dtype == torch.bfloat16
+    assert target_logits.stride(-1) == 1
+    device = target_logits.device
+    num_blocks = triton.cdiv(vocab, _TOPK_RADIX_BLOCK)
+    logits_u16 = target_logits.view(torch.uint16)
+    ks_req = top_ks.reshape(-1).contiguous()
+    hist = torch.zeros((2, rows, 256), dtype=torch.int32, device=device)
+    target_hi = torch.empty((rows,), dtype=torch.int32, device=device)
+    rem_k = torch.empty((rows,), dtype=torch.int32, device=device)
+    out = torch.empty((rows,), dtype=torch.float32, device=device)
+    _bf16_radix_hist_hi_kernel[(rows, num_blocks)](
+        logits_u16,
+        logits_u16.stride(0),
+        hist[0],
+        vocab,
+        BLOCK=_TOPK_RADIX_BLOCK,
+        num_warps=4,
+    )
+    _bf16_radix_select_hi_kernel[(rows,)](
+        hist[0],
+        ks_req,
+        target_hi,
+        rem_k,
+        vocab,
+        STRIDE=stride,
+        num_warps=1,
+    )
+    _bf16_radix_hist_lo_kernel[(rows, num_blocks)](
+        logits_u16,
+        logits_u16.stride(0),
+        target_hi,
+        rem_k,
+        hist[1],
+        vocab,
+        BLOCK=_TOPK_RADIX_BLOCK,
+        num_warps=4,
+    )
+    _bf16_radix_select_lo_kernel[(rows,)](
+        hist[1],
+        target_hi,
+        rem_k,
+        out,
+        num_warps=1,
+    )
+    return out
 
 
 class RejectionNoise(msgspec.Struct, frozen=True):
@@ -84,6 +253,13 @@ def top_k_thresholds(
     the vocabulary and is the selection's static width, so a CUDA graph can capture the
     call. Every token tied with the k-th largest logit stays, as in the sampler's top-k."""
     rows, vocab = target_logits.shape
+    if (
+        envs.SGLANG_OPT_DSV41_FAST_TOPK_THRESHOLDS.get()
+        and target_logits.is_cuda
+        and target_logits.dtype == torch.bfloat16
+        and target_logits.stride(-1) == 1
+    ):
+        return fast_bf16_top_k_thresholds(target_logits, top_ks, stride=stride)
     width = min(int(width), vocab)
     ks = top_ks.reshape(-1)[: rows // stride].to(torch.int64).repeat_interleave(stride)
     truncated = ks < vocab
@@ -265,6 +441,9 @@ def _rejection_kernel(
     t_sumexp_ptr,
     d_max_ptr,
     d_sumexp_ptr,
+    draft_lse_ptr,
+    draft_lse_stride_0,
+    draft_lse_stride_1,
     target_logits_ptr,
     target_stride,
     thresholds_ptr,
@@ -282,6 +461,7 @@ def _rejection_kernel(
     NUM_BLOCKS: tl.constexpr,
     PADDED_BLOCKS: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
+    HAS_DRAFT_LSE: tl.constexpr,
     HAS_CUTOFF: tl.constexpr,
     HAS_THRESHOLDS: tl.constexpr,
 ):
@@ -314,9 +494,14 @@ def _rejection_kernel(
             )
             log_q = 0.0
             if HAS_DRAFT_LOGITS:
-                d_lse = _global_lse(
-                    d_max_ptr, d_sumexp_ptr, row, NUM_BLOCKS, PADDED_BLOCKS
-                )
+                if HAS_DRAFT_LSE:
+                    d_lse = tl.load(
+                        draft_lse_ptr + req * draft_lse_stride_0 + i * draft_lse_stride_1
+                    ).to(tl.float32)
+                else:
+                    d_lse = _global_lse(
+                        d_max_ptr, d_sumexp_ptr, row, NUM_BLOCKS, PADDED_BLOCKS
+                    )
                 log_q = (
                     tl.load(
                         draft_logits_ptr
@@ -349,9 +534,16 @@ def _rejection_kernel(
             t_max_ptr, t_sumexp_ptr, rej_row, NUM_BLOCKS, PADDED_BLOCKS
         )
         if HAS_DRAFT_LOGITS:
-            d_lse_rej = _global_lse(
-                d_max_ptr, d_sumexp_ptr, rej_row, NUM_BLOCKS, PADDED_BLOCKS
-            )
+            if HAS_DRAFT_LSE:
+                d_lse_rej = tl.load(
+                    draft_lse_ptr
+                    + req * draft_lse_stride_0
+                    + accepted.to(tl.int64) * draft_lse_stride_1
+                ).to(tl.float32)
+            else:
+                d_lse_rej = _global_lse(
+                    d_max_ptr, d_sumexp_ptr, rej_row, NUM_BLOCKS, PADDED_BLOCKS
+                )
     tl.store(rej_lse_ptr + req, t_lse_rej)
     tl.store(rej_lse_ptr + bs + req, d_lse_rej)
 
@@ -490,8 +682,12 @@ def blockwise_rejection_triton(
     noise: RejectionNoise,
     cutoff_verify_lens: Optional[torch.Tensor] = None,
     target_thresholds: Optional[torch.Tensor] = None,
+    draft_lse: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """``draft_logits`` is pre-temperature, or None for a one-hot draft.
+    ``draft_lse`` (optional fp32 [bs, >= stride - 1]) supplies precomputed
+    ``logsumexp(draft_logits / draft_temperatures, dim=-1)`` so ``_stats_kernel``
+    skips reading ``draft_logits``.
     ``target_thresholds`` (fp32, one per target row, ``top_k_thresholds``) keeps each
     target row's logits at or above it; None keeps the whole vocabulary. Returns
     (correct_len int32, bonus int64, cap_trim_lens int32), each [bs]."""
@@ -502,6 +698,10 @@ def blockwise_rejection_triton(
     draft_vocab = draft_logits.shape[-1] if has_draft else target_vocab
     if has_draft:
         assert draft_logits.stride(-1) == 1 and draft_logits.shape[1] >= stride - 1
+    has_draft_lse = has_draft and draft_lse is not None
+    if has_draft_lse:
+        assert draft_lse.shape[0] >= bs and draft_lse.shape[1] >= stride - 1
+        assert draft_lse.dtype == torch.float32
     has_thresholds = target_thresholds is not None
     if has_thresholds:
         assert target_thresholds.shape == (bs * stride,)
@@ -509,10 +709,16 @@ def blockwise_rejection_triton(
     device = candidates.device
     target_temperatures = target_temperatures.reshape(-1).contiguous()
     draft_temperatures = draft_temperatures.reshape(-1).contiguous()
-    num_blocks = triton.cdiv(max(target_vocab, draft_vocab), _STATS_BLOCK)
+    stats_has_draft = has_draft and not has_draft_lse
+    num_blocks = triton.cdiv(
+        max(target_vocab, draft_vocab) if stats_has_draft else target_vocab,
+        _STATS_BLOCK,
+    )
     padded_blocks = triton.next_power_of_2(num_blocks)
     stats = torch.empty(
-        (4, bs * stride, num_blocks), dtype=torch.float32, device=device
+        (4 if stats_has_draft else 2, bs * stride, num_blocks),
+        dtype=torch.float32,
+        device=device,
     )
     lens = torch.empty((3, bs), dtype=torch.int32, device=device)
     rej_lse = torch.empty((2, bs), dtype=torch.float32, device=device)
@@ -521,10 +727,15 @@ def blockwise_rejection_triton(
     res_arg = torch.empty((bs, res_blocks), dtype=torch.int64, device=device)
     bonus = torch.empty((bs,), dtype=torch.int64, device=device)
     correct_len, raw_len, trim = lens[0], lens[1], lens[2]
-    t_max, t_sumexp, d_max, d_sumexp = stats[0], stats[1], stats[2], stats[3]
+    t_max, t_sumexp = stats[0], stats[1]
+    d_max = stats[2] if stats_has_draft else t_max
+    d_sumexp = stats[3] if stats_has_draft else t_sumexp
     d_ptr = draft_logits if has_draft else target_logits
     d_s0 = draft_logits.stride(0) if has_draft else 0
     d_s1 = draft_logits.stride(1) if has_draft else 0
+    dlse_ptr = draft_lse if has_draft_lse else target_temperatures
+    dlse_s0 = draft_lse.stride(0) if has_draft_lse else 0
+    dlse_s1 = draft_lse.stride(1) if has_draft_lse else 0
     th_ptr = target_thresholds if has_thresholds else target_temperatures
     _stats_kernel[(bs * stride, num_blocks)](
         t_max, t_sumexp, d_max, d_sumexp,
@@ -533,7 +744,7 @@ def blockwise_rejection_triton(
         target_temperatures, draft_temperatures,
         target_vocab, draft_vocab,
         STRIDE=stride, NUM_BLOCKS=num_blocks, BLOCK=_STATS_BLOCK,
-        HAS_DRAFT_LOGITS=has_draft, HAS_THRESHOLDS=has_thresholds,
+        HAS_DRAFT_LOGITS=stats_has_draft, HAS_THRESHOLDS=has_thresholds,
     )  # fmt: skip
     has_cutoff = cutoff_verify_lens is not None
     verify_lens = (
@@ -543,13 +754,15 @@ def blockwise_rejection_triton(
         correct_len, raw_len, trim, rej_lse,
         candidates, candidates.stride(0), verify_lens,
         t_max, t_sumexp, d_max, d_sumexp,
+        dlse_ptr, dlse_s0, dlse_s1,
         target_logits, target_logits.stride(0), th_ptr,
         d_ptr, d_s0, d_s1,
         target_temperatures, draft_temperatures,
         target_vocab, draft_vocab, bs,
         noise.key, noise.counter,
         STRIDE=stride, NUM_BLOCKS=num_blocks, PADDED_BLOCKS=padded_blocks,
-        HAS_DRAFT_LOGITS=has_draft, HAS_CUTOFF=has_cutoff, HAS_THRESHOLDS=has_thresholds,
+        HAS_DRAFT_LOGITS=has_draft, HAS_DRAFT_LSE=has_draft_lse,
+        HAS_CUTOFF=has_cutoff, HAS_THRESHOLDS=has_thresholds,
         num_warps=1,
     )  # fmt: skip
     _resample_kernel[(bs, res_blocks)](
@@ -582,6 +795,7 @@ def blockwise_rejection_torch(
     noise: RejectionNoise,
     cutoff_verify_lens: Optional[torch.Tensor] = None,
     target_thresholds: Optional[torch.Tensor] = None,
+    draft_lse: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Reference with the same math; draws from a generator seeded by (key, counter)."""
     bs, stride = candidates.shape
@@ -599,7 +813,12 @@ def blockwise_rejection_torch(
         d_temp = draft_temperatures.reshape(bs, 1, 1).float()
         d = draft_logits[:bs, :gamma].float() / d_temp
         log_q = torch.full((bs, gamma, vocab), float("-inf"), device=d.device)
-        log_q[..., : d.shape[-1]] = torch.log_softmax(d, -1)[..., :vocab]
+        if draft_lse is not None:
+            log_q[..., : d.shape[-1]] = (
+                d - draft_lse[:bs, :gamma].float().unsqueeze(-1)
+            )[..., :vocab]
+        else:
+            log_q[..., : d.shape[-1]] = torch.log_softmax(d, -1)[..., :vocab]
     else:
         log_q = torch.full((bs, gamma, vocab), float("-inf"), device=log_p.device)
         log_q.scatter_(-1, candidates[:, 1:].unsqueeze(-1), 0.0)

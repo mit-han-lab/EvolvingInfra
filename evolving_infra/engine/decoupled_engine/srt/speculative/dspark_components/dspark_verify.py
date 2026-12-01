@@ -1444,6 +1444,9 @@ def accept_draft_tokens(
             noise=rejection_noise,
             cutoff_verify_lens=cutoff_verify_lens,
             target_thresholds=thresholds,
+            draft_lse=(
+                None if draft_block.greedy_draft else draft_block.corrected_lse
+            ),
         )
     else:
         sampled = AcceptSampling.execute(

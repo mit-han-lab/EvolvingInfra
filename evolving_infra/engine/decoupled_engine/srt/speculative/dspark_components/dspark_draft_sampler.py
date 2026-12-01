@@ -92,9 +92,19 @@ class DsparkDraftSampler:
         # [max_bs, gamma, vocab] step logits for the sampling accept, sized on
         # the first call; a greedy draft keeps none.
         self.step_logits: Optional[torch.Tensor] = None
+        # Optional [max_bs, gamma] fp32 draft logsumexp computed in MarkovSampleStep.
+        self.step_lse: Optional[torch.Tensor] = None
         self._megakernel_steps = None
         if megakernel_sampler is not None:
             self._megakernel_steps = self._build_megakernel_steps(megakernel_sampler)
+        elif (
+            envs.SGLANG_OPT_DSV41_DSPARK_FUSED_DRAFT_LSE.get()
+            and not self.greedy_draft
+            and self.markov_head.vocab_shard is None
+        ):
+            self.step_lse = torch.empty(
+                (self.max_bs, self.gamma), dtype=torch.float32, device=device
+            )
 
     def _build_megakernel_steps(self, megakernel_sampler: Callable):
         if not self.greedy_draft:
@@ -191,6 +201,9 @@ class DsparkDraftSampler:
             logits_out=None
             if self.greedy_draft
             else self._step_logits(base_logits)[:bs],
+            lse_out=None
+            if self.greedy_draft or self.step_lse is None
+            else self.step_lse[:bs],
             greedy_draft=self.greedy_draft,
         )
         self.out[: draft_tokens.numel()].copy_(draft_tokens.reshape(-1))

@@ -3139,6 +3139,21 @@ class Envs:
     # DeepGEMM copy of the shared target lm_head (strictly draft-only; target verify
     # keeps the exact BF16 head, so outputs remain lossless under greedy & sampling).
     SGLANG_OPT_DSV41_DSPARK_MXFP8_LM_HEAD = EnvBool(False)
+    # DSpark target verify on CUDA: keep target verify next_token_logits in BF16 in the
+    # shared graph logits buffer (written directly by lm_head torch.mm out=buffer),
+    # eliminating the BF16->FP32 cast copy and halving HBM reads in top-k / rejection / argmax.
+    SGLANG_OPT_DSV41_BF16_VERIFY_LOGITS = EnvBool(False)
+    # DSpark block-wise top-k rejection on CUDA: compute per-row BF16 top-k thresholds via
+    # a bit-exact 2-pass Triton radix histogram instead of FlashInfer top_k + eager glue.
+    SGLANG_OPT_DSV41_FAST_TOPK_THRESHOLDS = EnvBool(False)
+    # DSpark V4.1 Markov draft head: store corrected draft step logits in BF16 when
+    # SGLANG_DSPARK_OPT_MARKOV_W2_BF16 is on (exact under MarkovSampleStep rounding,
+    # halving draft logits write + rejection resample read traffic).
+    SGLANG_OPT_DSV41_DSPARK_STEP_LOGITS_BF16 = EnvBool(False)
+    # DSpark draft + block-wise rejection: compute per-row draft logsumexp inside
+    # MarkovSampleStep (unsharded vocab) and pass it to BlockwiseRejection so
+    # _stats_kernel skips reading draft_logits.
+    SGLANG_OPT_DSV41_DSPARK_FUSED_DRAFT_LSE = EnvBool(False)
     # DSpark decode: build the verify window and the draft anchor column in one
     # launch instead of two adds, assign_extend_cache_locs and a copy.
     SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE = EnvBool(False)

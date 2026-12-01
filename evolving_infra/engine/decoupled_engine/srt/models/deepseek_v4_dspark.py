@@ -537,8 +537,13 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
         return F.linear(latent.float(), weight_local), state
 
     def step_logits_dtype(self, base_dtype: torch.dtype) -> torch.dtype:
+        if (
+            envs.SGLANG_OPT_DSV41_DSPARK_STEP_LOGITS_BF16.get()
+            and self._opt_markov_w2_bf16
+            and base_dtype == torch.bfloat16
+        ):
+            return torch.bfloat16
         # The bias is FP32 or upcast into an FP32 add, sharded or not.
-        del base_dtype
         return torch.float32
 
     def forward(self, token_ids: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:

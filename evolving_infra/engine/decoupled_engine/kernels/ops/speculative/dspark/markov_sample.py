@@ -43,6 +43,7 @@ def _markov_sample_partial_kernel(
     OFFSET,
     L,
     P,
+    PLSE,
     BS,
     XS,
     LS,
@@ -58,6 +59,7 @@ def _markov_sample_partial_kernel(
     STORE: tl.constexpr,
     SELECT: tl.constexpr,
     SAMPLE: tl.constexpr,
+    COMPUTE_LSE: tl.constexpr,
     PHILOX_ROUNDS: tl.constexpr,
 ):
     row, part = tl.program_id(0), tl.program_id(1)
@@ -70,6 +72,18 @@ def _markov_sample_partial_kernel(
     value = _round_to_step_dtype(value, ROUND)
     if STORE:
         tl.store(L + row * LS + i, value.to(L.dtype.element_ty), in_shard)
+    if COMPUTE_LSE:
+        lse_temp = tl.load(T + row) if SAMPLE else 0.0
+        safe_temp = tl.where(lse_temp != 0.0, lse_temp, 1.0)
+        scaled = tl.where(valid, value / safe_temp, -float("inf"))
+        b_max = tl.max(scaled, 0)
+        b_sumexp = tl.where(
+            b_max > -float("inf"),
+            tl.sum(tl.where(valid, tl.exp(scaled - b_max), 0.0), 0),
+            0.0,
+        )
+        tl.store(PLSE + (row * PARTS + part) * 2, b_max)
+        tl.store(PLSE + (row * PARTS + part) * 2 + 1, b_sumexp)
     if SELECT:
         _select_block(
             value,
@@ -144,14 +158,19 @@ def _select_block(
 def _markov_sample_finish_kernel(
     P,
     OUT,
+    PLSE,
+    LSE_OUT,
+    LSE_STRIDE,
     BS,
     PARTS: tl.constexpr,
     WORLD: tl.constexpr,
     BLOCK: tl.constexpr,
+    COMPUTE_LSE: tl.constexpr,
 ):
     row = tl.program_id(0)
     i = tl.arange(0, BLOCK)
-    valid = i < PARTS * WORLD
+    part_valid = i < PARTS * WORLD
+    valid = part_valid
     rank, part = i // PARTS, i % PARTS
     offset = ((rank * BS + row) * PARTS + part) * 2
     value = tl.load(P + offset, valid, -float("inf"))
@@ -166,6 +185,19 @@ def _markov_sample_finish_kernel(
     wins = tl.where(has_nan, nan, valid & (value == maximum))
     result = tl.min(tl.where(wins, idx, _NO_INDEX), 0)
     tl.store(OUT + row, result.to(tl.int64))
+    if COMPUTE_LSE:
+        b_max = tl.load(PLSE + offset, part_valid, -float("inf"))
+        b_sumexp = tl.load(PLSE + offset + 1, part_valid, 0.0)
+        g_max = tl.max(b_max, 0)
+        g_sumexp = tl.sum(
+            tl.where(
+                part_valid & (b_max > -float("inf")),
+                b_sumexp * tl.exp(b_max - g_max),
+                0.0,
+            ),
+            0,
+        )
+        tl.store(LSE_OUT + row.to(tl.int64) * LSE_STRIDE, g_max + tl.log(g_sumexp))
 
 
 def _mul32(a: torch.Tensor, b: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -203,14 +235,21 @@ def _launch_partial(
     has_sampled_rows,
     vocab_start=0,
     select=True,
+    compute_lse=False,
 ):
-    # Returns the [rows, parts * 2] (value, index bits) candidates of each block.
+    # Returns the [rows, parts * 2] (value, index bits) candidates of each block,
+    # plus optional [rows, parts * 2] (block_max, block_sumexp) when compute_lse.
     rows, padded = base_logits.shape
     # The padded width fixes the transport shape on every rank; WIDTH masks padding.
     parts = triton.cdiv(padded, _BLOCK)
     assert parts > 0
     partial = torch.empty(
         (rows, parts, 2), device=base_logits.device, dtype=torch.float32
+    )
+    partial_lse = (
+        torch.empty((rows, parts, 2), device=base_logits.device, dtype=torch.float32)
+        if compute_lse
+        else partial
     )
     _markov_sample_partial_kernel[(rows, parts)](
         base_logits if bias is None else bias,
@@ -219,6 +258,7 @@ def _launch_partial(
         offset,
         base_logits if store is None else store,
         partial,
+        partial_lse,
         0 if bias is None else bias.stride(0),
         base_logits.stride(0),
         0 if store is None else store.stride(0),
@@ -234,9 +274,12 @@ def _launch_partial(
         store is not None,
         select,
         has_sampled_rows is not False,
+        compute_lse,
         _PHILOX_ROUNDS,
         num_warps=4,
     )
+    if compute_lse:
+        return partial.view(rows, parts * 2), partial_lse.view(rows, parts * 2)
     return partial.view(rows, parts * 2)
 
 
@@ -263,6 +306,7 @@ class MarkovSampleStep:
         gather,
         gather_logits,
         logits_out,
+        lse_out=None,
     ):
         assert base_logits.ndim == bias.ndim == 2
         assert bias.shape[0] == base_logits.shape[0]
@@ -281,6 +325,10 @@ class MarkovSampleStep:
             else:
                 assert gather_logits is not None
                 assert logits_out.shape[0] == base_logits.shape[0]
+        if lse_out is not None:
+            assert gather is None, "fused lse_out requires unsharded vocab"
+            assert lse_out.shape == (base_logits.shape[0],)
+            assert lse_out.dtype == torch.float32
 
     @classmethod
     def triton(
@@ -298,6 +346,7 @@ class MarkovSampleStep:
         gather_logits: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
         logits_out: Optional[torch.Tensor] = None,
         has_sampled_rows: Optional[bool] = None,
+        lse_out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         cls._check(
             base_logits,
@@ -309,6 +358,7 @@ class MarkovSampleStep:
             gather,
             gather_logits,
             logits_out,
+            lse_out=lse_out,
         )
         rows, width = bias.shape
         launch = functools.partial(
@@ -320,6 +370,7 @@ class MarkovSampleStep:
             step_dtype=step_dtype,
             has_sampled_rows=has_sampled_rows,
         )
+        partial_lse = None
         if gather is not None and logits_out is not None:
             local = torch.empty(
                 base_logits.shape, device=base_logits.device, dtype=step_dtype
@@ -327,6 +378,16 @@ class MarkovSampleStep:
             launch(base_logits, bias, width=width, store=local, select=False)
             full = gather_logits(local)[:, : logits_out.shape[1]]
             gathered = launch(full, None, width=full.shape[1], store=logits_out)
+        elif lse_out is not None:
+            partial, partial_lse = launch(
+                base_logits,
+                bias,
+                width=width,
+                store=logits_out,
+                vocab_start=vocab_start,
+                compute_lse=True,
+            )
+            gathered = partial
         else:
             partial = launch(
                 base_logits,
@@ -339,13 +400,18 @@ class MarkovSampleStep:
         parts = gathered.shape[1] // 2
         world = gathered.shape[0] // rows
         result = torch.empty(rows, device=base_logits.device, dtype=torch.int64)
+        compute_lse = lse_out is not None
         _markov_sample_finish_kernel[(rows,)](
             gathered,
             result,
+            partial_lse if compute_lse else gathered,
+            lse_out if compute_lse else result,
+            lse_out.stride(0) if compute_lse else 0,
             rows,
             parts,
             world,
             triton.next_power_of_2(parts * world),
+            compute_lse,
             num_warps=4,
         )
         return result
@@ -366,6 +432,7 @@ class MarkovSampleStep:
         gather_logits: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
         logits_out: Optional[torch.Tensor] = None,
         has_sampled_rows: Optional[bool] = None,
+        lse_out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         # None draws the noise for every row: reading the temperatures on the
         # host would break a graph capture.
@@ -379,6 +446,7 @@ class MarkovSampleStep:
             gather,
             gather_logits,
             logits_out,
+            lse_out=lse_out,
         )
         rows, width = bias.shape
         value = base_logits.to(torch.float32, copy=True)
@@ -401,6 +469,13 @@ class MarkovSampleStep:
         device = base_logits.device
         if logits_out is not None:
             logits_out.copy_(value)
+        if lse_out is not None:
+            safe_t = (
+                torch.where(temperatures != 0, temperatures, 1.0)[:, None]
+                if has_sampled_rows is not False
+                else 1.0
+            )
+            lse_out.copy_(torch.logsumexp(value[:, :width] / safe_t, dim=-1))
 
         keys = value
         if has_sampled_rows is not False:

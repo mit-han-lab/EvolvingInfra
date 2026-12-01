@@ -467,13 +467,16 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         logits_buffer_rows = self._next_token_logits_buffer_capacity_rows(
             self.max_num_token
         )
+        logits_buffer_dtype = self._logits_buffer_dtype()
         self.buffers: DecodeInputBuffers = DecodeInputBuffers.create(
             device=self.device,
             max_bs=self.max_bs,
             max_num_token=self.max_num_token,
             hidden_size=self.model_runner.model_config.hidden_size,
             next_token_logits_buffer=self.model_runner.graph_shared_output.get_logits_buffer(
-                self.model_runner.model_config.vocab_size, rows=logits_buffer_rows
+                self.model_runner.model_config.vocab_size,
+                rows=logits_buffer_rows,
+                dtype=logits_buffer_dtype,
             ),
             dtype=self.model_runner.model_config.dtype,
             num_dp_ranks=self.num_dp_ranks,
@@ -606,6 +609,33 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     def _next_token_logits_buffer_capacity_rows(self, max_num_tokens: int) -> int:
         """Rows reserved for the largest shared logits output."""
         return max_num_tokens
+
+    def _logits_buffer_dtype(self) -> torch.dtype:
+        """Dtype of the shared next-token logits buffer for this runner."""
+        if not envs.SGLANG_OPT_DSV41_BF16_VERIFY_LOGITS.get():
+            return torch.float
+        if (
+            self.device_module is not torch.cuda
+            or self.model_runner.is_draft_worker
+            or not self.model_runner.spec_algorithm.is_dspark()
+            or self.capture_forward_mode != ForwardMode.TARGET_VERIFY
+            or self.model_runner.model_config.dtype != torch.bfloat16
+        ):
+            return torch.float
+        model = getattr(self.model_runner, "model", None)
+        lp = getattr(model, "logits_processor", None)
+        if lp is None:
+            return torch.float
+        if (
+            lp.use_fp32_lm_head
+            or lp.use_fp32_lm_head_output
+            or lp.final_logit_softcapping
+            or lp.logit_scale is not None
+            or lp.do_tensor_parallel_all_gather
+            or lp.do_tensor_parallel_all_gather_dp_attn
+        ):
+            return torch.float
+        return torch.bfloat16
 
     def _forks_draft_metadata_prep(self) -> bool:
         from decoupled_engine.srt.layers.attention.deepseek_v4_backend import (

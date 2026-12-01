@@ -1222,6 +1222,13 @@ class LogitsProcessor(nn.Module):
                 logits = torch.matmul(
                     hidden_states.bfloat16(), lm_head.weight.T.bfloat16()
                 )
+            elif (
+                out is not None
+                and out.dtype == lm_head.weight.dtype
+                and hidden_states.dtype == lm_head.weight.dtype
+                and hidden_states.dim() == 2
+            ):
+                logits = torch.mm(hidden_states, lm_head.weight.T, out=out)
             else:
                 logits = torch.matmul(
                     hidden_states.to(lm_head.weight.dtype), lm_head.weight.T
@@ -1385,6 +1392,9 @@ class LogitsProcessor(nn.Module):
         if logits_buffer is not None and tuple(logits_buffer.shape) == tuple(
             logits.shape
         ):
+            if logits_buffer.dtype == logits.dtype:
+                logits_buffer.copy_(logits)
+                return logits_buffer
             assert logits_buffer.dtype == torch.float
             if logits.is_cuda and logits.dtype in (torch.float16, torch.bfloat16):
                 # Measured on GB300: torch's dtype-casting copy_ is ~2.8x slower.

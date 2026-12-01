@@ -64,6 +64,8 @@ class DraftBlockResult(msgspec.Struct, frozen=True):
     temperatures: torch.Tensor
     # Drafted by argmax: the sampling accept uses a one-hot draft distribution.
     greedy_draft: bool
+    # Optional precomputed [bs, gamma] fp32 logsumexp(corrected_logits / T).
+    corrected_lse: Optional[torch.Tensor] = None
 
 
 class DraftForwardResult(msgspec.Struct, frozen=True):
@@ -204,6 +206,7 @@ def _draft_step(
     noise: DraftNoise,
     step: int,
     logits_out: Optional[torch.Tensor],
+    lse_out: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     if logits_out is None and len(prev_tokens) == 1:
         # One greedy row, no logits kept: one kernel does the GEMV, add and argmax.
@@ -240,6 +243,7 @@ def _draft_step(
         logits_out=logits_out,
         # Rows sample at their temperatures only when the step logits are kept.
         has_sampled_rows=None if logits_out is not None else False,
+        lse_out=lse_out if shard is None else None,
         **sharded,
     )
     return tokens, state
@@ -255,6 +259,7 @@ def draft_markov_block(
     noise: DraftNoise,
     tp_sync: SpecTpSync,
     logits_out: Optional[torch.Tensor] = None,
+    lse_out: Optional[torch.Tensor] = None,
     greedy_draft: bool = False,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Returns the drafted tokens and the [bs, gamma, vocab] step logits,
@@ -280,6 +285,7 @@ def draft_markov_block(
             noise=noise,
             step=step,
             logits_out=None if greedy_draft else logits_out[:, step],
+            lse_out=None if (greedy_draft or lse_out is None) else lse_out[:, step],
         )
         prev_tokens = tp_sync.sync(SpecTpSyncSite.DSPARK_DRAFT, prev_tokens)
         draft_tokens.append(prev_tokens)
@@ -304,6 +310,15 @@ def sample_draft_block(
     params = resolve_draft_params(
         sampling_info=sampling_info, bs=base_logits.shape[0], device=device
     )
+    step_lse: Optional[torch.Tensor] = None
+    if (
+        envs.SGLANG_OPT_DSV41_DSPARK_FUSED_DRAFT_LSE.get()
+        and not greedy_draft
+        and markov_head.vocab_shard is None
+    ):
+        step_lse = torch.empty(
+            base_logits.shape[:2], dtype=torch.float32, device=base_logits.device
+        )
     draft_tokens, step_logits = draft_markov_block(
         markov_head=markov_head,
         base_logits=base_logits,
@@ -312,6 +327,7 @@ def sample_draft_block(
         step_temperatures=params.step_temperatures,
         noise=noise,
         tp_sync=tp_sync,
+        lse_out=step_lse,
         greedy_draft=greedy_draft,
     )
     return DraftBlockResult(
@@ -322,6 +338,7 @@ def sample_draft_block(
         greedy_mask=params.greedy_mask,
         temperatures=params.temperatures,
         greedy_draft=greedy_draft,
+        corrected_lse=step_lse,
     )
 
 
@@ -472,6 +489,11 @@ class DraftBlockProposer:
                 greedy_mask=draft_sampler.params.greedy_mask[:bs],
                 temperatures=draft_sampler.params.temperatures[:bs],
                 greedy_draft=self._greedy_draft,
+                corrected_lse=(
+                    None
+                    if self._greedy_draft or draft_sampler.step_lse is None
+                    else draft_sampler.step_lse[:bs]
+                ),
             )
             if draft_sampler.confidence_out is not None:
                 confidence = draft_sampler.confidence_out[:bs]
