@@ -692,26 +692,15 @@ class DSparkWorkerV2(BaseSpecWorker):
         if (
             self._deferred_commit() is not None
             or not self._draft_is_moe
-            or self._verify_planner.mode_value != "static"
-            or not self._decode_graph_allowed
             or not is_cuda()
-            or get_parallel().pp_size != 1
             or not hasattr(self.draft_model, "project_commit_kv")
             or not hasattr(self.draft_model, "store_commit_kv")
         ):
             return None
-        lp = getattr(self.model_runner.model, "logits_processor", None)
-        if lp is None:
-            return None
-        overlap = OverlappedCommitKvProj(
-            max_bs=max(get_exec().graph.cuda_graph_config.decode.bs),
-            stride=self.verify_num_draft_tokens,
+        return OverlappedCommitKvProj(
             device=self.device,
             kv_injector=self._kv_injector,
         )
-        lp.register_forward_pre_hook(overlap.logits_pre_hook, with_kwargs=True)
-        self.model_runner.capture_tail_hooks.append(overlap.capture_tail_hook)
-        return overlap
 
     def _wire_deferred_commit(self, commit) -> None:
         """Draft side of SGLANG_DSPARK_DEFER_CONTEXT_KV: the draft graph forks the
@@ -1281,90 +1270,106 @@ class DSparkWorkerV2(BaseSpecWorker):
         # The accept and its commits ran in a graph: the verify graph's fold or the
         # sampling-accept region replayed right after it.
         graph_accept = folded_accept or region_accept is not None
-        if region_accept is not None:
-            epilogue.note_static_verify(bs)
-            accept = region_accept
-        else:
-            accept = self._verify_executor.accept_and_finalize(
-                folded_accept=folded_accept,
-                bs=bs,
-                verify_ids_2d=verify_ids_2d,
-                target_logits=logits_output.next_token_logits,
-                draft_block=draft_block,
-                sampling_info=sampling_info,
-                draft_input=draft_input,
-                layout=layout,
-                prefix_lens=prefix_lens,
-                draft_tokens=draft_tokens,
-                simulate_bonus_sampling_info=simulate_bonus_sampling_info,
-                oracle_markers=oracle_markers,
-            )
-        engram_in_graph = (
-            folded_accept and not run_compact and epilogue.folds_engram_commit
-        ) or (
-            region_accept is not None and self._sampling_accept_graph.committed_engram
-        )
-        # The static verify graph committed the engram history when it folded the accept.
-        if not engram_in_graph:
-            self.model_runner.ngram_embedding_manager.update_after_verify(
-                verify_ids_2d=verify_ids_2d,
-                req_pool_indices=batch.req_pool_indices,
-                commit_lens=accept.commit_lens,
-            )
-        sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
-            sampling_info,
-            next_token_logits=logits_output.next_token_logits,
-            draft_input=draft_input,
-            draft_token_num=self.verify_num_draft_tokens,
-            bs=bs,
-            greedy_mask=draft_block.greedy_mask,
-        )
-        if sampling_mask_capture is not None:
-            logits_output.sampling_mask_output = sampling_mask_capture.build_output(
-                out_tokens=accept.out_tokens,
-                commit_lens=accept.commit_lens,
-            )
-        if batch.return_logprob:
-            compute_spec_logprobs(
-                batch,
-                logits_output,
-                accept.out_tokens.reshape(-1),
-                chain_stride=self.verify_num_draft_tokens,
-            )
-
-        relay = self._future_relay_in_graph(
-            run_compact=run_compact, folded_accept=graph_accept
-        )
-        if relay is not None:
-            relay.published_seq_lens = accept.new_seq_lens
-        if on_publish is not None:
-            if confidence is not None:
-                on_publish(accept.new_seq_lens, confidence=confidence)
+        overlap_started = False
+        if (
+            not graph_accept
+            and not run_compact
+            and self._overlap_commit_kv is not None
+            and logits_output.hidden_states is not None
+        ):
+            with self._draft_context():
+                overlap_started = self._overlap_commit_kv.start(
+                    logits_output.hidden_states[: bs * self.verify_num_draft_tokens]
+                )
+        try:
+            if region_accept is not None:
+                epilogue.note_static_verify(bs)
+                accept = region_accept
             else:
-                on_publish(accept.new_seq_lens)
-
-        self._commit_target_mamba_states_after_verify(
-            batch=batch,
-            seq_lens_pre_verify=prefix_lens,
-            seq_lens_post_verify=accept.new_seq_lens,
-            commit_lens=accept.commit_lens,
-        )
-
-        folded_commit = graph_accept and epilogue.folds_commit
-        # Consume in this step: every decode graph size shares one aux output,
-        # which the next target forward overwrites (resolve_aux_hidden_states_width).
-        if not folded_commit:
-            self._verify_executor.commit_hidden(
-                batch=batch,
-                layout=layout,
-                hidden_strided=hidden_strided,
-                verify_window=verify_window,
-                logits_output=logits_output,
-                commit_lens=accept.commit_lens,
-                bs=bs,
-                run_compact=run_compact,
-                can_run_cuda_graph=can_run_cuda_graph,
+                accept = self._verify_executor.accept_and_finalize(
+                    folded_accept=folded_accept,
+                    bs=bs,
+                    verify_ids_2d=verify_ids_2d,
+                    target_logits=logits_output.next_token_logits,
+                    draft_block=draft_block,
+                    sampling_info=sampling_info,
+                    draft_input=draft_input,
+                    layout=layout,
+                    prefix_lens=prefix_lens,
+                    draft_tokens=draft_tokens,
+                    simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+                    oracle_markers=oracle_markers,
+                )
+            engram_in_graph = (
+                folded_accept and not run_compact and epilogue.folds_engram_commit
+            ) or (
+                region_accept is not None
+                and self._sampling_accept_graph.committed_engram
             )
+            # The static verify graph committed the engram history when it folded the accept.
+            if not engram_in_graph:
+                self.model_runner.ngram_embedding_manager.update_after_verify(
+                    verify_ids_2d=verify_ids_2d,
+                    req_pool_indices=batch.req_pool_indices,
+                    commit_lens=accept.commit_lens,
+                )
+            sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
+                sampling_info,
+                next_token_logits=logits_output.next_token_logits,
+                draft_input=draft_input,
+                draft_token_num=self.verify_num_draft_tokens,
+                bs=bs,
+                greedy_mask=draft_block.greedy_mask,
+            )
+            if sampling_mask_capture is not None:
+                logits_output.sampling_mask_output = sampling_mask_capture.build_output(
+                    out_tokens=accept.out_tokens,
+                    commit_lens=accept.commit_lens,
+                )
+            if batch.return_logprob:
+                compute_spec_logprobs(
+                    batch,
+                    logits_output,
+                    accept.out_tokens.reshape(-1),
+                    chain_stride=self.verify_num_draft_tokens,
+                )
+
+            relay = self._future_relay_in_graph(
+                run_compact=run_compact, folded_accept=graph_accept
+            )
+            if relay is not None:
+                relay.published_seq_lens = accept.new_seq_lens
+            if on_publish is not None:
+                if confidence is not None:
+                    on_publish(accept.new_seq_lens, confidence=confidence)
+                else:
+                    on_publish(accept.new_seq_lens)
+
+            self._commit_target_mamba_states_after_verify(
+                batch=batch,
+                seq_lens_pre_verify=prefix_lens,
+                seq_lens_post_verify=accept.new_seq_lens,
+                commit_lens=accept.commit_lens,
+            )
+
+            folded_commit = graph_accept and epilogue.folds_commit
+            # Consume in this step: every decode graph size shares one aux output,
+            # which the next target forward overwrites (resolve_aux_hidden_states_width).
+            if not folded_commit:
+                self._verify_executor.commit_hidden(
+                    batch=batch,
+                    layout=layout,
+                    hidden_strided=hidden_strided,
+                    verify_window=verify_window,
+                    logits_output=logits_output,
+                    commit_lens=accept.commit_lens,
+                    bs=bs,
+                    run_compact=run_compact,
+                    can_run_cuda_graph=can_run_cuda_graph,
+                )
+        finally:
+            if overlap_started:
+                self._overlap_commit_kv.discard()
         logits_output.hidden_states = None
 
         self._observers.observe_verify_step(

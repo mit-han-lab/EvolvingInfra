@@ -448,12 +448,11 @@ class TargetVerifyExecutor:
                 batch.req_pool_indices[:bs].view(-1, 1).expand(bs, vlen).reshape(-1)
             )
         cache_loc = self.kv_injector.ids_for(verify_window.kv_loc_plan)
-        if can_run_cuda_graph and self._overlap_commit_kv is not None:
-            graph_runner = self.target_worker.model_runner.decode_cuda_graph_runner
-            capture_bs = None if graph_runner is None else graph_runner.capture_bs
-            if self._overlap_commit_kv.can_use(bs, capture_bs):
+        if self._overlap_commit_kv is not None:
+            preprojected_kvs = self._overlap_commit_kv.consume()
+            if preprojected_kvs is not None:
                 self.kv_injector.store_preprojected_target_hidden(
-                    kvs=self._overlap_commit_kv.kvs_for(bs),
+                    kvs=preprojected_kvs,
                     cache_loc=cache_loc,
                     cache_loc_2d=cache_loc.view(verify_window.verify_cache_loc_2d.shape),
                     positions=verify_window.positions_2d.reshape(-1),

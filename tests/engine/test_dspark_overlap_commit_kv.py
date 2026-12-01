@@ -22,26 +22,34 @@ def test_overlap_commit_kv_flag_default_off():
     assert envs.SGLANG_OPT_DSV41_OVERLAP_COMMIT_KV_PROJ.default is False
 
 
-def test_overlap_commit_kv_can_use_checks_exact_graph_bucket():
+def test_overlap_commit_kv_consume_and_discard_lifecycle():
     overlap = OverlappedCommitKvProj(
-        max_bs=8, stride=6, device=torch.device("cpu"), kv_injector=SimpleNamespace()
+        device=torch.device("cpu"), kv_injector=SimpleNamespace()
     )
-    overlap.kvs = [torch.zeros((48, 16)) for _ in range(3)]
-    overlap._captured_bs = {2, 4, 8}
-    capture_bs = [1, 2, 4, 8]
+    assert overlap.consume() is None
+    # Non-CUDA tensor refuses cleanly without altering state.
+    pool = SimpleNamespace(set_swa_key_buffer_radix_fused_norm_rope=object())
+    overlap._kv_injector = SimpleNamespace(
+        draft_model_runner=SimpleNamespace(token_to_kv_pool=pool),
+        draft_model=SimpleNamespace(),
+    )
+    assert overlap.start(torch.zeros((18, 32))) is False
+    assert overlap.consume() is None
 
-    assert overlap.can_use(1, capture_bs) is False  # bucket 1 was not captured
-    assert overlap.can_use(2, capture_bs) is True  # bucket 2 captured
-    assert overlap.can_use(3, capture_bs) is True  # pads to bucket 4 (captured)
-    assert overlap.can_use(5, capture_bs) is True  # pads to bucket 8 (captured)
-    assert overlap.can_use(9, capture_bs) is False  # exceeds max_bs=8
+    # Simulated pending projection: consume returns it once and clears pending.
+    fake_kvs = [torch.ones((18, 16)) for _ in range(3)]
+    overlap._pending_kvs = fake_kvs
+    got = overlap.consume()
+    assert got is fake_kvs
+    assert overlap.consume() is None
 
-    kvs_3 = overlap.kvs_for(3)
-    assert len(kvs_3) == 3
-    assert all(kv.shape == (18, 16) for kv in kvs_3)
+    # Discard drops unconsumed projection safely.
+    overlap._pending_kvs = fake_kvs
+    overlap.discard()
+    assert overlap.consume() is None
 
 
-def test_commit_hidden_uses_preprojected_kvs_when_graph_ran():
+def test_commit_hidden_consumes_preprojected_kvs_or_falls_back():
     called = {}
 
     class _FakeInjector:
@@ -57,20 +65,14 @@ def test_commit_hidden_uses_preprojected_kvs_when_graph_ran():
             called["eager"] = kwargs
 
     overlap = OverlappedCommitKvProj(
-        max_bs=8, stride=6, device=torch.device("cpu"), kv_injector=SimpleNamespace()
+        device=torch.device("cpu"), kv_injector=SimpleNamespace()
     )
-    overlap.kvs = [torch.ones((48, 16)) for _ in range(3)]
-    overlap._captured_bs = {4}
+    overlap._pending_kvs = [torch.ones((18, 16)) for _ in range(3)]
 
     executor = TargetVerifyExecutor.__new__(TargetVerifyExecutor)
     executor.verify_num_draft_tokens = 6
     executor.kv_injector = _FakeInjector()
     executor._overlap_commit_kv = overlap
-    executor.target_worker = SimpleNamespace(
-        model_runner=SimpleNamespace(
-            decode_cuda_graph_runner=SimpleNamespace(capture_bs=[2, 4, 8])
-        )
-    )
 
     bs = 3
     window = SimpleNamespace(
@@ -82,7 +84,7 @@ def test_commit_hidden_uses_preprojected_kvs_when_graph_ran():
     commit_lens = torch.full((bs,), 3, dtype=torch.int32)
     logits_out = SimpleNamespace(hidden_states=torch.zeros((bs * 6, 32)))
 
-    # Graph ran -> uses preprojected KVs (bucket 4 captured).
+    # Pending projection present -> consumes preprojected KVs.
     executor.commit_hidden(
         batch=batch,
         layout=None,
@@ -98,7 +100,7 @@ def test_commit_hidden_uses_preprojected_kvs_when_graph_ran():
     assert len(called["preprojected"]["kvs"]) == 3
     assert called["preprojected"]["kvs"][0].shape == (18, 16)
 
-    # Eager verify -> falls back to inject_target_hidden.
+    # Next call with no pending projection -> falls back to inject_target_hidden.
     called.clear()
     executor.commit_hidden(
         batch=batch,
@@ -112,3 +114,26 @@ def test_commit_hidden_uses_preprojected_kvs_when_graph_ran():
         can_run_cuda_graph=False,
     )
     assert "eager" in called and "preprojected" not in called
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_overlap_commit_kv_cuda_stream_roundtrip():
+    device = torch.device("cuda")
+    pool = SimpleNamespace(set_swa_key_buffer_radix_fused_norm_rope=object())
+
+    class _FakeDraft:
+        def project_commit_kv(self, *, main_hidden, pool):
+            del pool
+            return [main_hidden[:, :16] * 2.0, main_hidden[:, 16:32] + 1.0]
+
+    injector = SimpleNamespace(
+        draft_model_runner=SimpleNamespace(token_to_kv_pool=pool),
+        draft_model=_FakeDraft(),
+    )
+    overlap = OverlappedCommitKvProj(device=device, kv_injector=injector)
+    x = torch.randn((18, 32), device=device, dtype=torch.bfloat16)
+    assert overlap.start(x) is True
+    kvs = overlap.consume()
+    assert kvs is not None and len(kvs) == 2
+    assert torch.equal(kvs[0], x[:, :16] * 2.0)
+    assert torch.equal(kvs[1], x[:, 16:32] + 1.0)
