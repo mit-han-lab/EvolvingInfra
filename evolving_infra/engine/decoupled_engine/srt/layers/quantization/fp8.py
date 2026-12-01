@@ -1350,6 +1350,25 @@ class Fp8LinearMethod(LinearMethodBase):
                 input_scale=x[1],
                 bias=bias,
             )
+        elif (
+            mxfp8_view
+            and not isinstance(x, tuple)
+            and getattr(layer, "deepgemm_mxfp8_input", False)
+            and getattr(layer, "deepgemm_mxfp8_max_rows", 0) > 0
+            and getattr(layer, "weight_scale_inv_deepgemm", None) is not None
+            and not self.mxfp8_dense_backend.is_deep_gemm()
+            and x.dtype == torch.bfloat16
+            and x.is_contiguous()
+            and 0 < (x.numel() // x.shape[-1]) <= layer.deepgemm_mxfp8_max_rows
+        ):
+            return deepgemm_w8a8_mxfp8_linear_with_fallback(
+                x,
+                layer.weight,
+                layer.weight_scale_inv_deepgemm,
+                input_scale=None,
+                bias=bias,
+                weight_scale_swizzled=getattr(layer, "weight_scale_inv_swizzled", None),
+            )
         elif self.block_fp8_as_mxfp8 and isinstance(x, tuple):
             # A legacy (q, scale) block-fp8 pair keeps the block kernel.
             mxfp8_view = False

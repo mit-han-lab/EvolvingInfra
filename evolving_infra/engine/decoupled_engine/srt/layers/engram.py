@@ -1426,6 +1426,9 @@ class Engram(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("wkv", prefix),
         )
+        if envs.SGLANG_OPT_DSV41_DENSE_DEEPGEMM.get():
+            self.wkv.deepgemm_mxfp8_input = True
+            self.wkv.deepgemm_mxfp8_max_rows = 768
         self.q_weight = nn.Parameter(torch.ones(hc_mult, dim), requires_grad=False)
         self.k_weight = nn.Parameter(torch.ones(hc_mult, dim), requires_grad=False)
 

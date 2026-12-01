@@ -3155,15 +3155,18 @@ class Envs:
     # _stats_kernel skips reading draft_logits.
     SGLANG_OPT_DSV41_DSPARK_FUSED_DRAFT_LSE = EnvBool(False)
     # DSpark draft attention on Blackwell CUDA: fuse wq_a+wkv into one MXFP8 GEMM
-    # consuming mHC's pre-quantized DeepGEMM/swizzled activation, fuse q_norm+MXFP8
-    # quant for wq_b, and fuse inverse-RoPE+MXFP8 quant into DeepGEMM fp8_einsum
-    # wo_a -> DeepGEMM wo_b (strictly draft-only; target verify stays untouched).
+    # consuming mHC's pre-quantized DeepGEMM/swizzled activation and fuse q_norm+
+    # MXFP8 quant for wq_b (strictly draft-only; target verify stays untouched).
     SGLANG_OPT_DSV41_DSPARK_ATTN_MXFP8 = EnvBool(False)
-    # DSpark static verify on CUDA: fork draft project_commit_kv (main_proj +
-    # main_norm + CommitKvProj) onto a side stream inside the target-verify CUDA
-    # graph before target lm_head and join at graph end (same-step, no cross-step
-    # deferral, safe under attn_dp, hicache, and disaggregated P/D).
+    # DSpark verify on CUDA: fork draft project_commit_kv (main_proj + main_norm +
+    # CommitKvProj) onto a side stream right before accept_and_finalize so it hides
+    # behind memory-bound top-k + blockwise rejection without contending with target
+    # lm_head (same-step, no cross-step deferral, safe under attn_dp/HiCache/P-D).
     SGLANG_OPT_DSV41_OVERLAP_COMMIT_KV_PROJ = EnvBool(False)
+    # DeepSeek-V4.1 Blackwell decode/verify: run large BF16-input MXFP8 dense
+    # projections (Engram.wkv and DSpark main_proj) through DeepGEMM when
+    # num_tokens <= 768 instead of FlashInfer (prefill > 768 stays on FlashInfer).
+    SGLANG_OPT_DSV41_DENSE_DEEPGEMM = EnvBool(False)
     # DSpark decode: build the verify window and the draft anchor column in one
     # launch instead of two adds, assign_extend_cache_locs and a copy.
     SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE = EnvBool(False)

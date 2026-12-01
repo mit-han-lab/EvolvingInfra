@@ -2,16 +2,16 @@
 # SPDX-License-Identifier: MIT
 """Tests for opt-in DSparkAttention MXFP8/DeepGEMM fast path (SGLANG_OPT_DSV41_DSPARK_ATTN_MXFP8)."""
 
+from types import SimpleNamespace
+
 import pytest
 
 torch = pytest.importorskip("torch")
 pytest.importorskip("decoupled_engine")
-pytest.importorskip("triton")
 
 from decoupled_engine.srt.environ import envs  # noqa: E402
 from decoupled_engine.srt.models.deepseek_v4_dspark import (  # noqa: E402
     DSparkAttention,
-    apply_rotary_emb,
 )
 
 
@@ -33,46 +33,41 @@ def test_dspark_attention_accepts_flags_default_false():
     assert attn.accepts_deepgemm_mxfp8_input() is True
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
-def test_inv_rope_mxfp8_wo_a_quant_matches_reference_cuda():
-    from decoupled_engine.kernels.ops.attention.dsv4.dspark_inv_rope_mxfp8 import (
-        inv_rope_mxfp8_wo_a_quant,
+def test_extract_mxfp8_scale_u8_supports_native_and_block_fp8():
+    # Native 1x32 MXFP8: scales are already [N, K//32] uint8.
+    native_scale = torch.full((64, 4), 127, dtype=torch.uint8)
+    native_layer = SimpleNamespace(
+        weight=torch.empty((64, 128), dtype=torch.float8_e4m3fn),
+        weight_scale_inv=native_scale,
     )
+    native_method = SimpleNamespace(use_mxfp8=True, block_fp8_as_mxfp8=False)
+    out_native = DSparkAttention._extract_mxfp8_scale_u8(native_layer, native_method)
+    assert out_native is not None
+    assert out_native.shape == (64, 4)
+    assert out_native.dtype == torch.uint8
+    assert torch.equal(out_native, native_scale)
 
-    device = torch.device("cuda")
-    gen = torch.Generator(device=device).manual_seed(42)
-    t, h, g, head_dim = 17, 16, 4, 512
-    o = torch.randn((t, h, head_dim), dtype=torch.bfloat16, device=device, generator=gen)
-    angles = torch.randn((64, 32), dtype=torch.float32, device=device, generator=gen)
-    freqs_cis = torch.polar(torch.ones_like(angles), angles)
-    positions = torch.randint(0, 64, (t,), dtype=torch.int64, device=device, generator=gen)
-
-    o_fp8, o_s = inv_rope_mxfp8_wo_a_quant(o, freqs_cis, positions, g)
-    h_per_g = h // g
-    d = h_per_g * head_dim
-    assert o_fp8.shape == (t, g, d)
-    assert o_fp8.dtype == torch.float8_e4m3fn
-    assert o_s.shape == (t, g, d // 128)
-    assert o_s.dtype == torch.int32
-
-    # Reference: apply_rotary_emb inverse in BF16, then dequantize o_fp8 with o_s and compare.
-    ref = o.clone()
-    apply_rotary_emb(ref[..., -64:], freqs_cis[positions], inverse=True)
-    ref_g = ref.view(t, g, d).float()
-
-    # Unpack UE8M0 bytes from o_s [t, g, d // 128] -> [t, g, d // 32].
-    s_u32 = o_s.contiguous().to(torch.int64)
-    sf_bytes = torch.stack([(s_u32 >> (8 * i)) & 0xFF for i in range(4)], dim=-1).view(
-        t, g, d // 32
+    # Block [32, 32] ue8m0 FP8 (DeepSeek-V4.1-Flash): expands [N//32, K//32] -> [N, K//32].
+    block_scale = torch.tensor([[1.0, 2.0, 0.5, 4.0], [2.0, 1.0, 4.0, 0.5]], dtype=torch.float32)
+    block_layer = SimpleNamespace(
+        weight=torch.empty((64, 128), dtype=torch.float8_e4m3fn),
+        weight_scale_inv=block_scale,
+        block_fp8_mxfp8_ready=True,
     )
-    scales = torch.where(
-        sf_bytes == 0,
-        torch.zeros_like(sf_bytes, dtype=torch.float32),
-        torch.pow(2.0, (sf_bytes - 127).float()),
+    block_method = SimpleNamespace(
+        use_mxfp8=False,
+        block_fp8_as_mxfp8=True,
+        weight_block_size=[32, 32],
     )
-    dequant = o_fp8.float().view(t, g, d // 32, 32) * scales.unsqueeze(-1)
-    dequant = dequant.view(t, g, d)
-    cos_sim = torch.nn.functional.cosine_similarity(
-        ref_g.flatten(), dequant.flatten(), dim=0
-    ).item()
-    assert cos_sim > 0.998, f"cosine similarity too low: {cos_sim}"
+    out_block = DSparkAttention._extract_mxfp8_scale_u8(block_layer, block_method)
+    assert out_block is not None
+    assert out_block.shape == (64, 4)
+    assert out_block.dtype == torch.uint8
+    # Row 0..31 gets [127, 128, 126, 129]; row 32..63 gets [128, 127, 129, 126].
+    assert out_block[0].tolist() == [127, 128, 126, 129]
+    assert out_block[31].tolist() == [127, 128, 126, 129]
+    assert out_block[32].tolist() == [128, 127, 129, 126]
+
+    # Unsupported method returns None cleanly.
+    unsupported = SimpleNamespace(use_mxfp8=False, block_fp8_as_mxfp8=False)
+    assert DSparkAttention._extract_mxfp8_scale_u8(block_layer, unsupported) is None

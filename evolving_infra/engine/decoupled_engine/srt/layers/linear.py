@@ -268,6 +268,9 @@ class LinearBase(torch.nn.Module):
         # A model sets this before weights load to ask for the DeepGEMM-packed
         # MXFP8 input path; Fp8LinearMethod keeps it True only once prepared.
         self.deepgemm_mxfp8_input = False
+        # Optional row cap for routing BF16 inputs directly through DeepGEMM
+        # when deepgemm_mxfp8_input is prepared (0 disables BF16 routing).
+        self.deepgemm_mxfp8_max_rows = 0
         if quant_config is None:
             from decoupled_engine.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
