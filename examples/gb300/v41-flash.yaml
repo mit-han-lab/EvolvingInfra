@@ -152,6 +152,20 @@ roles:
       # detokenizer[dp_rank % N] on node 0 instead of funneling through a single Python MultiDetokenizerRouter
       # (which hit 105.5% CPU at EP24 and hard-saturated at 132.5% CPU with a 9s egress queue at EP32 on Putnam).
       SGLANG_DIRECT_DP_DETOKENIZER: 1
+      # SpecPilot DSpark & decode dense GEMM optimizations (all lossless under T=1.0, top_k=1024;
+      # measured -342 to -490 us/step matched-batch on GB300 1P1D EP4 with 0.00% acceptance drift):
+      # draft-only DeepGEMM MXFP8 lm_head, BF16 target-verify logits + tuned 2-pass BF16 radix top-k
+      # + BF16 draft step logits + fused draft LSE, fused draft wqkv_a + rmsnorm_mxfp8 wq_b,
+      # same-step project_commit_kv overlapped with accept_and_finalize, and DeepGEMM dense routing
+      # for Engram.wkv & DSpark main_proj at decode/verify batch sizes (M <= 768).
+      SGLANG_OPT_DSV41_DSPARK_MXFP8_LM_HEAD: 1
+      SGLANG_OPT_DSV41_BF16_VERIFY_LOGITS: 1
+      SGLANG_OPT_DSV41_FAST_TOPK_THRESHOLDS: 1
+      SGLANG_OPT_DSV41_DSPARK_STEP_LOGITS_BF16: 1
+      SGLANG_OPT_DSV41_DSPARK_FUSED_DRAFT_LSE: 1
+      SGLANG_OPT_DSV41_DSPARK_ATTN_MXFP8: 1
+      SGLANG_OPT_DSV41_OVERLAP_COMMIT_KV_PROJ: 1
+      SGLANG_OPT_DSV41_DENSE_DEEPGEMM: 1
 router_args:
   - --pd-late-decode=off                   # late decode choice needs single-engine workers (no DP attention)
   # P placement: the preset's cost function, one candidate per (worker, DP rank), each rank with its own

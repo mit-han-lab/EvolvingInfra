@@ -33,6 +33,10 @@ roles:
       # Its first host keeps the DP controller and the detokenizers (the launcher adds one per host,
       # 6); its own tokenizer workers only answer health checks.
       - --tokenizer-worker-num=2
+    engine_env:
+      # Keep MegaMoE active-slot storage packed per rank for both target and draft MoE under
+      # node-scoped EP24 active dispatch (no weights moved on rebalance).
+      SGLANG_OPT_DEEPGEMM_MEGA_MOE_ACTIVE_SLOTS: 1
     # Every request's prompt arrives, and every decode step's output leaves, through a tokenizer
     # worker: ~90 ms of CPU per real-trace request (0.32 us per prompt token + 0.21 ms per streamed
     # step). On the decode worker's first host they shared the CPU (and ~80 GB of memory) with the
