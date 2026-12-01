@@ -3135,6 +3135,10 @@ class Envs:
     # the measured shapes where DeepGEMM's MXFP8 GEMM is faster (deepseek_v4.wq_b_deepgemm_rows),
     # the q-norm writes DeepGEMM-packed scales and wq_b runs on DeepGEMM, as DeepInfer's does.
     SGLANG_OPT_DSV41_WQ_B_DEEPGEMM = EnvBool(False)
+    # DSpark draft on Blackwell CUDA: project draft hidden states through an MXFP8
+    # DeepGEMM copy of the shared target lm_head (strictly draft-only; target verify
+    # keeps the exact BF16 head, so outputs remain lossless under greedy & sampling).
+    SGLANG_OPT_DSV41_DSPARK_MXFP8_LM_HEAD = EnvBool(False)
     # DSpark decode: build the verify window and the draft anchor column in one
     # launch instead of two adds, assign_extend_cache_locs and a copy.
     SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE = EnvBool(False)

@@ -63,6 +63,7 @@ from decoupled_engine.srt.models.dspark import (
     DSparkConfidenceHead,
     VocabShard,
     gather_and_crop_vocab,
+    prepare_dspark_mxfp8_lm_head,
     project_through_lm_head,
 )
 from decoupled_engine.srt.runtime_context import (
@@ -870,6 +871,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         if not self.uses_own_vocab_modules:
             self.embed_tokens = embed_tokens
             self.lm_head = lm_head
+        prepare_dspark_mxfp8_lm_head(self.lm_head)
         self.markov_head.configure_tp_shard(lm_head=self.lm_head)
 
     def project_target_hidden(self, main_hidden: torch.Tensor) -> torch.Tensor:

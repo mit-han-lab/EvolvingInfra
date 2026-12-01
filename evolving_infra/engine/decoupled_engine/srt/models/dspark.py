@@ -125,6 +125,90 @@ def gather_and_crop_vocab(
     return full_logits[..., : int(lm_head.org_vocab_size)]
 
 
+def _can_use_mxfp8_draft_lm_head(weight: torch.Tensor) -> bool:
+    if not envs.SGLANG_OPT_DSV41_DSPARK_MXFP8_LM_HEAD.get():
+        return False
+    if (
+        not weight.is_cuda
+        or torch.version.cuda is None
+        or weight.dtype != torch.bfloat16
+        or weight.ndim != 2
+        or weight.shape[0] % 64 != 0
+        or weight.shape[1] % 128 != 0
+    ):
+        return False
+    from decoupled_engine.srt.layers import deep_gemm_wrapper
+    from decoupled_engine.srt.runtime_context import get_platform
+
+    return (
+        get_platform().is_blackwell
+        and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+        and deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+    )
+
+
+def prepare_dspark_mxfp8_lm_head(lm_head: Optional[nn.Module]) -> bool:
+    """Pre-quantize the shared BF16 lm_head weight into a draft-only DeepGEMM
+    MXFP8 cache before KV-cache sizing and CUDA-graph capture."""
+    if lm_head is None or not hasattr(lm_head, "weight"):
+        return False
+    weight = lm_head.weight
+    if not _can_use_mxfp8_draft_lm_head(weight):
+        return False
+    cache = getattr(lm_head, "_dspark_mxfp8_lm_head_cache", None)
+    key = (tuple(weight.shape), weight.data_ptr())
+    if cache is not None and cache[0] == key:
+        return True
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "DSpark MXFP8 lm_head cache must be prepared before CUDA graph capture."
+        )
+    from decoupled_engine.kernels.ops.quantization.fp8_kernel import (
+        sglang_per_token_group_quant_fp8,
+    )
+
+    w_q, w_s = sglang_per_token_group_quant_fp8(
+        weight.detach().contiguous(),
+        32,
+        column_major_scales=True,
+        scale_tma_aligned=True,
+        scale_ue8m0=True,
+    )
+    lm_head._dspark_mxfp8_lm_head_cache = (key, w_q, w_s)
+    if get_parallel().tp_rank == 0:
+        logger.info(
+            "DSpark draft MXFP8 lm_head cache prepared: shape=%s (%.1f MB).",
+            tuple(weight.shape),
+            (w_q.nbytes + w_s.nbytes) / (1 << 20),
+        )
+    return True
+
+
+def _mxfp8_lm_head_matmul_deepgemm(
+    hidden: torch.Tensor, lm_head: nn.Module
+) -> torch.Tensor:
+    """Draft-only logits = hidden @ weight.T via DeepGEMM MXFP8 (UE8M0, block 32)."""
+    prepare_dspark_mxfp8_lm_head(lm_head)
+    _, w_q, w_s = lm_head._dspark_mxfp8_lm_head_cache
+    from decoupled_engine.kernels.ops.gemm.fp8_kernel import w8a8_mxfp8_matmul_deepgemm
+    from decoupled_engine.kernels.ops.quantization.fp8_kernel import (
+        sglang_per_token_group_quant_fp8,
+    )
+
+    hidden_2d = hidden.reshape(-1, hidden.shape[-1]).contiguous()
+    x_q, x_s = sglang_per_token_group_quant_fp8(
+        hidden_2d,
+        32,
+        column_major_scales=True,
+        scale_tma_aligned=True,
+        scale_ue8m0=True,
+    )
+    out = w8a8_mxfp8_matmul_deepgemm(
+        x_q, w_q, x_s, w_s, output_dtype=hidden.dtype
+    )
+    return out.view(*hidden.shape[:-1], w_q.shape[0])
+
+
 def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:
     """Project draft hidden states through the target head; a quantized head
     stores `weight` packed, so it needs its own kernel instead of a matmul."""
@@ -132,6 +216,12 @@ def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.T
     if should_apply_lm_head_quant_method(lm_head, quant_method):
         return quant_method.apply(lm_head, hidden, None)
     weight = lm_head.weight
+    if (
+        hidden.shape[0] > 0
+        and hidden.dtype == torch.bfloat16
+        and _can_use_mxfp8_draft_lm_head(weight)
+    ):
+        return _mxfp8_lm_head_matmul_deepgemm(hidden, lm_head)
     if (
         _DSPARK_FP8_LM_HEAD
         and weight.is_floating_point()
