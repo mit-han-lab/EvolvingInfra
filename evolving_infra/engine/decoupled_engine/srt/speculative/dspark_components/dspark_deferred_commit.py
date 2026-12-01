@@ -345,12 +345,12 @@ class OverlappedCommitKvProj:
         if kvs is None:
             return None
         self._pending_kvs = None
-        cur_stream = torch.cuda.current_stream()
         if self._proj_done is not None:
+            cur_stream = torch.cuda.current_stream()
             cur_stream.wait_event(self._proj_done)
-        for kv in kvs:
-            if kv.is_cuda:
-                kv.record_stream(cur_stream)
+            for kv in kvs:
+                if kv.is_cuda:
+                    kv.record_stream(cur_stream)
         return kvs
 
     def discard(self) -> None:
