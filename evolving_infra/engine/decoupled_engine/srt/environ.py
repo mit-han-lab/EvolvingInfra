@@ -3154,6 +3154,11 @@ class Envs:
     # MarkovSampleStep (unsharded vocab) and pass it to BlockwiseRejection so
     # _stats_kernel skips reading draft_logits.
     SGLANG_OPT_DSV41_DSPARK_FUSED_DRAFT_LSE = EnvBool(False)
+    # DSpark draft attention on Blackwell CUDA: fuse wq_a+wkv into one MXFP8 GEMM
+    # consuming mHC's pre-quantized DeepGEMM/swizzled activation, fuse q_norm+MXFP8
+    # quant for wq_b, and fuse inverse-RoPE+MXFP8 quant into DeepGEMM fp8_einsum
+    # wo_a -> DeepGEMM wo_b (strictly draft-only; target verify stays untouched).
+    SGLANG_OPT_DSV41_DSPARK_ATTN_MXFP8 = EnvBool(False)
     # DSpark decode: build the verify window and the draft anchor column in one
     # launch instead of two adds, assign_extend_cache_locs and a copy.
     SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE = EnvBool(False)

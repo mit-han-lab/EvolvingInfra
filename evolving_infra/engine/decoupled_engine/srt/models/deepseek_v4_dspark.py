@@ -32,6 +32,12 @@ from decoupled_engine.srt.layers.layernorm import RMSNorm
 from decoupled_engine.srt.layers.logits_processor import LogitsProcessorOutput
 from decoupled_engine.srt.layers.moe.utils import get_num_fused_shared_experts
 from decoupled_engine.srt.layers.quantization.base_config import QuantizationConfig
+from decoupled_engine.srt.layers.quantization.fp8_utils import (
+    Mxfp8DenseGemmBackend,
+    deepgemm_w8a8_mxfp8_linear_with_fallback,
+    pack_mxfp8_weight_scale_for_deepgemm,
+)
+from decoupled_engine.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
 from decoupled_engine.srt.layers.radix_attention import RadixAttention
 from decoupled_engine.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -53,9 +59,11 @@ from decoupled_engine.srt.models.deepseek_v4 import (
     MqaAttentionBase,
     _apply_wo_a_bf16_matmul,
     _dequant_fp8_wo_a_streaming,
+    _fp8_wo_a_einsum,
     _is_cuda,
     hc_head_torch,
     make_hc_head_params,
+    wq_b_deepgemm_rows,
 )
 from decoupled_engine.srt.models.deepseek_v4_platform_stage import NonCudaDSparkMixin
 from decoupled_engine.srt.models.dspark import (
@@ -144,12 +152,183 @@ class DSparkAttention(MqaAttentionBase):
         self._use_fast_kernel = envs.SGLANG_DSPARK_FAST_KERNEL.get()
         self.alt_streams = alt_streams
         self._multi_stream_bs_limit = 128 if get_platform().is_blackwell else 64
+        self._opt_attn_mxfp8 = bool(
+            envs.SGLANG_OPT_DSV41_DSPARK_ATTN_MXFP8.get()
+            and _is_cuda
+            and self.is_dsv41
+            and get_platform().is_blackwell
+        )
+        self._fused_wqkv_weight: Optional[torch.Tensor] = None
+        self._fused_wqkv_scale_deepgemm: Optional[torch.Tensor] = None
+        self._fused_wqkv_scale_swizzled: Optional[torch.Tensor] = None
+        self._fp8_wo_a: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+        if self._opt_attn_mxfp8:
+            self.wq_b.deepgemm_mxfp8_input = True
+            self.wo_b.deepgemm_mxfp8_input = (
+                self.n_local_groups * self.o_lora_rank == self.wo_b.weight.shape[-1]
+            )
         if _is_npu:
             self.register_buffer(
                 "_q_post_norm_weight",
                 torch.ones(self.head_dim),
                 persistent=False,
             )
+
+    def setup_mxfp8_fast_path(self) -> None:
+        """Build fused wqkv_a MXFP8 weights/scales and quantized wo_a after weight processing."""
+        if not self._opt_attn_mxfp8:
+            return
+        from decoupled_engine.srt.layers import deep_gemm_wrapper
+
+        if not (
+            deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+            and deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+        ):
+            return
+
+        wq_method = getattr(self.wq_a, "quant_method", None)
+        wkv_method = getattr(self.wkv, "quant_method", None)
+        wq_backend = getattr(wq_method, "mxfp8_dense_backend", None)
+        wkv_backend = getattr(wkv_method, "mxfp8_dense_backend", None)
+        if (
+            getattr(wq_method, "use_mxfp8", False)
+            and getattr(wkv_method, "use_mxfp8", False)
+            and wq_backend in (
+                Mxfp8DenseGemmBackend.FLASHINFER_CUTEDSL,
+                Mxfp8DenseGemmBackend.FLASHINFER_CUTLASS,
+            )
+            and wkv_backend == wq_backend
+            and self.wq_a.weight.is_cuda
+            and self.wkv.weight.is_cuda
+        ):
+            w_cat = torch.cat(
+                [self.wq_a.weight.data, self.wkv.weight.data], dim=0
+            ).contiguous()
+            n, k = w_cat.shape
+            if n % 64 == 0 and k % 128 == 0:
+                from flashinfer import block_scale_interleave
+
+                s_cat = torch.cat(
+                    [
+                        self.wq_a.weight_scale_inv.data.view(torch.uint8).reshape(
+                            self.wq_a.weight.shape[0], k // 32
+                        ),
+                        self.wkv.weight_scale_inv.data.view(torch.uint8).reshape(
+                            self.wkv.weight.shape[0], k // 32
+                        ),
+                    ],
+                    dim=0,
+                ).contiguous()
+                self._fused_wqkv_weight = w_cat
+                self._fused_wqkv_scale_deepgemm = pack_mxfp8_weight_scale_for_deepgemm(
+                    s_cat, n, k
+                )
+                self._fused_wqkv_scale_swizzled = block_scale_interleave(
+                    s_cat
+                ).contiguous()
+
+        if (
+            self.wo_b.deepgemm_mxfp8_input
+            and self.head_dim == 512
+            and self.rope_head_dim == 64
+            and self.n_local_heads % self.n_local_groups == 0
+            and self.wo_a.weight.is_cuda
+            and self.wo_a.weight.dtype == torch.bfloat16
+        ):
+            from decoupled_engine.srt.layers.attention.deepseek_v4_mega_backend import (
+                quantize_wo_a,
+            )
+
+            wo_a = self.wo_a.weight.data.view(
+                self.n_local_groups, self.o_lora_rank, -1
+            )
+            self._fp8_wo_a = quantize_wo_a(wo_a)
+
+        if self.layer_id == 0 and (
+            self._fused_wqkv_weight is not None or self._fp8_wo_a is not None
+        ):
+            logger.info(
+                "DSparkAttention MXFP8 fast path enabled (fused_wqkv=%s, wq_b_dg=%s, fp8_wo_a=%s).",
+                self._fused_wqkv_weight is not None,
+                bool(getattr(self.wq_b, "deepgemm_mxfp8_input", False)),
+                self._fp8_wo_a is not None,
+            )
+
+    def _compute_fused_qkv_a(
+        self, hidden_states: torch.Tensor, x_quant
+    ) -> torch.Tensor:
+        if (
+            isinstance(x_quant, tuple)
+            and not isinstance(x_quant, Mxfp8SwizzledInput)
+            and len(x_quant) == 2
+            and x_quant[1].dtype == torch.int32
+            and self._fused_wqkv_scale_deepgemm is not None
+        ):
+            return deepgemm_w8a8_mxfp8_linear_with_fallback(
+                x_quant[0],
+                self._fused_wqkv_weight,
+                self._fused_wqkv_scale_deepgemm,
+                input_scale=x_quant[1],
+            )
+        if isinstance(x_quant, Mxfp8SwizzledInput):
+            return self.wq_a.quant_method.w8a8_mxfp8_linear(
+                input=x_quant[0],
+                weight=self._fused_wqkv_weight,
+                weight_scale=self._fused_wqkv_scale_swizzled,
+                input_scale=x_quant[1],
+            )
+        return self.wq_a.quant_method.w8a8_mxfp8_linear(
+            input=hidden_states,
+            weight=self._fused_wqkv_weight,
+            weight_scale=self._fused_wqkv_scale_swizzled,
+            input_scale=None,
+        )
+
+    def _normalize_q_lora(self, q: torch.Tensor):
+        method = getattr(self.wq_b, "quant_method", None)
+        if (
+            self._opt_attn_mxfp8
+            and q.is_cuda
+            and q.dtype == self.q_norm.weight.dtype == torch.bfloat16
+            and q.ndim == 2
+            and q.shape[0] > 0
+            and q.shape[1] == 1280
+            and q.stride(1) == 1
+            and getattr(method, "mxfp8_dense_backend", None)
+            == Mxfp8DenseGemmBackend.FLASHINFER_CUTEDSL
+            and (
+                getattr(method, "use_mxfp8", False)
+                or getattr(self.wq_b, "block_fp8_mxfp8_ready", False)
+            )
+        ):
+            from decoupled_engine.srt.batch_invariant_ops import (
+                is_batch_invariant_mode_enabled,
+            )
+            from decoupled_engine.srt.runtime_context import get_exec
+
+            if not (
+                is_batch_invariant_mode_enabled()
+                or get_exec().deterministic.enable_deterministic_inference
+            ):
+                from decoupled_engine.kernels.ops.layernorm.rmsnorm_mxfp8 import (
+                    rmsnorm_mxfp8,
+                )
+
+                if self.wq_b.deepgemm_mxfp8_input and wq_b_deepgemm_rows(
+                    q.shape[0], self.wq_b.weight.shape[0]
+                ):
+                    _, quant, scale = rmsnorm_mxfp8(
+                        q,
+                        self.q_norm.weight,
+                        self.q_norm.variance_epsilon,
+                        deepgemm_scales=True,
+                    )
+                    return (quant, scale)
+                _, quant, scale = rmsnorm_mxfp8(
+                    q, self.q_norm.weight, self.q_norm.variance_epsilon
+                )
+                return Mxfp8SwizzledInput(quant, scale)
+        return self.q_norm(q)
 
     def kv_proj_only(self, x: torch.Tensor) -> torch.Tensor:
         kv, _ = self.wkv(x)
@@ -188,14 +367,13 @@ class DSparkAttention(MqaAttentionBase):
             positions=positions,
         )
 
-    def _compute_q(
+    def _compute_q_from_lora(
         self,
-        x: torch.Tensor,
+        q_raw: torch.Tensor,
         positions: torch.Tensor,
         q_out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        q, _ = self.wq_a(x)
-        q = self.q_norm(q)
+        q = self._normalize_q_lora(q_raw)
         q, _ = self.wq_b(q)
         q = q.view(-1, self.n_local_heads, self.head_dim)
         if not self.q_head_norm:
@@ -258,12 +436,22 @@ class DSparkAttention(MqaAttentionBase):
                 return q_out
             return q
 
+    def _compute_q(
+        self,
+        x: torch.Tensor,
+        positions: torch.Tensor,
+        q_out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        q, _ = self.wq_a(x)
+        return self._compute_q_from_lora(q, positions, q_out=q_out)
+
     def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         *,
+        x_quant=None,
         defer_all_reduce: bool = False,
     ) -> torch.Tensor:
         # Idle ranks have no draft KV rows or attention metadata, but still
@@ -301,7 +489,35 @@ class DSparkAttention(MqaAttentionBase):
             )
             q_out = q_padded[:, : self.n_local_heads, :]
 
-        if enable_multi_stream:
+        if self._fused_wqkv_weight is not None:
+            qkv_a = self._compute_fused_qkv_a(hidden_states, x_quant)
+            q_raw = qkv_a[..., : self.q_lora_rank]
+            kv = qkv_a[..., self.q_lora_rank :]
+            if enable_multi_stream:
+                current_stream = torch.cuda.current_stream()
+                stream_kv = self.alt_streams[0]
+                stream_kv.wait_stream(current_stream)
+                qkv_a.record_stream(stream_kv)
+                with torch.cuda.stream(stream_kv):
+                    self._store_block_kv(
+                        kv=kv,
+                        positions=positions,
+                        forward_batch=forward_batch,
+                        attn_backend=attn_backend,
+                        pool=pool,
+                    )
+                q = self._compute_q_from_lora(q_raw, positions, q_out=q_out)
+                current_stream.wait_stream(stream_kv)
+            else:
+                self._store_block_kv(
+                    kv=kv,
+                    positions=positions,
+                    forward_batch=forward_batch,
+                    attn_backend=attn_backend,
+                    pool=pool,
+                )
+                q = self._compute_q_from_lora(q_raw, positions, q_out=q_out)
+        elif enable_multi_stream:
             current_stream = torch.cuda.current_stream()
             stream_kv = self.alt_streams[0]
             stream_kv.wait_stream(current_stream)
@@ -344,6 +560,39 @@ class DSparkAttention(MqaAttentionBase):
 
         if o.shape[1] != self.n_local_heads:
             o = o[:, : self.n_local_heads, :]
+
+        if (
+            self._fp8_wo_a is not None
+            and self._use_fast_kernel
+            and o.is_cuda
+            and o.dtype == torch.bfloat16
+            and o.stride(2) == 1
+            and mhc.fused_mxfp8_rows(o.shape[0])
+        ):
+            from decoupled_engine.kernels.ops.attention.dsv4.dspark_inv_rope_mxfp8 import (
+                inv_rope_mxfp8_wo_a_quant,
+            )
+
+            rows = o.shape[0]
+            o_fp8, o_s = inv_rope_mxfp8_wo_a_quant(
+                o, self.freqs_cis, positions, self.n_local_groups
+            )
+            y, y_sf = mhc.empty_deepgemm_mxfp8_pair(
+                rows, self.n_local_groups * self.o_lora_rank, o.device
+            )
+            _fp8_wo_a_einsum(
+                o_fp8,
+                o_s,
+                *self._fp8_wo_a,
+                recipe=(1, 1, 32),
+                out=(y.view(rows, self.n_local_groups, self.o_lora_rank), y_sf),
+            )
+            out, _ = self.wo_b((y, y_sf), skip_all_reduce=defer_all_reduce)
+            return (
+                mhc.AttnOutput(out)
+                if _is_cuda and defer_all_reduce and self.attn_tp_size > 1
+                else out
+            )
 
         if self._use_fast_kernel:
             fused_rope_inplace(
@@ -394,15 +643,11 @@ class DSparkAttention(MqaAttentionBase):
             else out
         )
 
-    @staticmethod
-    def accepts_mxfp8_swizzled_input():
-        return False
+    def accepts_mxfp8_swizzled_input(self) -> bool:
+        return self._fused_wqkv_scale_swizzled is not None
 
-    @staticmethod
-    def accepts_deepgemm_mxfp8_input():
-        # A fused mHC seam (SGLANG_OPT_DSV41_DSPARK_MHC_FUSIONS) hands the draft's
-        # attention a bf16 input; its projections quantize it themselves.
-        return False
+    def accepts_deepgemm_mxfp8_input(self) -> bool:
+        return self._fused_wqkv_scale_deepgemm is not None
 
 
 def _resolve_dspark_pool() -> DeepSeekV4TokenToKVPool:
@@ -684,7 +929,11 @@ class DSparkV4CudaStage(DSparkV4StageMixin, DeepseekV4CudaDecoderLayer):
         self, hidden_states, positions, forward_batch, quantized
     ):
         return self.self_attn(
-            positions, hidden_states, forward_batch, defer_all_reduce=True
+            positions,
+            hidden_states,
+            forward_batch,
+            x_quant=quantized,
+            defer_all_reduce=True,
         )
 
     def forward(self, positions, hidden_states, forward_batch):
@@ -716,9 +965,11 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
     # embedding/head weights. The native CUDA path keeps the original DSpark
     # behavior and shares the target model's vocabulary modules.
     uses_own_vocab_modules = _is_npu
-    precompile_kernels_after_loading = (
-        DeepseekV4ForCausalLM.precompile_kernels_after_loading
-    )
+    def precompile_kernels_after_loading(self) -> None:
+        DeepseekV4ForCausalLM.precompile_kernels_after_loading(self)
+        for stage in self.stages:
+            if isinstance(stage.self_attn, DSparkAttention):
+                stage.self_attn.setup_mxfp8_fast_path()
 
     @classmethod
     def shared_experts_fusion_disable_reason(
