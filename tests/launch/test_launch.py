@@ -345,6 +345,8 @@ def test_v41_6p6d_config_is_a_static_dp4_split(stack):
     assert "SGLANG_PEER_PULL_ALLOC_AT_ISSUE" not in decode_env
     assert decode_env["SGLANG_DP_SYNC_AHEAD"] == "1"
     assert "SGLANG_DP_SYNC_AHEAD" not in prefill_env
+    assert decode_env["SGLANG_DP_SYNC_AHEAD_TRANSPORT"] == "star"
+    assert "SGLANG_DP_SYNC_AHEAD_TRANSPORT" not in prefill_env
     assert decode_env["SGLANG_SYMMETRIC_IMPORT_HEADROOM_TOKENS"] == "1048576"
     assert decode_env["SGLANG_SYMMETRIC_IMPORT_HEADROOM_SWA_TOKENS"] == "32768"
     assert decode_env["SGLANG_SYMMETRIC_IMPORT_ADMITS_PER_PASS"] == "1"

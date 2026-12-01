@@ -982,10 +982,15 @@ class Envs:
     SGLANG_SCHEDULER_MAX_RECV_PER_POLL = EnvInt(-1)
     SGLANG_SCHEDULER_SKIP_ALL_GATHER = EnvBool(False)
     # DP attention with the overlap scheduler: a decode pass's MLP-sync rows are
-    # gathered one pass ahead (an asynchronous gloo all-gather started when the
+    # gathered one pass ahead (an asynchronous collective started when the
     # previous pass is formed), so no rank's launch waits for another rank's
     # host work (scheduler_components/dp_sync_ahead.py).
     SGLANG_DP_SYNC_AHEAD = EnvBool(False)
+    # Transport for SGLANG_DP_SYNC_AHEAD: "gloo" (default, PyTorch Gloo
+    # all_gather_into_tensor ring) or "star" (O(1) 2-hop TCP_NODELAY star via a
+    # standalone hub process on rank 0's host; avoids Gloo's O(N) ring hops at
+    # EP28-36+).
+    SGLANG_DP_SYNC_AHEAD_TRANSPORT = EnvStr("gloo")
     SGLANG_SCHEDULER_DECREASE_PREFILL_IDLE = EnvBool(False)
     SGLANG_KILLPG_ON_SCHEDULER_EXCEPTION = EnvBool(False)
     SGLANG_REQ_WAITING_TIMEOUT = EnvFloat(-1)  # in seconds

@@ -107,6 +107,9 @@ roles:
       # Each decode pass's DP-attention sync rows are gathered one pass ahead, so no rank's launch waits for
       # another rank's import or finish work (scheduler_components/dp_sync_ahead.py).
       SGLANG_DP_SYNC_AHEAD: 1
+      # O(1) 2-hop TCP_NODELAY star transport for SGLANG_DP_SYNC_AHEAD (avoids Gloo AllgatherRing's O(N) hops
+      # that stall EP28-36 decode workers by 3.5-5.5 ms/step).
+      SGLANG_DP_SYNC_AHEAD_TRANSPORT: star
       # Free pages kept ahead of the imports (~2% of a rank's FULL and SWA pools), evicted in passes without
       # import work, so an import's own pass seldom evicts (symmetric/import_queue.py, top_up_headroom).
       SGLANG_SYMMETRIC_IMPORT_HEADROOM_TOKENS: 1048576

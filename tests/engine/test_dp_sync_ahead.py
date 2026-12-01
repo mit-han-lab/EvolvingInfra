@@ -254,3 +254,118 @@ def test_rows_gathered_ahead_arrive_in_rank_order():
         )
         assert sorted(os.listdir(tmp)).count("ok0") == 1
         assert all(os.path.exists(os.path.join(tmp, f"ok{r}")) for r in range(world_size))
+
+
+def _tcp_star_rank(rank, world_size, store_path, out_dir, iters, sleep_rank1):
+    from decoupled_engine.srt.managers.scheduler_components.dp_sync_ahead import DPSyncAhead
+
+    torch.distributed.init_process_group(
+        "gloo", init_method=f"file://{store_path}", rank=rank, world_size=world_size
+    )
+    group = torch.distributed.new_group(ranks=list(range(world_size)), backend="gloo")
+    ahead = DPSyncAhead.over_tcp_star(group, advertise_host="127.0.0.1")
+    seen = []
+    try:
+        for p in range(iters):
+            bound = 100 * p + rank
+            ahead.send(torch.tensor(_row(bound), dtype=torch.int64), bound)
+            if sleep_rank1 and rank == 1 and p < 3:
+                time.sleep(0.03)
+            rows, got = ahead.take()
+            assert got == bound
+            assert rows.shape == (world_size, 1, WIDTH)
+            assert rows[:, 0, 0].tolist() == [100 * p + k for k in range(world_size)], rows
+            if p < 2:
+                seen.append(rows)
+        # Verify returned buffers are independent across steps (not overwritten in place).
+        if len(seen) == 2:
+            assert seen[0][:, 0, 0].tolist() == [k for k in range(world_size)]
+            assert seen[1][:, 0, 0].tolist() == [100 + k for k in range(world_size)]
+    finally:
+        ahead.close()
+        torch.distributed.destroy_process_group()
+    with open(os.path.join(out_dir, f"ok{rank}"), "w") as f:
+        f.write("ok")
+
+
+def test_tcp_star_rows_arrive_in_rank_order_with_slow_rank():
+    import torch.multiprocessing as mp
+
+    world_size = 4
+    with tempfile.TemporaryDirectory() as tmp:
+        mp.spawn(
+            _tcp_star_rank,
+            args=(world_size, os.path.join(tmp, "store"), tmp, 10, True),
+            nprocs=world_size,
+            join=True,
+        )
+        assert all(os.path.exists(os.path.join(tmp, f"ok{r}")) for r in range(world_size))
+
+
+def test_tcp_star_many_ranks_roundtrip():
+    import torch.multiprocessing as mp
+
+    world_size = 12
+    with tempfile.TemporaryDirectory() as tmp:
+        mp.spawn(
+            _tcp_star_rank,
+            args=(world_size, os.path.join(tmp, "store"), tmp, 40, False),
+            nprocs=world_size,
+            join=True,
+        )
+        assert all(os.path.exists(os.path.join(tmp, f"ok{r}")) for r in range(world_size))
+
+
+def test_tcp_star_host_resolution():
+    from decoupled_engine.srt.managers.scheduler_components.dp_sync_ahead import (
+        _parse_host_from_addr,
+        _resolve_star_advertise_host,
+    )
+
+    assert _parse_host_from_addr("10.67.26.243:6233") == "10.67.26.243"
+    assert _parse_host_from_addr("[::1]:6233") == "::1"
+    assert _parse_host_from_addr("nvl72d079-T05:6233") == "nvl72d079-T05"
+    assert _parse_host_from_addr("0.0.0.0:6233") is None
+    assert _parse_host_from_addr(None) is None
+
+    s1 = types.SimpleNamespace(server_args=types.SimpleNamespace(dist_init_addr="7.247.36.196:30233", nnodes=8))
+    assert _resolve_star_advertise_host(s1) == "7.247.36.196"
+    s2 = types.SimpleNamespace(server_args=types.SimpleNamespace(dist_init_addr=None, nnodes=1))
+    assert _resolve_star_advertise_host(s2) == "127.0.0.1"
+
+
+def test_for_loop_rejects_unknown_sync_ahead_transport(monkeypatch):
+    from decoupled_engine.srt.managers.scheduler_components import dp_sync_ahead as mod
+
+    monkeypatch.setenv("SGLANG_DP_SYNC_AHEAD", "1")
+    monkeypatch.setenv("SGLANG_DP_SYNC_AHEAD_TRANSPORT", "bogus")
+
+    parallel = types.SimpleNamespace(
+        num_dp_ranks=4,
+        attn_tp_size=1,
+        attn_cp_size=1,
+        tp_group=types.SimpleNamespace(cpu_group=None),
+    )
+    schedule = types.SimpleNamespace(disable_overlap_schedule=False)
+    monkeypatch.setattr(
+        "decoupled_engine.srt.runtime_context.get_parallel", lambda: parallel
+    )
+    monkeypatch.setattr(
+        "decoupled_engine.srt.runtime_context.get_schedule", lambda: schedule
+    )
+    monkeypatch.setattr(
+        "decoupled_engine.srt.layers.dp_attention.world_dp_gather_enabled", lambda: False
+    )
+    monkeypatch.setattr(
+        "decoupled_engine.srt.layers.moe.utils.is_tbo_enabled", lambda: False
+    )
+    monkeypatch.setattr(
+        "decoupled_engine.srt.managers.scheduler_components.dp_attn.should_skip_scheduler_all_gather",
+        lambda n: False,
+    )
+    sched = types.SimpleNamespace(
+        require_mlp_sync=True,
+        dp_attn_adapter=types.SimpleNamespace(offload_tags=set()),
+    )
+    with pytest.raises(ValueError, match="Unknown SGLANG_DP_SYNC_AHEAD_TRANSPORT"):
+        mod.DPSyncAhead.for_loop(sched)
