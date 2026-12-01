@@ -20,11 +20,17 @@ def test_dspark_attn_mxfp8_flag_default_off():
 
 
 def test_dspark_attention_accepts_flags_default_false():
+    assert DSparkAttention.accepts_mxfp8_swizzled_input() is False
+    assert DSparkAttention.accepts_deepgemm_mxfp8_input() is False
     attn = DSparkAttention.__new__(DSparkAttention)
     attn._fused_wqkv_scale_swizzled = None
     attn._fused_wqkv_scale_deepgemm = None
     assert attn.accepts_mxfp8_swizzled_input() is False
     assert attn.accepts_deepgemm_mxfp8_input() is False
+    attn._fused_wqkv_scale_swizzled = object()
+    attn._fused_wqkv_scale_deepgemm = object()
+    assert attn.accepts_mxfp8_swizzled_input() is True
+    assert attn.accepts_deepgemm_mxfp8_input() is True
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")

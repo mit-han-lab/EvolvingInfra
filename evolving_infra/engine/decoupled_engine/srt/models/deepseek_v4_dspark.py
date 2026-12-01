@@ -643,11 +643,17 @@ class DSparkAttention(MqaAttentionBase):
             else out
         )
 
-    def accepts_mxfp8_swizzled_input(self) -> bool:
-        return self._fused_wqkv_scale_swizzled is not None
+    def accepts_mxfp8_swizzled_input(self=None) -> bool:
+        return (
+            self is not None
+            and getattr(self, "_fused_wqkv_scale_swizzled", None) is not None
+        )
 
-    def accepts_deepgemm_mxfp8_input(self) -> bool:
-        return self._fused_wqkv_scale_deepgemm is not None
+    def accepts_deepgemm_mxfp8_input(self=None) -> bool:
+        return (
+            self is not None
+            and getattr(self, "_fused_wqkv_scale_deepgemm", None) is not None
+        )
 
 
 def _resolve_dspark_pool() -> DeepSeekV4TokenToKVPool:
