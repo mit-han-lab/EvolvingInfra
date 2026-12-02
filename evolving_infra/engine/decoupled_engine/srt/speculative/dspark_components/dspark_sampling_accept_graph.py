@@ -145,9 +145,12 @@ def sampling_accept_commit_lens(
 class DsparkSamplingAcceptGraph:
     """Per-batch-size CUDA graphs of the sampling accept region of static verify."""
 
-    # One key per verify-graph batch size is expected; more means addresses move,
-    # and the further keys run eagerly. Arbitrary bound.
-    MAX_GRAPHS = 32
+    # One key per verify-graph batch size is expected (44 buckets up to bs=128,
+    # ~60 up to bs=256); more means addresses move, and the further keys run
+    # eagerly. Keep the cap well above typical verify-graph bucket counts so
+    # high-concurrency decode ranks (bs >= 58) do not silently fall back to
+    # eager Python sampling.
+    MAX_GRAPHS = 128
 
     def __init__(
         self,
@@ -187,6 +190,7 @@ class DsparkSamplingAcceptGraph:
         self._warmed_up: set[Hashable] = set()
         self._pool = None
         self.disabled = False
+        self._cap_warned = False
         self.num_replays = 0
         # Set by run(): whether this step's region committed the engram history.
         self.committed_engram = False
@@ -395,6 +399,14 @@ class DsparkSamplingAcceptGraph:
             if key not in self._warmed_up:
                 if len(self._warmed_up) < self.MAX_GRAPHS:
                     self._warmed_up.add(key)
+                elif not self._cap_warned:
+                    self._cap_warned = True
+                    logger.warning(
+                        "DSpark sampling-accept graph cap MAX_GRAPHS=%d reached; "
+                        "further keys (e.g. %s) will run eagerly.",
+                        self.MAX_GRAPHS,
+                        key,
+                    )
                 region()
                 return
             graph = self._capture(key, region)

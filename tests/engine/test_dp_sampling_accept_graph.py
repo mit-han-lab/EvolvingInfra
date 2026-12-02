@@ -140,3 +140,59 @@ def test_sampling_accept_graph_selects_prefix_bucket_and_stages_top_k():
         pad_val=512,
     )
     assert staged4.tolist() == [32, 256, 512, 512]
+
+
+def test_sampling_accept_graph_max_graphs_covers_all_128_buckets(caplog):
+    # Default decode graph schedule up to bs=128 has 44 buckets ([1..8, 10..64:2, 72..128:8]).
+    assert DsparkSamplingAcceptGraph.MAX_GRAPHS >= 64
+    epilogue = DsparkVerifyEpilogue(
+        max_bs=8,
+        verify_num_draft_tokens=6,
+        device=torch.device("cpu"),
+        tp_sync=_NoOpTpSync(),
+        capture_io_only=True,
+    )
+    graph = DsparkSamplingAcceptGraph(
+        epilogue=epilogue,
+        resolve_draft_sampler=lambda: None,
+        tp_sync=_NoOpTpSync(),
+        fused_argmax=False,
+        block_verification=False,
+        device=torch.device("cpu"),
+        rejection_noise=object(),
+        support_top_k=True,
+        overlap_commit_kv=False,
+    )
+
+    class _FakeGraph:
+        def __init__(self):
+            self.replays = 0
+
+        def replay(self):
+            self.replays += 1
+
+    calls = 0
+
+    def _region():
+        nonlocal calls
+        calls += 1
+
+    with patch.object(graph, "_capture", side_effect=lambda k, r: graph._graphs.setdefault(k, _FakeGraph())):
+        # 44 distinct buckets must all warm up, capture, and replay cleanly.
+        for b in range(44):
+            graph._run(("bucket", b), _region)
+            graph._run(("bucket", b), _region)
+            graph._run(("bucket", b), _region)
+        assert len(graph._graphs) == 44
+        assert graph.num_replays == 88
+        assert calls == 44
+
+        # Reaching MAX_GRAPHS logs a one-time warning and falls back to eager.
+        graph.MAX_GRAPHS = 44
+        with caplog.at_level("WARNING"):
+            graph._run(("bucket", 99), _region)
+            graph._run(("bucket", 100), _region)
+        assert calls == 46
+        assert graph._cap_warned is True
+        warn_msgs = [r.message for r in caplog.records if "MAX_GRAPHS=44" in r.message]
+        assert len(warn_msgs) == 1
