@@ -1434,6 +1434,11 @@ class Envs:
     SGLANG_SYMMETRIC_PUBLISH_ASYNC_READBACK = EnvBool(False)
     # Smoke only: also run the old read (it waits for the forward) and compare.
     SGLANG_SYMMETRIC_PUBLISH_ASYNC_READBACK_CHECK = EnvBool(False)
+    # Opt-in: cache each sub-allocator's full _page_gen snapshot per pre-WAR
+    # mark inside ExportPageReader (batched into the first read()'s DMA),
+    # serving subsequent _generations() / _lease_generations() calls from host
+    # memory without extra cudaEventSynchronize() round trips. Default off.
+    SGLANG_OPT_PUBLISH_READBACK_CACHE_GEN = EnvBool(False)
     # Opt-in ordinary symmetric imports: reuse existing L2 only when a complete
     # packed restore can start now. Busy or unavailable restores retain READ.
     SGLANG_SYMMETRIC_IMPORT_L2_RESTORE = EnvBool(False)

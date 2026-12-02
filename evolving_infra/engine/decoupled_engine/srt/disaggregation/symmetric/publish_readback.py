@@ -378,6 +378,9 @@ class ExportPageReader:
         self._ids_host = None
         self._gens_host = None
         self._map_host = None
+        self._gen_cache_event: Any = None
+        self._gen_cache: dict[int, np.ndarray] = {}
+        self._gen_cache_bufs: dict[int, Any] = {}
         self._presize_host_buffers()
         self.stats: collections.Counter = collections.Counter()
         self.wait_ms_total = 0.0
@@ -395,6 +398,8 @@ class ExportPageReader:
         ev = self.dm.Event()
         ev.record(schedule_stream)
         self.event = ev
+        self._gen_cache.clear()
+        self._gen_cache_event = ev
         seq = getattr(self.pool, "row_write_seq", None)
         self.event_seq = seq() if callable(seq) and self.rows_tracked else 0
 
@@ -446,9 +451,34 @@ class ExportPageReader:
         self._note_gate()
         src = req_to_token_pool.req_to_token[row, token_start:token_end]
         ids_host = self._host_buffer("_ids_host", src)
-        self._copy_and_wait(ids_host, src)
-        ids = ids_host.numpy()
         full_alloc, swa_alloc = _sub_allocators(token_to_kv_pool_allocator)
+        if self._gen_cache_enabled():
+            self._sync_gen_cache_event()
+            dsts = [ids_host]
+            srcs = [src]
+            pending_gens: List[Tuple[int, Any]] = []
+            gen_allocs = [full_alloc]
+            if swa_alloc is not None and not _is_unified_kv(
+                token_to_kv_pool_allocator.get_kvcache()
+            ):
+                gen_allocs.append(swa_alloc)
+            seen_ids = set(self._gen_cache)
+            for alloc in gen_allocs:
+                alloc_id = id(alloc)
+                if alloc_id not in seen_ids:
+                    seen_ids.add(alloc_id)
+                    gen = alloc._page_gen
+                    buf = self._gen_cache_buf(alloc, gen)
+                    dsts.append(buf)
+                    srcs.append(gen)
+                    pending_gens.append((alloc_id, buf))
+            self._copy_all_and_wait(dsts, srcs)
+            for alloc_id, buf in pending_gens:
+                self._gen_cache[alloc_id] = buf.numpy()
+                self.stats["gen_cache_fill"] += 1
+        else:
+            self._copy_and_wait(ids_host, src)
+        ids = ids_host.numpy()
         pages = np.floor_divide(ids[::page_size], page_size)
         gens = self._generations(full_alloc, pages)
         if gens is None:
@@ -577,9 +607,47 @@ class ExportPageReader:
             return "no_mark"
         return None
 
+    def _gen_cache_enabled(self) -> bool:
+        from decoupled_engine.srt.environ import envs
+
+        return bool(envs.SGLANG_OPT_PUBLISH_READBACK_CACHE_GEN.get())
+
+    def _sync_gen_cache_event(self) -> None:
+        if self._gen_cache_event is not self.event:
+            self._gen_cache.clear()
+            self._gen_cache_event = self.event
+
+    def _gen_cache_buf(self, allocator: Any, gen: Any) -> Any:
+        import torch
+
+        alloc_id = id(allocator)
+        n = int(gen.shape[0])
+        buf = self._gen_cache_bufs.get(alloc_id)
+        if buf is None or buf.dtype != gen.dtype or buf.shape[0] < n:
+            buf = torch.empty(n, dtype=gen.dtype, pin_memory=bool(gen.is_cuda))
+            self._gen_cache_bufs[alloc_id] = buf
+        return buf[:n]
+
     def _generations(self, allocator: Any, pages: np.ndarray) -> Optional[List[int]]:
         """Generations of ``pages`` (valid page ids, at least one) from one copy
         of their span of ``allocator._page_gen``; None if one is out of range."""
+        if self._gen_cache_enabled():
+            self._sync_gen_cache_event()
+            alloc_id = id(allocator)
+            cached = self._gen_cache.get(alloc_id)
+            if cached is None:
+                gen = allocator._page_gen
+                buf = self._gen_cache_buf(allocator, gen)
+                self._copy_and_wait(buf, gen)
+                cached = buf.numpy()
+                self._gen_cache[alloc_id] = cached
+                self.stats["gen_cache_fill"] += 1
+            else:
+                self.stats["gen_cache_hit"] += 1
+            lo, hi = int(pages.min()), int(pages.max())
+            if lo < 0 or hi >= int(cached.shape[0]):
+                return None
+            return cached[pages].tolist()
         gen = allocator._page_gen
         lo, hi = int(pages.min()), int(pages.max())
         if lo < 0 or hi >= int(gen.shape[0]):
@@ -694,6 +762,13 @@ class ExportPageReader:
                 dtype=gens[0].dtype,
                 pin_memory=bool(gens[0].is_cuda),
             )
+        if self._gen_cache_enabled():
+            for alloc in _sub_allocators(self.allocator):
+                if alloc is None:
+                    continue
+                gen = getattr(alloc, "_page_gen", None)
+                if isinstance(gen, torch.Tensor) and gen.dim() == 1:
+                    self._gen_cache_buf(alloc, gen)
 
     def _host_buffer(self, name: str, like: Any) -> Any:
         """A host buffer of ``like``'s dtype and length, pinned when ``like``
