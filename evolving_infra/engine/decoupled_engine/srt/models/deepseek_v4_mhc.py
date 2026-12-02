@@ -501,13 +501,18 @@ def _combine(
         # One fused form for every row count. Each row's reduction order is
         # fixed regardless of the grid split, so this holds under
         # batch-invariant mode too.
-        if quantize and x.shape[0] <= 128:
+        allow_all_m = envs.SGLANG_OPT_DSV41_MHC_COMBINE_NORM_ALL_M.get()
+        if quantize and (allow_all_m or x.shape[0] <= 128):
             from decoupled_engine.kernels.ops.layernorm.hc_combine_norm import (
                 hc_combine_norm_mxfp8,
             )
 
             y, y_q, y_sf = hc_combine_norm_mxfp8(
-                x_flat, apply_pre, norm.weight, norm.variance_epsilon
+                x_flat,
+                apply_pre,
+                norm.weight,
+                norm.variance_epsilon,
+                allow_multi_tile=allow_all_m,
             )
             quantized.append(Mxfp8SwizzledInput(y_q, y_sf))
             return y

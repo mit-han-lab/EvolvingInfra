@@ -95,12 +95,15 @@ def index_q_rope_pack_weights(
     positions: torch.Tensor,
     head_weights: torch.Tensor,
     weight_scale: float,
+    *,
+    weights_dtype: torch.dtype = torch.float32,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Rotate, quantize twice and pack one indexer query per (token, head), plus
     the indexer's head weights, one launch.
 
     Head weights match ``head_weights(x).float()``: multiply in fp32,
-    round to nearest-even bf16, then widen to fp32.
+    round to nearest-even bf16, then widen to fp32 (or keep as bf16 when
+    ``weights_dtype=torch.bfloat16``).
 
     :param input: ``[num_tokens, heads, index_head_dim]`` bf16; each token's heads
                   contiguous, tokens any (even) stride apart, e.g. the indexer's
@@ -116,13 +119,13 @@ def index_q_rope_pack_weights(
                          bf16 tensor multiply.
     :return: ``(payload, scale, weights)`` -- ``[num_tokens * heads, index_head_dim // 2]``
              int8, ``[num_tokens * heads]`` int32 (the four ue8m0 block exponents
-             packed little-endian) and ``[num_tokens, heads]`` fp32.
+             packed little-endian) and ``[num_tokens, heads]`` ``weights_dtype``.
     """
     num_tokens, heads, head_dim = input.shape
     rows = num_tokens * heads
     payload = input.new_empty((rows, head_dim // 2), dtype=torch.int8)
     scale = input.new_empty((rows,), dtype=torch.int32)
-    weights = input.new_empty((num_tokens, heads), dtype=torch.float32)
+    weights = input.new_empty((num_tokens, heads), dtype=weights_dtype)
 
     _jit_index_q_module(head_dim, freqs_cis.shape[-1]).index_q_weights(
         input,

@@ -49,6 +49,7 @@ struct IndexQParams {
   const bf16_t* __restrict__ head_weights;     // [num_tokens, heads] bf16, or nullptr
   const float* __restrict__ head_weights_f32;  // [num_tokens, heads] fp32, or nullptr
   float* __restrict__ weights_out;             // [num_tokens * heads] fp32, or nullptr
+  bf16_t* __restrict__ weights_out_bf16;       // [num_tokens * heads] bf16, or nullptr
   float weight_scale;
   uint32_t num_rows;
   uint32_t heads;
@@ -303,7 +304,12 @@ __global__ __launch_bounds__(kFp4RopeWarpsPerCTA* device::kWarpThreads) void ind
       const auto raw =
           params.head_weights_f32 != nullptr ? cast<bf16_t>(params.head_weights_f32[at]) : params.head_weights[at];
       const auto w = cast<float>(raw) * params.weight_scale;
-      params.weights_out[row] = cast<float>(cast<bf16_t>(w));
+      const auto w_bf16 = cast<bf16_t>(w);
+      if (params.weights_out_bf16 != nullptr) {
+        params.weights_out_bf16[row] = w_bf16;
+      } else {
+        params.weights_out[row] = cast<float>(w_bf16);
+      }
     }
   }
 }
@@ -444,6 +450,7 @@ struct IndexQKernel {
     TensorMatcher({R}).with_dtype<int32_t>().with_device(device_).verify(scale);
     const auto weights = head_weights.has_value();
     RuntimeCheck(weights == weights_out.has_value(), "head_weights and weights_out come together");
+    auto weights_out_dtype = SymbolicDType{};
     if (weights) {
       TensorMatcher({N, H})
           .with_strides({W, 1})
@@ -457,9 +464,13 @@ struct IndexQKernel {
           " overlaps a token's ",
           H.unwrap(),
           " heads");
-      TensorMatcher({N, H}).with_dtype<fp32_t>().with_device(device_).verify(*weights_out);
+      TensorMatcher({N, H})
+          .with_dtype<fp32_t, bf16_t>(weights_out_dtype)
+          .with_device(device_)
+          .verify(*weights_out);
     }
     const auto f32_weights = weights && weights_dtype.is_type<fp32_t>();
+    const auto bf16_weights_out = weights && weights_out_dtype.is_type<bf16_t>();
     RuntimeCheck(
         R.unwrap() == N.unwrap() * H.unwrap(),
         "payload holds ",
@@ -481,7 +492,8 @@ struct IndexQKernel {
         .scale = static_cast<int32_t*>(scale.data_ptr()),
         .head_weights = weights && !f32_weights ? static_cast<const bf16_t*>(head_weights->data_ptr()) : nullptr,
         .head_weights_f32 = f32_weights ? static_cast<const float*>(head_weights->data_ptr()) : nullptr,
-        .weights_out = weights ? static_cast<float*>(weights_out->data_ptr()) : nullptr,
+        .weights_out = weights && !bf16_weights_out ? static_cast<float*>(weights_out->data_ptr()) : nullptr,
+        .weights_out_bf16 = bf16_weights_out ? static_cast<bf16_t*>(weights_out->data_ptr()) : nullptr,
         .weight_scale = weight_scale,
         .num_rows = num_rows,
         .heads = static_cast<uint32_t>(H.unwrap()),

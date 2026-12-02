@@ -147,12 +147,23 @@ def _index_q_and_weights(
         # project_q may wait for on another stream.
         head_weights = indexer.head_weights_raw(x)
     q = indexer.project_q(q_lora)
+    from decoupled_engine.srt.environ import envs
+
+    if envs.SGLANG_OPT_DSV41_INDEXER_BF16_CLEANUP.get():
+        from decoupled_engine.kernels.ops.attention.dsv4.index_logits import (
+            index_weights_dtype,
+        )
+
+        weights_dtype = index_weights_dtype()
+    else:
+        weights_dtype = torch.float32
     q_fp4, q_sf, weights = index_q_rope_pack_weights(
         q.view(rows, heads, indexer.index_head_dim),
         torch.view_as_real(freqs_cis).flatten(-2),
         positions,
         head_weights,
         indexer.head_weight_scale,
+        weights_dtype=weights_dtype,
     )
     return q_fp4.view(rows, heads, 64), q_sf.view(rows, heads), weights
 

@@ -3169,6 +3169,15 @@ class Envs:
     # mtp/dflash.py@a679bb8). Eliminates bias allocation and cuts per-step
     # vocab-logit HBM traffic by >2x.
     SGLANG_OPT_DSV41_DSPARK_INPLACE_MARKOV_W2 = EnvBool(False)
+    # SM100 V4.1 BF16 FP4 indexer cleanups: skip unused plan_topk_v2 when logits
+    # are bf16, expand low-ratio index page tables in int32, and write indexer
+    # head weights directly in bf16 from index_q_rope_pack_weights.
+    SGLANG_OPT_DSV41_INDEXER_BF16_CLEANUP = EnvBool(False)
+    # Lift the obsolete m <= 128 row cap on fused hc_combine_norm_mxfp8 (whose
+    # mxfp8_epilogue already tiles across 128-row scale blocks) and use parts=1
+    # for large batches (m > 48) so decode verify batches (192..256 rows) stay
+    # fused without 4x redundant combine+RMSNorm work.
+    SGLANG_OPT_DSV41_MHC_COMBINE_NORM_ALL_M = EnvBool(False)
     # DSpark verify on CUDA: fork draft project_commit_kv (main_proj + main_norm +
     # CommitKvProj) onto a side stream right before accept_and_finalize so it hides
     # behind memory-bound top-k + blockwise rejection without contending with target

@@ -386,6 +386,20 @@ def maybe_copy_inplace(dst, *, src) -> None:
         dst.copy_(src)
 
 
+_INDEX_PAGE_OFFSETS_I32: dict[tuple[torch.device, int], torch.Tensor] = {}
+
+
+def _index_page_offsets_i32(device: torch.device, blocks_per_page: int) -> torch.Tensor:
+    key = (device, blocks_per_page)
+    cached = _INDEX_PAGE_OFFSETS_I32.get(key)
+    if cached is not None:
+        return cached
+    offsets = torch.arange(blocks_per_page, device=device, dtype=torch.int32)
+    if not (device.type == "cuda" and torch.cuda.is_current_stream_capturing()):
+        _INDEX_PAGE_OFFSETS_I32[key] = offsets
+    return offsets
+
+
 def expand_index_page_table(
     page_table: torch.Tensor,
     *,
@@ -407,6 +421,13 @@ def expand_index_page_table(
     if blocks_per_page == 1:
         return page_table
     bs, n = page_table.shape
+    if (
+        envs.SGLANG_OPT_DSV41_INDEXER_BF16_CLEANUP.get()
+        and page_table.dtype == torch.int32
+    ):
+        offsets = _index_page_offsets_i32(page_table.device, blocks_per_page)
+        expanded = (page_table * blocks_per_page).unsqueeze(-1) + offsets
+        return expanded.reshape(bs, n * blocks_per_page)
     base = page_table.to(torch.int64) * blocks_per_page
     offsets = torch.arange(blocks_per_page, device=page_table.device, dtype=torch.int64)
     expanded = base.unsqueeze(-1) + offsets  # [bs, n, blocks_per_page]

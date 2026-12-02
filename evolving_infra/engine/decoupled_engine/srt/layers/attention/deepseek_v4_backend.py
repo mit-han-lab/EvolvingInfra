@@ -1566,12 +1566,28 @@ class DeepseekV4AttnBackend(
             )
         else:
             raise ValueError(f"Unsupported indexer {compress_ratio = }")
+        use_topk_v2 = self.dsa_topk_backend.should_use_topk_v2() and not _is_xpu
+        if (
+            use_topk_v2
+            and envs.SGLANG_OPT_DSV41_INDEXER_BF16_CLEANUP.get()
+            and self.is_dsv41
+            and self.enable_deepseek_v4_fp4_indexer
+            and compress_ratio in (1, 2)
+        ):
+            from decoupled_engine.kernels.ops.attention.dsv4.index_logits import (
+                index_logits_dtype,
+            )
+
+            # SM100 BF16 FP4 indexer routes through topk_transform_paged_bf16,
+            # which does not consume plan_topk_v2's topk_metadata.
+            if index_logits_dtype() == torch.bfloat16:
+                use_topk_v2 = False
         return PagedIndexerMetadata(
             page_size=self.page_size,
             compressed_page_size=index_page_size or self.page_size // compress_ratio,
             page_table=page_table,
             compressed_seq_lens=c_seq_lens,
-            use_topk_v2=self.dsa_topk_backend.should_use_topk_v2() and not _is_xpu,
+            use_topk_v2=use_topk_v2,
             # The SM120 FP4 kernel schedules split_kv=128, while the generic
             # JIT metadata planner encodes split_kv=256.
             force_deep_gemm_metadata=(
