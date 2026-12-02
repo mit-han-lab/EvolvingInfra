@@ -3158,6 +3158,11 @@ class Envs:
     # consuming mHC's pre-quantized DeepGEMM/swizzled activation and fuse q_norm+
     # MXFP8 quant for wq_b (strictly draft-only; target verify stays untouched).
     SGLANG_OPT_DSV41_DSPARK_ATTN_MXFP8 = EnvBool(False)
+    # DSpark draft attention on Blackwell CUDA (flashmla_mega backend): run the
+    # same fused MegaAttention (norm+RoPE+FlashMLA+inv-RoPE+FP8 cast) +
+    # deep_gemm.fp8_einsum wo_a -> MXFP8 wo_b fast path as target MQALayer
+    # (adapted from DeepInfer v4_modules/attn.py@a679bb8, strictly draft-only).
+    SGLANG_OPT_DSV41_DSPARK_MEGA_ATTN = EnvBool(False)
     # DSpark verify on CUDA: fork draft project_commit_kv (main_proj + main_norm +
     # CommitKvProj) onto a side stream right before accept_and_finalize so it hides
     # behind memory-bound top-k + blockwise rejection without contending with target

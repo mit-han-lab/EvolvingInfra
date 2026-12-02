@@ -53,6 +53,8 @@ DeepInfer <path>@a679bb8"):
   csrc/engine/input_metadata/prepare_tensor_input_v4.cpp.
 - Opt-in lockstep GC freeze and periodic collection (srt/managers/scheduler.py),
   adapted from deepinfer/worker/base.py.
+- Opt-in DSparkAttention MegaAttention + fp8_einsum path (srt/models/deepseek_v4_dspark.py),
+  adapted from deepinfer/model_executor/models/v4_modules/attn.py.
 
 docker/patches/mooncake-rdma-polling-only.patch modifies Mooncake
 (https://github.com/kvcache-ai/Mooncake, Apache License 2.0), which the runtime
