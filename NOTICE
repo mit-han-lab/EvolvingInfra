@@ -51,6 +51,8 @@ DeepInfer <path>@a679bb8"):
   recomputation window and the request's SWA window starts at the hit, from
   doc/inference_deployment_qa.md and the swa_valid_start floor of
   csrc/engine/input_metadata/prepare_tensor_input_v4.cpp.
+- Opt-in lockstep GC freeze and periodic collection (srt/managers/scheduler.py),
+  adapted from deepinfer/worker/base.py.
 
 docker/patches/mooncake-rdma-polling-only.patch modifies Mooncake
 (https://github.com/kvcache-ai/Mooncake, Apache License 2.0), which the runtime

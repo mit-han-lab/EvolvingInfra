@@ -739,7 +739,8 @@ class ReaderPlane:
         if rc == 0:
             with self._mutex:
                 self.stats_bytes_read += nbytes
-        logger.info(
+        _log_read = logger.debug if rc == 0 else logger.warning
+        _log_read(
             "pull reader: transfer %d (%s) READ seq=%d tokens=[%d,%d) last=%s "
             "descriptors=%d bytes=%d %.1f ms rc=%s",
             imp.mark.transfer_id,

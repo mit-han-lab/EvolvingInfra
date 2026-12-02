@@ -16,6 +16,7 @@
 
 import dataclasses
 import faulthandler
+import gc
 import logging
 import math
 import os
@@ -815,7 +816,27 @@ class Scheduler(
         self.init_rank_consensus_checker()
 
         self.is_initializing = False
+        self._init_lockstep_gc()
         self.init_startup_timing_summary()
+
+    def _init_lockstep_gc(self) -> None:
+        # Adapted from DeepInfer deepinfer/worker/base.py@a679bb8.
+        interval = envs.SGLANG_OPT_LOCKSTEP_GC_INTERVAL.get()
+        self._lockstep_gc_interval = int(interval) if interval and interval > 0 else 0
+        if self._lockstep_gc_interval > 0:
+            gc.collect()
+            gc.freeze()
+            gc.disable()
+            if self.tp_rank == 0:
+                logger.info(
+                    "Lockstep GC enabled: frozen/disabled automatic GC, collecting every %d steps.",
+                    self._lockstep_gc_interval,
+                )
+
+    def _maybe_run_lockstep_gc(self) -> None:
+        interval = getattr(self, "_lockstep_gc_interval", 0)
+        if interval > 0 and self.forward_ct > 0 and (self.forward_ct % interval == 0):
+            gc.collect()
 
     def init_startup_timing_begin(self) -> None:
         self.scheduler_startup_begin = time.perf_counter()
@@ -6411,6 +6432,7 @@ class Scheduler(
                 self._pending_chunked_abort_req = self.chunked_req
 
         self._maybe_report_active_ranks()
+        self._maybe_run_lockstep_gc()
 
         if self.sched_tracer is not None:
             self.sched_tracer.on_forward_end(

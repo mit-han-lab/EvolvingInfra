@@ -3172,6 +3172,12 @@ class Envs:
     # skip hc_stats_stream fork when residual.stats is already precomputed by
     # mega_mhc (~80 dead graph edges/step).
     SGLANG_OPT_DSV41_DECODE_GRAPH_HYGIENE = EnvBool(False)
+    # Lockstep cyclic GC for DP decode workers (0 = disabled, default): after
+    # startup/CUDA-graph capture, freeze & disable automatic CPython GC and run
+    # gc.collect() in lockstep every N forward passes on all ranks simultaneously
+    # (adapted from DeepInfer worker/base.py@a679bb8 to prevent staggered Gen-2
+    # GC pauses across 24 lockstep ranks).
+    SGLANG_OPT_LOCKSTEP_GC_INTERVAL = EnvInt(0)
     # DSpark decode: build the verify window and the draft anchor column in one
     # launch instead of two adds, assign_extend_cache_locs and a copy.
     SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE = EnvBool(False)
