@@ -328,10 +328,23 @@ def test_v41_6p6d_config_is_a_static_dp4_split(stack):
                for argv in (p, d))
     assert all("--enable-dp-attention-local-control-broadcast" in argv for argv in (p, d))
     prefill_env, decode_env = (s.engine_env(w) for w in s.workers)
-    # Both roles write HiCache write-throughs back with SM kernels: the staged path's per-page copies ran on the
-    # scheduler thread right after each launch (~100 ms a flush on prefill).
-    assert decode_env["SGLANG_HICACHE_WRITE_BACK_SM_COPY"] == "1"
+    # Prefill writes HiCache write-throughs with SM kernels (avoiding copy-engine readback stalls);
+    # decode uses staged batch DMA for all DSv4 pool sizes (zero SM wave contention across lockstep ranks).
+    assert decode_env["SGLANG_HICACHE_WRITE_BACK_SM_COPY"] == "0"
+    assert decode_env["SGLANG_OPT_HICACHE_STAGED_BATCH_ALL_SIZES"] == "1"
     assert prefill_env["SGLANG_HICACHE_WRITE_BACK_SM_COPY"] == "1"
+    tpot_parity_flags = (
+        "SGLANG_OPT_DSV41_DECODE_GRAPH_HYGIENE",
+        "SGLANG_OPT_DSV41_DSPARK_MEGA_ATTN",
+        "SGLANG_OPT_DSV41_INDEXER_BF16_CLEANUP",
+        "SGLANG_OPT_DSV41_MHC_COMBINE_NORM_ALL_M",
+        "SGLANG_OPT_DSV41_DP_SAMPLING_ACCEPT_GRAPH",
+        "SGLANG_OPT_DSV41_DECODE_ENGRAM_PREFETCH",
+        "SGLANG_OPT_DP_LOCAL_DECODE_GRAPH_BUCKETING",
+    )
+    assert all(decode_env[k] == "1" for k in tpot_parity_flags)
+    assert decode_env["SGLANG_OPT_LOCKSTEP_GC_INTERVAL"] == "500"
+    assert not any(k in prefill_env for k in tpot_parity_flags)
     assert prefill_env["SGLANG_SYMMETRIC_PUBLISH_ASYNC_READBACK"] == "1"
     assert "SGLANG_SYMMETRIC_PUBLISH_ASYNC_READBACK" not in decode_env
     # A long prompt's chunks share each pass with the waiting prompts that fit; only prefill workers chunk prompts.

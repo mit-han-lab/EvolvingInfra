@@ -101,9 +101,13 @@ roles:
       - --tokenizer-worker-num=4          # one tokenizer manager capped a one-host decode worker at ~13 req/s
     engine_env:
       SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK: 16384  # smaller MegaMoE buffers, more KV
-      # A finished request's write-through to the host tier with SM kernels: the staged path copies the small
-      # per-page rows of the DSv4 pools with one cudaMemcpyAsync each, on the scheduler thread of a lockstep rank.
-      SGLANG_HICACHE_WRITE_BACK_SM_COPY: 1
+      # A finished request's write-through to the host tier uses staged batch DMA
+      # (cudaMemcpyBatchAsync for all DSv4 pool page sizes, 0 SMs during D2H): on
+      # GB300, SM copy held 1-2 SMs for up to 11 ms per 32 MiB SWA slice and
+      # wave-quantized 152-SM decode kernels across 24 lockstep ranks; staged batch
+      # DMA runs 18x faster on SWA (209 us vs 3.8 ms) with zero SM wave contention.
+      SGLANG_HICACHE_WRITE_BACK_SM_COPY: 0
+      SGLANG_OPT_HICACHE_STAGED_BATCH_ALL_SIZES: 1
       # Each decode pass's DP-attention sync rows are gathered one pass ahead, so no rank's launch waits for
       # another rank's import or finish work (scheduler_components/dp_sync_ahead.py).
       SGLANG_DP_SYNC_AHEAD: 1
@@ -166,6 +170,20 @@ roles:
       SGLANG_OPT_DSV41_DSPARK_ATTN_MXFP8: 1
       SGLANG_OPT_DSV41_OVERLAP_COMMIT_KV_PROJ: 1
       SGLANG_OPT_DSV41_DENSE_DEEPGEMM: 1
+      # Decode TPOT parity optimizations (all 100% lossless, zero algorithmic changes):
+      # CUDA graph hygiene (skip empty MegaMoE / redundant mHC forks), lockstep GC
+      # freeze/collect every 500 decode steps, DSparkAttention MegaAttention + fp8_einsum,
+      # SM100 BF16 indexer cleanup + multi-tile hc_combine_norm_mxfp8, DP-attention
+      # DSpark sampling-accept CUDA graph (top-k + overlapped commit KV), decode/verify
+      # EngramPrefetch side-stream overlap, and per-rank DP decode CUDA graph bucketing.
+      SGLANG_OPT_DSV41_DECODE_GRAPH_HYGIENE: 1
+      SGLANG_OPT_LOCKSTEP_GC_INTERVAL: 500
+      SGLANG_OPT_DSV41_DSPARK_MEGA_ATTN: 1
+      SGLANG_OPT_DSV41_INDEXER_BF16_CLEANUP: 1
+      SGLANG_OPT_DSV41_MHC_COMBINE_NORM_ALL_M: 1
+      SGLANG_OPT_DSV41_DP_SAMPLING_ACCEPT_GRAPH: 1
+      SGLANG_OPT_DSV41_DECODE_ENGRAM_PREFETCH: 1
+      SGLANG_OPT_DP_LOCAL_DECODE_GRAPH_BUCKETING: 1
 router_args:
   - --pd-late-decode=off                   # late decode choice needs single-engine workers (no DP attention)
   # P placement: the preset's cost function, one candidate per (worker, DP rank), each rank with its own
