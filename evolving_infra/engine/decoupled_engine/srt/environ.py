@@ -3167,6 +3167,11 @@ class Envs:
     # projections (Engram.wkv and DSpark main_proj) through DeepGEMM when
     # num_tokens <= 768 instead of FlashInfer (prefill > 768 stays on FlashInfer).
     SGLANG_OPT_DSV41_DENSE_DEEPGEMM = EnvBool(False)
+    # DeepSeek-V4.1 decode CUDA graph hygiene: avoid empty alt_stream fork/join
+    # around MegaMoE when shared experts are fused (86 dead graph edges/step) and
+    # skip hc_stats_stream fork when residual.stats is already precomputed by
+    # mega_mhc (~80 dead graph edges/step).
+    SGLANG_OPT_DSV41_DECODE_GRAPH_HYGIENE = EnvBool(False)
     # DSpark decode: build the verify window and the draft anchor column in one
     # launch instead of two adds, assign_extend_cache_locs and a copy.
     SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE = EnvBool(False)

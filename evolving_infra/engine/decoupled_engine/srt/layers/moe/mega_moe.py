@@ -365,8 +365,10 @@ def forward_mega_moe(
 
     num_tokens = hidden_states.shape[0]
     fused_shared = moe.mega_shared_l1_weights is not None
+    skip_empty_fork = fused_shared and envs.SGLANG_OPT_DSV41_DECODE_GRAPH_HYGIENE.get()
     fork_mega_moe = (
         moe.alt_stream is not None
+        and not skip_empty_fork
         and (fused_shared or moe.num_fused_shared_experts == 0)
         and num_tokens > 0
         and get_is_capture_mode()
