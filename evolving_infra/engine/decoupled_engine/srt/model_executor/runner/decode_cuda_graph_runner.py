@@ -1996,14 +1996,14 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
     def _glues_padded_replay(self, forward_batch: ForwardBatch, raw_bs: int) -> bool:
         """Whether a padded replay (DP attention pads every rank's batch to the group's
-        bucket) also runs its metadata prep through the glue graph: the DSpark draft
-        prep, whose inputs then all have the padded batch's shapes. fill_from resets
-        the padded rows of its slots to the values the eager prep pads with (slot 0,
-        the sequence-length sentinel), so one graph per padded batch size serves every
-        raw batch size below it."""
+        bucket) also runs its metadata prep through the glue graph: DSpark draft or
+        static target-verify prep, whose inputs then all have the padded batch's shapes.
+        fill_from resets the padded rows of its slots to the values the eager prep pads
+        with (slot 0, the sequence-length sentinel), so one graph per padded batch size
+        serves every raw batch size below it."""
         out_cache_loc = forward_batch.out_cache_loc
         return (
-            self._draft_metadata_glue
+            (self._draft_metadata_glue or self._target_metadata_glue)
             and raw_bs > 0
             and not forward_batch.forward_mode.is_idle()
             and out_cache_loc is not None
