@@ -1643,6 +1643,11 @@ class Envs:
     # Opt-in, DSv4 host pools: the same SM copy for every HiCache write-through
     # (default off: those copies keep the staged copy-engine path).
     SGLANG_HICACHE_WRITE_BACK_SM_COPY = EnvBool(False)
+    # Opt-in: lower HiCacheStagedWriteBackKernel's cudaMemcpyBatchAsync page-size
+    # threshold from 128 KiB to 0 so smaller DSv4 pools (c1 72 KiB, c2 108 KiB,
+    # indexers 17-25.5 KiB) also use a single batched copy-engine transfer (0 SMs)
+    # instead of per-page cudaMemcpyAsync or SM copy kernels.
+    SGLANG_OPT_HICACHE_STAGED_BATCH_ALL_SIZES = EnvBool(False)
     # Write-through pacing, for a loop with the deferred write submit
     # (scheduler_components/deferred_write_submit.py). Free host-tier tokens
     # (the anchor pool) kept ahead of the write-throughs: each flush, right

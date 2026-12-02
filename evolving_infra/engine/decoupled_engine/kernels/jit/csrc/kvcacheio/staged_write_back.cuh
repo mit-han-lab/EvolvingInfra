@@ -98,12 +98,12 @@ inline bool try_copy_page_first_pages_batch(
     int64_t num_pages,
     int64_t page_size,
     int device_id,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    size_t min_batch_bytes = 128 * 1024) {
 #if defined(USE_ROCM) || !defined(CUDA_VERSION) || (CUDA_VERSION < 12080)
   return false;
 #else
   host::RuntimeCheck(src_ptrs.size() == dst_ptrs.size(), "Source and destination tensors must have the same count");
-  constexpr size_t kLargeCopyThresholdBytes = 128 * 1024;
   thread_local std::vector<CudaMemcpyBatchPtr> batch_srcs;
   thread_local std::vector<CudaMemcpyBatchPtr> batch_dsts;
   thread_local std::vector<size_t> batch_sizes;
@@ -151,7 +151,7 @@ inline bool try_copy_page_first_pages_batch(
       batch_sizes.push_back(src_page_bytes);
     }
   }
-  if (first_page_bytes < kLargeCopyThresholdBytes) {
+  if (first_page_bytes < min_batch_bytes) {
     return false;
   }
 
@@ -183,7 +183,12 @@ inline bool try_copy_page_first_pages_batch(
 #endif
 }
 
-template <int64_t kElementSize, uint32_t kUnroll, uint32_t kBlockQuota, uint32_t kBlockSize>
+template <
+    int64_t kElementSize,
+    uint32_t kUnroll,
+    uint32_t kBlockQuota,
+    uint32_t kBlockSize,
+    size_t kMinBatchBytes = 128 * 1024>
 struct HiCacheStagedWriteBackKernel {
  private:
   template <bool kIsMLA>
@@ -272,7 +277,14 @@ struct HiCacheStagedWriteBackKernel {
     const int64_t* dst_indices_ptr = static_cast<const int64_t*>(dst_indices_cpu.data_ptr());
     if constexpr (kIsMLA) {
       if (!try_copy_page_first_pages_batch(
-              {staging_k}, {k_cache_dst}, dst_indices_ptr, P.unwrap(), page_size, device.device_id, stream)) {
+              {staging_k},
+              {k_cache_dst},
+              dst_indices_ptr,
+              P.unwrap(),
+              page_size,
+              device.device_id,
+              stream,
+              kMinBatchBytes)) {
         copy_page_first_pages_fallback({staging_k}, {k_cache_dst}, dst_indices_ptr, P.unwrap(), page_size, stream);
       }
     } else {
@@ -283,7 +295,8 @@ struct HiCacheStagedWriteBackKernel {
               P.unwrap(),
               page_size,
               device.device_id,
-              stream)) {
+              stream,
+              kMinBatchBytes)) {
         copy_page_first_pages_fallback(
             {staging_k, staging_v}, {k_cache_dst, v_cache_dst}, dst_indices_ptr, P.unwrap(), page_size, stream);
       }
