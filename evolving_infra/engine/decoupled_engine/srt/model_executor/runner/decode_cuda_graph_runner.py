@@ -266,6 +266,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     _metadata_prep_fork: Optional[tuple] = None
     _metadata_prep_fork_resolved = False
     _early_verify_metadata = None
+    _dp_local_graph_bucketing = False
     _skips_prefilled_inputs = False
     _prefilled_inputs: Optional[tuple] = None
     num_prefilled_input_skips = 0
@@ -576,6 +577,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         if self._draft_metadata_glue or self._target_metadata_glue:
             self._metadata_glue = MetadataGlueGraph(self.device)
         self._skip_glued_replay_view = envs.SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW.get()
+        self._dp_local_graph_bucketing = self._resolve_dp_local_graph_bucketing()
         # SGLANG_OPT_DSV41_TARGET_METADATA_EARLY: the verify's inputs and metadata glue
         # graph run on a side stream beside the draft graph (stage_verify_metadata_early).
         self._early_verify_metadata: Optional[EarlyVerifyMetadata] = (
@@ -1651,7 +1653,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self._stage_ragged_verify_layout(ragged_layout, graph_size_key)
         else:
             raw_num_token = raw_bs * self.captured_req_width
-            if self.require_mlp_tp_gather:
+            if self.require_mlp_tp_gather and not self._dp_local_graph_bucketing:
                 max_batch_size = self._max_dp_batch_size(forward_batch)
                 bs = self._pad_to_bucket(max_batch_size, self.capture_bs)
             else:
@@ -1954,6 +1956,57 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 "Pre-planned verify replay skipped its input_ids / positions "
                 "re-copy (first step)."
             )
+
+    def _resolve_dp_local_graph_bucketing(self) -> bool:
+        """Whether each DP rank selects its decode/verify CUDA graph bucket from
+        its own local ``raw_bs`` instead of padding every rank to ``max_dp(bs)``.
+
+        Safe only when every cross-rank op in the captured graph handles
+        variable per-rank token counts (DeepGEMM MegaMoE) and no dp_gather
+        collective runs (attn_tp=1, pp=1, enable_dp_lm_head, no dense MLP
+        layers, and any Engram tables read in place without DP gather)."""
+        if not envs.SGLANG_OPT_DP_LOCAL_DECODE_GRAPH_BUCKETING.get():
+            return False
+        if (
+            not self.require_mlp_tp_gather
+            or self.require_attn_tp_gather
+            or self.enable_two_batch_overlap
+            or self.ragged_verify_mode
+        ):
+            return False
+        from decoupled_engine.srt.layers.moe import get_moe_a2a_backend
+
+        if not get_moe_a2a_backend().is_megamoe():
+            return False
+        parallel = get_parallel()
+        if (
+            parallel.attn_dp_size <= 1
+            or parallel.attn_tp_size != 1
+            or parallel.pp_size != 1
+        ):
+            return False
+        server_args = getattr(self.model_runner, "server_args", None)
+        if not getattr(server_args, "enable_dp_lm_head", False):
+            return False
+        model_config = getattr(self.model_runner, "model_config", None)
+        if int(getattr(model_config, "first_k_dense_replace", 0) or 0) != 0:
+            return False
+        model = getattr(self.model_runner, "model", None)
+        inner = getattr(model, "model", None)
+        layers = getattr(inner, "layers", None)
+        if layers is not None:
+            for layer in layers:
+                engram = getattr(layer, "engram", None)
+                if engram is not None and not getattr(
+                    getattr(engram, "embed", None), "reads_in_place", False
+                ):
+                    return False
+        logger.info(
+            "Decode CUDA graph per-rank DP bucketing enabled "
+            "(MegaMoE, local raw_bs, worker=%s).",
+            "draft" if self.model_runner.is_draft_worker else "target",
+        )
+        return True
 
     def _resolve_skips_prefilled_inputs(self) -> bool:
         """The DSpark target verify runner, whose verify batches are pre-planned by

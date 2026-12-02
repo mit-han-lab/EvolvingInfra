@@ -3046,6 +3046,12 @@ class Envs:
     # right after the hash, so the reads overlap the layers before each engram
     # layer (EngramPrefetch); decode and verify steps look up at the layer.
     SGLANG_OPT_DSV41_ENGRAM_PREFETCH = EnvBool(True)
+    # Opt-in: bucket each DP-attention decode/verify rank to its own local
+    # raw_bs CUDA graph instead of padding every rank to max_dp(bs) when
+    # MegaMoE handles variable per-rank token counts and no dp_gather runs
+    # (attn_tp=1, pp=1, enable_dp_lm_head, first_k_dense_replace=0, in-place
+    # Engram tables).
+    SGLANG_OPT_DP_LOCAL_DECODE_GRAPH_BUCKETING = EnvBool(False)
     # Opt-in: also enable EngramPrefetch side-stream overlap on decode and
     # target-verify steps (captured natively into full decode CUDA graphs as
     # fork/join stream events, hiding host-NUMA engram_gather_peer behind
