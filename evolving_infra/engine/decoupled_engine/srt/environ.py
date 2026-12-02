@@ -1674,6 +1674,13 @@ class Envs:
     # (scheduler_components/finish_release_queue.py). Needs the deferred
     # write submit (6h). 0: off.
     SGLANG_FINISH_RELEASE_TOKENS_PER_PASS = EnvInt(0)
+    # Opt-in: defer symmetric P-leg RELEASED export KV releases
+    # (_symmetric_free_exported) through FinishReleaseQueue (when
+    # SGLANG_FINISH_RELEASE_TOKENS_PER_PASS > 0 and DeferredWriteSubmit is
+    # active), moving tree checkpoint/insert + HiCache backup out of
+    # symmetric_pre_schedule before the DP gather into the post-launch flush
+    # shadow. Default off.
+    SGLANG_OPT_DEFER_EXPORT_RELEASE = EnvBool(False)
     # > 0: the deferred write submit's flush after a launch runs its optional
     # host work (the finish releases, the host-tier top-up, the pacing pump
     # below its backlog bound) only while the forward the loop processes next

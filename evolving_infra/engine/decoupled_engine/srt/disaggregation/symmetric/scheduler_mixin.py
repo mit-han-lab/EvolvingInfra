@@ -1883,15 +1883,30 @@ class SchedulerSymmetricMixin:
                 self.export_table.drop_swa_branch_window(req)
                 release_kv_cache(req, self.tree_cache, checkpoint=False)
             else:
-                if (
+                has_swa_branch_window = (
                     req.swa_branching_seqlen is not None
                     and req.swa_branching_seqlen > req.cache_protected_len
-                ):
+                )
+                if has_swa_branch_window:
                     # A standard prefill's chunk insert caches the SWA window at
                     # the branching point; the finish insert stops there instead.
                     with self.export_table.swa_branch_window_open(req):
                         maybe_cache_unfinished_req(req, self.tree_cache)
-                release_kv_cache(req, self.tree_cache, checkpoint=True)
+                finish_releases = (
+                    getattr(
+                        getattr(self, "batch_result_processor", None),
+                        "finish_releases",
+                        None,
+                    )
+                    if envs.SGLANG_OPT_DEFER_EXPORT_RELEASE.get()
+                    and reason == RELEASED
+                    and not has_swa_branch_window
+                    else None
+                )
+                if finish_releases is None or not finish_releases.defer(
+                    req, checkpoint=True
+                ):
+                    release_kv_cache(req, self.tree_cache, checkpoint=True)
 
     def _symmetric_import_fallback(self: Scheduler, req: Req, reason: str) -> None:
         """Import failed / timed out: recompute locally."""
