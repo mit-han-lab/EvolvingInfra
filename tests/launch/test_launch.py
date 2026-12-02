@@ -364,10 +364,11 @@ def test_v41_6p6d_config_is_a_static_dp4_split(stack):
     assert decode_env["SGLANG_SYMMETRIC_IMPORT_HEADROOM_SWA_TOKENS"] == "32768"
     assert decode_env["SGLANG_SYMMETRIC_IMPORT_ADMITS_PER_PASS"] == "1"
     assert not any(k.startswith("SGLANG_SYMMETRIC_IMPORT_") for k in prefill_env)
-    # A write-through goes out in 32 MiB slices a flush, with host-tier room kept ahead of it, and that optional
-    # flush work runs while the forward in flight runs: a finished request's on decode, each chunk's on prefill.
+    # Prefill keeps 32 MiB SM-copy pacing; decode uses unpaced Copy-Engine staged batch DMA (0) to avoid
+    # 512 MiB WritePacer backlog-drain stalls across lockstep ranks. Both keep host-tier headroom and slack gating.
+    assert prefill_env["SGLANG_HICACHE_WRITE_PACE_BYTES"] == "33554432"
+    assert decode_env["SGLANG_HICACHE_WRITE_PACE_BYTES"] == "0"
     for env in (prefill_env, decode_env):
-        assert env["SGLANG_HICACHE_WRITE_PACE_BYTES"] == "33554432"
         assert env["SGLANG_HICACHE_HOST_HEADROOM_TOKENS"] == "1048576"
         assert env["SGLANG_FLUSH_SLACK_MAX_HOLD"] == "8"
     # A finished request's release runs at the next flush, at most 128 K prompt tokens of releases a flush.

@@ -46,13 +46,11 @@ and score it with `benchmarks/replay/score.py <dir> --skip-s 1800 --window-s 360
 [`v41-flash.yaml`](v41-flash.yaml) serves DeepSeek-V4.1-Flash with one worker per 4-GPU node:
 DP attention over the node's 4 GPUs, experts over the same 4 GPUs (EP4, DeepGEMM Mega MoE),
 DSpark speculative decoding with 5 drafts, and DeepSeek's EPLB values for each starting role
-(`roles`). A decode worker writes a finished request's KV through to its host tier with SM
-kernels (`SGLANG_HICACHE_WRITE_BACK_SM_COPY`): the staged copy-engine path issues one copy per
-small page of the DSv4 pools on the scheduler thread, which every DP rank of the worker waits
-for. That write-through is a whole prompt's KV. Each pass sends at most 32 MiB of it
-(`SGLANG_HICACHE_WRITE_PACE_BYTES`), and each pass keeps host-tier room ahead of it
-(`SGLANG_HICACHE_HOST_HEADROOM_TOKENS`), so no rank's step carries a whole copy or its host-tier
-eviction. The finished request's release itself (its prompt's tree insert and backup) runs right
+(`roles`). A decode worker writes a finished request's KV through to its host tier with staged
+batch Copy-Engine DMA (`SGLANG_HICACHE_WRITE_BACK_SM_COPY=0`, `SGLANG_OPT_HICACHE_STAGED_BATCH_ALL_SIZES=1`,
+unpaced `SGLANG_HICACHE_WRITE_PACE_BYTES=0`), avoiding SM wave contention across lockstep ranks and
+512 MiB write-pacer backlog drains while each pass keeps host-tier room ahead of it
+(`SGLANG_HICACHE_HOST_HEADROOM_TOKENS`), so no rank's step carries a host-tier eviction. The finished request's release itself (its prompt's tree insert and backup) runs right
 after the next launch, at most 128 K prompt tokens of releases a pass
 (`SGLANG_FINISH_RELEASE_TOKENS_PER_PASS`), not between the forward's wait and that launch. A new
 request's import admission runs there too, once a pass, not at its arrival
@@ -65,8 +63,7 @@ sharded over its 4 GPUs, in either role ([DeepSeek-V4.1 Engram tables](../../doc
 their 51 GB per GPU go to the KV cache. A prefill worker reads an exported chunk's page ids and
 generations on a copy-engine side stream (`SGLANG_SYMMETRIC_PUBLISH_ASYNC_READBACK`), so its
 scheduler thread does not wait for the forward it has just launched. It writes each chunk's KV
-through to its host tier as a decode worker writes a finished request's: SM kernels, at most
-32 MiB a pass, host-tier room kept ahead, only while the rank is ahead of its GPU (the staged path
+through to its host tier with SM kernels, at most 32 MiB a pass, host-tier room kept ahead, only while the rank is ahead of its GPU (the staged path
 took ~100 ms of the scheduler thread a pass, right after the launch).
 [`v41-flash-6p6d-ep4.yaml`](v41-flash-6p6d-ep4.yaml) is a static split on 12 nodes,
 6 prefill and 6 decode workers, with the EOS masked for trace replay. Its engines log a

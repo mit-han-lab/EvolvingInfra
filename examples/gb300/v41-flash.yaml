@@ -121,10 +121,12 @@ roles:
       # A burst of imports on one rank is admitted one per pass, not all in the same pass.
       SGLANG_SYMMETRIC_IMPORT_ADMITS_PER_PASS: 1
       # A finished request's write-through backs up its whole prompt (~70 MB at c=3072). Host-tier room is freed
-      # ahead of it, right after each launch, and its SM copy goes out in slices of at most 32 MiB a pass
-      # (scheduler_components/deferred_write_submit.py), so no rank's step carries a whole backup.
+      # ahead of it, right after each launch. Under Copy-Engine staged batch DMA (SM_COPY=0 + STAGED_BATCH_ALL_SIZES=1,
+      # 0 SMs during D2H), keep write-through unpaced (0): the legacy 32 MiB SM-copy pacer hits its 512 MiB backlog
+      # limit under high decode concurrency and drains 16+ slices synchronously (~32-54 ms stall across lockstep ranks);
+      # setting 0 cut decode step -4.5% (6P:6D c=4096) and -18.9% to -40.6% (7P:5D c=4096/5120) with sync_ahead -40% to -74%.
       SGLANG_HICACHE_HOST_HEADROOM_TOKENS: 1048576
-      SGLANG_HICACHE_WRITE_PACE_BYTES: 33554432
+      SGLANG_HICACHE_WRITE_PACE_BYTES: 0
       # The finished request's release itself (tree insert of its prompt, KV events, backup) runs right after the
       # next launch, not between the forward's wait and that launch; at most 128 K prompt tokens of it a pass, so
       # a rank that finishes several long prompts in one step spreads them (scheduler_components/finish_release_queue.py).
