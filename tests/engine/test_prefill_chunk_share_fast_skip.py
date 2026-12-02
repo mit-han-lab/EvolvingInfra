@@ -32,6 +32,7 @@ class _FakeTreeCache:
     def __init__(self):
         self.insert_epoch = 0
         self.buffer_pipeline = None
+        self.storage_prefetch_retries = None
         self.disable = False
 
     def has_ongoing_prefetch(self, handle):
@@ -50,12 +51,15 @@ class _FakeReq:
         self.storage_hit_length = 0
         self.num_matched_prefix_tokens = 0
         self.chunk_share_matched = False
+        self.chunk_share_left = None
+        self.inflight_middle_chunks = 0
         self.multimodal_inputs = None
         self.is_retracted = False
         self.token_indices_to_pool = None
         self.beam_group = None
         self.lora_id = None
         self.kv = SimpleNamespace(holds_kv=False, holds_mamba=False)
+        self.time_stats = SimpleNamespace(set_forward_entry_time=lambda *a, **k: None)
         self._target_prefix = prefix_len
         self._target_host_hit = host_hit
         self.init_calls = 0
@@ -73,6 +77,9 @@ class _FakeAdder:
     def __init__(self, rem_chunk_tokens, chunked_still_active=True):
         self.rem_chunk_tokens = rem_chunk_tokens
         self.can_run_list = []
+        self.preempt_list = []
+        self.load_back_stats = {}
+        self.new_chunked_req = None
         self.chunked_req_limit = None
         self.added_reqs = []
         self._chunked_still_active = chunked_still_active
@@ -100,6 +107,12 @@ def _make_scheduler(tree_cache, waiting_queue, chunked_req, rem_chunk_tokens, *,
     sched.tree_cache = tree_cache
     sched.waiting_queue = waiting_queue
     sched.chunked_req = chunked_req
+    sched.grammar_manager = SimpleNamespace(has_waiting_grammars=lambda: False)
+    sched.is_hybrid_swa = False
+    sched.load_back_admission_stats = {}
+    sched.model_config = None
+    sched.enable_overlap = True
+    sched.spec_algorithm = None
     sched.enable_priority_preemption = False
     sched.min_free_slots_delayer = None
     sched.dynamic_chunk_sizer = None
@@ -163,7 +176,7 @@ def _run_prefill_scan(sched, monkeypatch):
 
     monkeypatch.setattr(sched_mod.ScheduleBatch, "init_new", staticmethod(_capture_batch))
     try:
-        sched._get_new_batch_prefill_raw(running, prefill_delayer_single_pass=False)
+        sched._get_new_batch_prefill_raw(None, running)
     except _Done:
         pass
     return admitted.get("reqs", [])

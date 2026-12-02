@@ -88,7 +88,7 @@ def test_default_off_releases_immediately(monkeypatch):
     )
     sched, queue = _make_scheduler(deferred)
     req = _make_req()
-    scheduler_mixin.SymmetricSchedulerMixin._symmetric_free_exported(sched, req, RELEASED)
+    scheduler_mixin.SchedulerSymmetricMixin._symmetric_free_exported(sched, req, RELEASED)
     assert immediate == [("req-1", True)]
     assert len(queue) == 0
     assert deferred == []
@@ -105,7 +105,7 @@ def test_enabled_defers_released_export_to_finish_release_queue(monkeypatch):
     )
     sched, queue = _make_scheduler(deferred)
     req = _make_req(owned=16384)
-    scheduler_mixin.SymmetricSchedulerMixin._symmetric_free_exported(sched, req, RELEASED)
+    scheduler_mixin.SchedulerSymmetricMixin._symmetric_free_exported(sched, req, RELEASED)
     assert immediate == []
     assert len(queue) == 1
     assert queue.pending_tokens == 16384
@@ -131,20 +131,20 @@ def test_enabled_keeps_abort_timeout_and_swa_branch_immediate(monkeypatch):
     sched, queue = _make_scheduler(deferred)
 
     # 1. Aborted request releases immediately without checkpoint.
-    scheduler_mixin.SymmetricSchedulerMixin._symmetric_free_exported(
+    scheduler_mixin.SchedulerSymmetricMixin._symmetric_free_exported(
         sched, _make_req(aborted=True), RELEASED
     )
     # 2. Non-RELEASED export timeout releases immediately.
-    scheduler_mixin.SymmetricSchedulerMixin._symmetric_free_exported(
+    scheduler_mixin.SchedulerSymmetricMixin._symmetric_free_exported(
         sched, _make_req(), EXPORT_TIMEOUT
     )
     # 3. Active SWA branch window releases immediately.
-    scheduler_mixin.SymmetricSchedulerMixin._symmetric_free_exported(
+    scheduler_mixin.SchedulerSymmetricMixin._symmetric_free_exported(
         sched, _make_req(swa_branch=4096, protected=1024), RELEASED
     )
     # 4. Disabled FinishReleaseQueue falls back to immediate release.
     queue.enabled = False
-    scheduler_mixin.SymmetricSchedulerMixin._symmetric_free_exported(
+    scheduler_mixin.SchedulerSymmetricMixin._symmetric_free_exported(
         sched, _make_req(), RELEASED
     )
 
