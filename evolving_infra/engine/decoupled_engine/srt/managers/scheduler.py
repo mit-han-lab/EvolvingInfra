@@ -5494,6 +5494,20 @@ class Scheduler(
             and envs.SGLANG_PREFILL_CHUNK_SHARE.get() > 0
             else 0
         )
+        fast_skip_enabled = (
+            share_skips > 0
+            and envs.SGLANG_OPT_PREFILL_CHUNK_SHARE_FAST_SKIP.get()
+            and not self.enable_hicache_storage
+            and not self.enable_lmcache
+            and not need_mode
+            and getattr(self, "bootstrap_prefetch", None) is None
+            and getattr(self, "jit_pull", None) is None
+        )
+        tree_insert_epoch = (
+            getattr(self.tree_cache, "insert_epoch", None)
+            if fast_skip_enabled
+            else None
+        )
         # Get requests from the waiting queue to a new prefill batch
         for req in scan_order:
             # A spent pass budget admits no one, even before the first
@@ -5551,7 +5565,37 @@ class Scheduler(
                     # marks the staged span below once it is surfaced.
                     req.host_hit_is_storage = False
 
+            if (
+                fast_skip_enabled
+                and share_skips > 0
+                and adder.rem_chunk_tokens is not None
+                and tree_insert_epoch is not None
+                and getattr(req, "_chunk_share_match_epoch", None) == tree_insert_epoch
+                and not req.output_ids
+                and req.multimodal_inputs is None
+                and not req.is_retracted
+                and not req.kv.holds_mamba
+                and req.storage_hit_length == 0
+                and getattr(req, "full_untruncated_fill_ids", None) is not None
+                and len(req.full_untruncated_fill_ids)
+                - req.prefix_len
+                - req.host_hit_length
+                > adder.rem_chunk_tokens
+            ):
+                share_skips -= 1
+                continue
+
             req.init_next_round_input(self.tree_cache)
+            if (
+                fast_skip_enabled
+                and tree_insert_epoch is not None
+                and not req.output_ids
+                and req.multimodal_inputs is None
+                and not req.is_retracted
+                and not req.kv.holds_mamba
+                and req.storage_hit_length == 0
+            ):
+                req._chunk_share_match_epoch = tree_insert_epoch
             # Late D, symmetric: the tokens this start must leave to a
             # memory-blocked claim (with escalation); 0 otherwise.
             reserve = (

@@ -634,6 +634,17 @@ class SchedulePolicy:
         if ongoing is not None and ongoing(getattr(req, "cache_request_handle", None)):
             return
         req.init_next_round_input(tree_cache, cow_mamba=False)
+        if envs.SGLANG_OPT_PREFILL_CHUNK_SHARE_FAST_SKIP.get():
+            insert_epoch = getattr(tree_cache, "insert_epoch", None)
+            if (
+                insert_epoch is not None
+                and not getattr(req, "output_ids", None)
+                and getattr(req, "multimodal_inputs", None) is None
+                and not getattr(req, "is_retracted", False)
+                and not getattr(getattr(req, "kv", None), "holds_mamba", False)
+                and getattr(req, "storage_hit_length", 0) == 0
+            ):
+                req._chunk_share_match_epoch = insert_epoch
 
     @staticmethod
     def _sort_by_longest_prefix(

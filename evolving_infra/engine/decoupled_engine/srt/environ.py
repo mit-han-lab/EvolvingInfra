@@ -918,6 +918,13 @@ class Envs:
     # passes again, so it ends at most that fraction later than under plain FCFS.
     # 0: no cap.
     SGLANG_PREFILL_CHUNK_SHARE_ALLOWANCE = EnvFloat(0.0)
+    # Opt-in: during FCFS chunk-sharing scans (SGLANG_PREFILL_CHUNK_SHARE > 0),
+    # skip redundant radix-tree init_next_round_input() lookups for waiting
+    # requests that already failed the chunk-share fit test at the current
+    # UnifiedRadixCache.insert_epoch and still exceed adder.rem_chunk_tokens
+    # (evictions can only reduce cached prefix length, never increase it).
+    # Default off.
+    SGLANG_OPT_PREFILL_CHUNK_SHARE_FAST_SKIP = EnvBool(False)
     SGLANG_INIT_NEW_TOKEN_RATIO = EnvFloat(0.7)
     SGLANG_MIN_NEW_TOKEN_RATIO_FACTOR = EnvFloat(0.14)
     SGLANG_NEW_TOKEN_RATIO_DECAY_STEPS = EnvInt(600)

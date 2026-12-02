@@ -453,6 +453,9 @@ class UnifiedRadixCache(BasePrefixCache):
         self.enable_kv_session_retention = getattr(
             params, "enable_kv_session_retention", False
         )
+        # Monotonic counter bumped whenever new prefix tokens enter the tree
+        # (insert, host insert, reset); used by SGLANG_OPT_PREFILL_CHUNK_SHARE_FAST_SKIP.
+        self.insert_epoch: int = 0
         if self.enable_kv_session_retention and (
             self.tree_components != (ComponentType.FULL,)
             or self.enable_session_radix_cache
@@ -2088,6 +2091,7 @@ class UnifiedRadixCache(BasePrefixCache):
         self._reset_full()
         if self.peer_kv_servicer is not None:
             self.peer_kv_servicer.push_clear()
+        self.insert_epoch += 1
 
     def _reset_full(self) -> None:
         """Full reset: destroy entire tree and all state."""
@@ -2523,6 +2527,7 @@ class UnifiedRadixCache(BasePrefixCache):
             gate.promote(self.tree_core.node_by_id(result.last_device_node))
         if self.kv_sessions is not None:
             self.kv_sessions.materialized(result.last_device_node)
+        self.insert_epoch += 1
         return result
 
     @rank_consensus(same_params=True, same_results=True)
@@ -5218,6 +5223,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 pool_storage_result=operation.pool_storage_result,
             )
             self._apply_cache_actions(commit_actions)
+            self.insert_epoch += 1
             # The commit emits via commit_actions only; the walk's were applied above.
             assert not insert_result.cache_actions
 
