@@ -900,7 +900,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         ):
             return False
 
-        if self.require_mlp_tp_gather:
+        if self.require_mlp_tp_gather and not self._dp_local_graph_bucketing:
             cuda_graph_bs = self._max_dp_batch_size(forward_batch)
         else:
             cuda_graph_bs = forward_batch.batch_size
@@ -1967,44 +1967,66 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         layers, and any Engram tables read in place without DP gather)."""
         if not envs.SGLANG_OPT_DP_LOCAL_DECODE_GRAPH_BUCKETING.get():
             return False
+        worker = "draft" if self.model_runner.is_draft_worker else "target"
+
+        def _reject(reason: str) -> bool:
+            logger.info(
+                "Decode CUDA graph per-rank DP bucketing off (worker=%s): %s.",
+                worker,
+                reason,
+            )
+            return False
+
         if (
             not self.require_mlp_tp_gather
             or self.require_attn_tp_gather
             or self.enable_two_batch_overlap
             or self.ragged_verify_mode
         ):
-            return False
+            return _reject(
+                f"gather/mode flags (mlp_gather={self.require_mlp_tp_gather}, "
+                f"attn_gather={self.require_attn_tp_gather}, "
+                f"tbo={self.enable_two_batch_overlap}, "
+                f"ragged={self.ragged_verify_mode})"
+            )
         from decoupled_engine.srt.layers.moe import get_moe_a2a_backend
 
         if not get_moe_a2a_backend().is_megamoe():
-            return False
+            return _reject("MoE A2A backend is not megamoe")
         parallel = get_parallel()
         if (
             parallel.attn_dp_size <= 1
             or parallel.attn_tp_size != 1
             or parallel.pp_size != 1
         ):
-            return False
-        server_args = getattr(self.model_runner, "server_args", None)
-        if not getattr(server_args, "enable_dp_lm_head", False):
-            return False
-        model_config = getattr(self.model_runner, "model_config", None)
-        if int(getattr(model_config, "first_k_dense_replace", 0) or 0) != 0:
-            return False
+            return _reject(
+                f"parallel topology (attn_dp={parallel.attn_dp_size}, "
+                f"attn_tp={parallel.attn_tp_size}, pp={parallel.pp_size})"
+            )
+        if not getattr(parallel, "enable_dp_lm_head", False):
+            return _reject("enable_dp_lm_head is False")
         model = getattr(self.model_runner, "model", None)
-        inner = getattr(model, "model", None)
+        inner = getattr(
+            getattr(model, "language_model", None), "model", None
+        ) or getattr(model, "model", None)
         layers = getattr(inner, "layers", None)
-        if layers is not None:
-            for layer in layers:
-                engram = getattr(layer, "engram", None)
-                if engram is not None and not getattr(
-                    getattr(engram, "embed", None), "reads_in_place", False
-                ):
-                    return False
+        if layers is None:
+            layers = getattr(model, "stages", None)
+        if layers is None or len(layers) == 0:
+            return _reject("model layers/stages not found")
+        for idx, layer in enumerate(layers):
+            mlp = getattr(layer, "mlp", None)
+            if mlp is None or not hasattr(mlp, "experts"):
+                return _reject(f"layer {idx} has non-MoE MLP ({type(mlp).__name__})")
+            engram = getattr(layer, "engram", None)
+            if engram is not None and not getattr(
+                getattr(engram, "embed", None), "reads_in_place", False
+            ):
+                return _reject(f"layer {idx} Engram table does not read in place")
         logger.info(
             "Decode CUDA graph per-rank DP bucketing enabled "
             "(MegaMoE, local raw_bs, worker=%s).",
-            "draft" if self.model_runner.is_draft_worker else "target",
+            worker,
         )
         return True
 

@@ -110,6 +110,33 @@ def test_sampling_accept_graph_selects_prefix_bucket_and_stages_top_k():
         bs=3,
         graph_bs=4,
         top_ks=torch.tensor([1024, 1024, 1024], dtype=torch.int32),
+        uniform_top_k=1024,
         pad_val=1024,
     )
     assert staged.tolist() == [1024, 1024, 1024, 1024]
+    # Repeated uniform call (bs >= 2) must hit the integer cache key without tensor comparison.
+    staged2 = graph._stage_top_ks(
+        bs=3,
+        graph_bs=4,
+        top_ks=torch.tensor([1024, 1024, 1024], dtype=torch.int32),
+        uniform_top_k=1024,
+        pad_val=1024,
+    )
+    assert staged2.tolist() == [1024, 1024, 1024, 1024]
+    # Repeated non-uniform calls with multi-element tensors must refresh cleanly without raising.
+    staged3 = graph._stage_top_ks(
+        bs=3,
+        graph_bs=4,
+        top_ks=torch.tensor([64, 128, 1024], dtype=torch.int32),
+        uniform_top_k=None,
+        pad_val=1024,
+    )
+    assert staged3.tolist() == [64, 128, 1024, 1024]
+    staged4 = graph._stage_top_ks(
+        bs=3,
+        graph_bs=4,
+        top_ks=torch.tensor([32, 256, 512], dtype=torch.int32),
+        uniform_top_k=None,
+        pad_val=512,
+    )
+    assert staged4.tolist() == [32, 256, 512, 512]

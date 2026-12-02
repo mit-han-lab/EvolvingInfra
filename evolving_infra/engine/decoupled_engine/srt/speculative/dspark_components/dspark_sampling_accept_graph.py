@@ -225,15 +225,25 @@ class DsparkSamplingAcceptGraph:
         return None
 
     def _stage_top_ks(
-        self, *, bs: int, graph_bs: int, top_ks: torch.Tensor, pad_val: int
+        self,
+        *,
+        bs: int,
+        graph_bs: int,
+        top_ks: torch.Tensor,
+        uniform_top_k: Optional[int],
+        pad_val: int,
     ) -> torch.Tensor:
         buf = self._top_ks_buf
-        key = (bs, graph_bs, top_ks, pad_val)
-        if self._staged_top_ks_key != key:
+        if uniform_top_k is not None:
+            key = ("uniform", graph_bs, int(uniform_top_k))
+            if self._staged_top_ks_key != key:
+                buf[:graph_bs].fill_(int(uniform_top_k))
+                self._staged_top_ks_key = key
+        else:
             buf[:bs].copy_(top_ks.reshape(-1)[:bs].to(buf.dtype))
             if bs < graph_bs:
                 buf[bs:graph_bs].fill_(pad_val)
-            self._staged_top_ks_key = key
+            self._staged_top_ks_key = None
         return buf[:graph_bs]
 
     def run(
@@ -290,6 +300,7 @@ class DsparkSamplingAcceptGraph:
                 bs=bs,
                 graph_bs=graph_bs,
                 top_ks=sampling_info.top_ks,
+                uniform_top_k=uniform_top_k,
                 pad_val=max(pad_val, 1),
             )
             graph_draft_input = GraphDraftInput(

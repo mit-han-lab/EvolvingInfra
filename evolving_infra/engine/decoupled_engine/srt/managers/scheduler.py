@@ -827,7 +827,7 @@ class Scheduler(
             gc.collect()
             gc.freeze()
             gc.disable()
-            if self.tp_rank == 0:
+            if get_parallel().tp_rank == 0:
                 logger.info(
                     "Lockstep GC enabled: frozen/disabled automatic GC, collecting every %d steps.",
                     self._lockstep_gc_interval,

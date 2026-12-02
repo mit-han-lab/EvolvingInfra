@@ -17,15 +17,26 @@ from decoupled_engine.srt.model_executor.runner import decode_cuda_graph_runner 
 
 def _make_runner(
     *,
-    first_k_dense_replace: int = 0,
-    enable_dp_lm_head: bool = True,
+    has_dense_layer: bool = False,
     engram_reads_in_place: bool = True,
+    vl_wrapped: bool = False,
+    draft_stages: bool = False,
     is_draft_worker: bool = False,
 ):
     engram = SimpleNamespace(embed=SimpleNamespace(reads_in_place=engram_reads_in_place))
-    model = SimpleNamespace(
-        model=SimpleNamespace(layers=[SimpleNamespace(engram=None), SimpleNamespace(engram=engram)])
-    )
+    moe_mlp = SimpleNamespace(experts=object())
+    dense_mlp = SimpleNamespace()
+    layer0 = SimpleNamespace(mlp=dense_mlp if has_dense_layer else moe_mlp, engram=None)
+    layer1 = SimpleNamespace(mlp=moe_mlp, engram=engram)
+    if draft_stages:
+        model = SimpleNamespace(stages=[layer0, layer1])
+    else:
+        inner = SimpleNamespace(layers=[layer0, layer1])
+        model = (
+            SimpleNamespace(language_model=SimpleNamespace(model=inner))
+            if vl_wrapped
+            else SimpleNamespace(model=inner)
+        )
     runner = object.__new__(dgr.DecodeCudaGraphRunner)
     runner.require_mlp_tp_gather = True
     runner.require_attn_tp_gather = False
@@ -34,8 +45,10 @@ def _make_runner(
     runner.model_runner = SimpleNamespace(
         is_draft_worker=is_draft_worker,
         spec_algorithm=SimpleNamespace(is_dflash_family=lambda: False),
-        server_args=SimpleNamespace(enable_dp_lm_head=enable_dp_lm_head),
-        model_config=SimpleNamespace(first_k_dense_replace=first_k_dense_replace),
+        server_args=SimpleNamespace(),
+        # Mirrors DeepSeek-V4.1 where HF config carries first_k_dense_replace=3
+        # even though every DeepseekV4DecoderLayer is MoE.
+        model_config=SimpleNamespace(first_k_dense_replace=3),
         model=model,
         hisparse_coordinator=None,
     )
@@ -58,14 +71,37 @@ def test_dp_local_bucketing_guards(monkeypatch):
     monkeypatch.setattr(
         dgr,
         "get_parallel",
-        lambda: SimpleNamespace(attn_dp_size=24, attn_tp_size=1, pp_size=1),
+        lambda: SimpleNamespace(
+            attn_dp_size=24, attn_tp_size=1, pp_size=1, enable_dp_lm_head=True
+        ),
     )
 
     assert _make_runner()._resolve_dp_local_graph_bucketing() is True
-    assert _make_runner(first_k_dense_replace=3)._resolve_dp_local_graph_bucketing() is False
-    assert _make_runner(enable_dp_lm_head=False)._resolve_dp_local_graph_bucketing() is False
+    assert _make_runner(vl_wrapped=True)._resolve_dp_local_graph_bucketing() is True
+    assert _make_runner(draft_stages=True, is_draft_worker=True)._resolve_dp_local_graph_bucketing() is True
+    assert _make_runner(has_dense_layer=True)._resolve_dp_local_graph_bucketing() is False
     assert _make_runner(engram_reads_in_place=False)._resolve_dp_local_graph_bucketing() is False
+    assert (
+        _make_runner(vl_wrapped=True, engram_reads_in_place=False)._resolve_dp_local_graph_bucketing()
+        is False
+    )
 
+    monkeypatch.setattr(
+        dgr,
+        "get_parallel",
+        lambda: SimpleNamespace(
+            attn_dp_size=24, attn_tp_size=1, pp_size=1, enable_dp_lm_head=False
+        ),
+    )
+    assert _make_runner()._resolve_dp_local_graph_bucketing() is False
+
+    monkeypatch.setattr(
+        dgr,
+        "get_parallel",
+        lambda: SimpleNamespace(
+            attn_dp_size=24, attn_tp_size=1, pp_size=1, enable_dp_lm_head=True
+        ),
+    )
     monkeypatch.setattr(
         "decoupled_engine.srt.layers.moe.get_moe_a2a_backend",
         lambda: SimpleNamespace(is_megamoe=lambda: False),
