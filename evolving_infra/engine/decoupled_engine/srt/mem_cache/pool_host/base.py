@@ -32,6 +32,15 @@ HICACHE_HOST_MEMORY_RESERVE_BYTES: int = 10 * (1024**3)
 _WRITE_BACK_STAGING_PAGE_CHUNK = 64
 
 
+def write_back_staging_page_chunk() -> int:
+    """Pages per staged HiCache write-back chunk (default 64; overridden by
+    SGLANG_OPT_HICACHE_STAGED_PAGE_CHUNK when > 0)."""
+    from decoupled_engine.srt.environ import envs
+
+    override = envs.SGLANG_OPT_HICACHE_STAGED_PAGE_CHUNK.get()
+    return override if override > 0 else _WRITE_BACK_STAGING_PAGE_CHUNK
+
+
 def direct_layout_kernel_backup_requested(layout: str) -> bool:
     """SGLANG_HICACHE_DIRECT_LAYOUT_KERNEL_BACKUP for a page_first_direct
     pool on CUDA (the staged write-back kernel is CUDA-only here)."""

@@ -28,6 +28,7 @@ from decoupled_engine.srt.mem_cache.pool_host._kvcacheio import (
 )
 from decoupled_engine.srt.mem_cache.pool_host.base import (
     _WRITE_BACK_STAGING_PAGE_CHUNK,
+    write_back_staging_page_chunk,
     HostKVCache,
     direct_layout_kernel_backup_requested,
     pfd_kernel_backup_ready,
@@ -482,7 +483,9 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         if not self.can_use_write_back_jit:
             return
 
-        self.staging_page_capacity = min(self.page_num, _WRITE_BACK_STAGING_PAGE_CHUNK)
+        self.staging_page_capacity = min(
+            self.page_num, write_back_staging_page_chunk()
+        )
         self.staging_token_capacity = self.staging_page_capacity * self.page_size
         self.staging_buffer = torch.empty(
             (
@@ -519,7 +522,7 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                 f"write-back kernel cannot be built for {page_bytes} B pages "
                 f"(pool {self.pool_label})."
             )
-        capacity = min(self.page_num, _WRITE_BACK_STAGING_PAGE_CHUNK)
+        capacity = min(self.page_num, write_back_staging_page_chunk())
         self.pfd_staging_buffer = torch.empty(
             (capacity, self.layer_num, self.page_size, 1, self.kv_cache_dim),
             dtype=self.dtype,

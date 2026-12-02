@@ -135,13 +135,20 @@ class L2TransferEngine:
                 )
 
     def submit_device_to_host(
-        self, transfers: list[L2Transfer], *, sm_copy: bool = False
+        self,
+        transfers: list[L2Transfer],
+        *,
+        sm_copy: bool = False,
+        start_event=None,
     ) -> TransferCompletion:
         """``sm_copy``: the caller checked that every host pool here supports
         an SM-kernel backup (``supports_sm_copy_backup``) and moved the
         indices for it (host indices on the device)."""
         with self._submission(
-            transfers, self.device_to_host_stream, "device_to_host"
+            transfers,
+            self.device_to_host_stream,
+            "device_to_host",
+            start_event=start_event,
         ) as (transfers, completion):
             for transfer in transfers:
                 if getattr(transfer.host_pool, "_is_dummy", False):

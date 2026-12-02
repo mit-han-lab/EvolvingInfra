@@ -1660,6 +1660,17 @@ class Envs:
     # indexers 17-25.5 KiB) also use a single batched copy-engine transfer (0 SMs)
     # instead of per-page cudaMemcpyAsync or SM copy kernels.
     SGLANG_OPT_HICACHE_STAGED_BATCH_ALL_SIZES = EnvBool(False)
+    # Opt-in: override the HiCache staged write-back page chunk size
+    # (_WRITE_BACK_STAGING_PAGE_CHUNK, default 64 pages). Raising this (e.g.
+    # 256) cuts staged gather + cudaMemcpyBatchAsync launch iterations 4x for
+    # large finished prompts at modest extra device staging VRAM. 0: default 64.
+    SGLANG_OPT_HICACHE_STAGED_PAGE_CHUNK = EnvInt(0)
+    # Opt-in: offload unpaced HiCacheController.start_writing() merge, index
+    # preparation, and device-to-host DMA submission onto a dedicated single
+    # background worker thread, removing synchronous write.flush_submit host
+    # stalls from the scheduler thread while preserving exact FIFO ack_write_queue
+    # ordering and stream fences. Default off.
+    SGLANG_OPT_HICACHE_ASYNC_WRITE_SUBMIT = EnvBool(False)
     # Write-through pacing, for a loop with the deferred write submit
     # (scheduler_components/deferred_write_submit.py). Free host-tier tokens
     # (the anchor pool) kept ahead of the write-throughs: each flush, right

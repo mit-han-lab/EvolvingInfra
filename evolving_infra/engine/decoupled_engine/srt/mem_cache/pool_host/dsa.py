@@ -24,6 +24,7 @@ from decoupled_engine.srt.mem_cache.pool_host._kvcacheio import (
 )
 from decoupled_engine.srt.mem_cache.pool_host.base import (
     _WRITE_BACK_STAGING_PAGE_CHUNK,
+    write_back_staging_page_chunk,
     HostKVCache,
     direct_layout_kernel_backup_requested,
     host_memory_budget_bytes,
@@ -363,7 +364,7 @@ class DSAIndexerPoolHost(HostKVCache):
             element_size=self.indexer_page_stride_size * self.indexer_dtype.itemsize,
         )
         staging_page_capacity = min(
-            self.indexer_page_num, _WRITE_BACK_STAGING_PAGE_CHUNK
+            self.indexer_page_num, write_back_staging_page_chunk()
         )
         self.staging_buffer = torch.empty(
             (
@@ -397,7 +398,7 @@ class DSAIndexerPoolHost(HostKVCache):
                 f"write-back kernel cannot be built for {page_bytes} B DSA "
                 "indexer pages."
             )
-        capacity = min(self.indexer_page_num, _WRITE_BACK_STAGING_PAGE_CHUNK)
+        capacity = min(self.indexer_page_num, write_back_staging_page_chunk())
         self.pfd_staging_buffer = torch.empty(
             (capacity, self.layer_num, 1, self.indexer_page_stride_size),
             dtype=self.indexer_dtype,

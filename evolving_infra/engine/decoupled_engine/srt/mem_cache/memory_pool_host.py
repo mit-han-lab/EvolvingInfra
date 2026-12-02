@@ -72,6 +72,7 @@ logger = logging.getLogger(__name__)
 from decoupled_engine.srt.mem_cache.pool_host import HostKVCache
 from decoupled_engine.srt.mem_cache.pool_host.base import (
     _WRITE_BACK_STAGING_PAGE_CHUNK,
+    write_back_staging_page_chunk,
     host_memory_budget_bytes,
     ranks_per_host,
     synchronized,
@@ -640,7 +641,9 @@ class DeepSeekV4PagedHostPool(_DSV4TailHostMixin, HiSparseHostPoolMixin, HostKVC
         ):
             return
 
-        staging_page_capacity = min(self.num_host_pages, _WRITE_BACK_STAGING_PAGE_CHUNK)
+        staging_page_capacity = min(
+            self.num_host_pages, write_back_staging_page_chunk()
+        )
         if self.tail_layout is not None:
             self._init_tail_staging(staging_page_capacity)
             return
@@ -1324,7 +1327,9 @@ class DeepSeekV4StateHostPool(_DSV4TailHostMixin, HostKVCache):
         ):
             return
 
-        staging_page_capacity = min(self.num_host_pages, _WRITE_BACK_STAGING_PAGE_CHUNK)
+        staging_page_capacity = min(
+            self.num_host_pages, write_back_staging_page_chunk()
+        )
         if self.tail_layout is not None:
             self._init_tail_staging(staging_page_capacity)
             return
