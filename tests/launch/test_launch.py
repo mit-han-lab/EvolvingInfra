@@ -332,7 +332,10 @@ def test_v41_6p6d_config_is_a_static_dp4_split(stack):
     # decode uses staged batch DMA for all DSv4 pool sizes (zero SM wave contention across lockstep ranks).
     assert decode_env["SGLANG_HICACHE_WRITE_BACK_SM_COPY"] == "0"
     assert decode_env["SGLANG_OPT_HICACHE_STAGED_BATCH_ALL_SIZES"] == "1"
+    assert decode_env["SGLANG_OPT_HICACHE_STAGED_PAGE_CHUNK"] == "256"
+    assert decode_env["SGLANG_OPT_HICACHE_ASYNC_WRITE_SUBMIT"] == "1"
     assert prefill_env["SGLANG_HICACHE_WRITE_BACK_SM_COPY"] == "1"
+    assert "SGLANG_OPT_HICACHE_ASYNC_WRITE_SUBMIT" not in prefill_env
     tpot_parity_flags = (
         "SGLANG_OPT_DSV41_DECODE_GRAPH_HYGIENE",
         "SGLANG_OPT_DSV41_DSPARK_MEGA_ATTN",
@@ -344,12 +347,17 @@ def test_v41_6p6d_config_is_a_static_dp4_split(stack):
     )
     assert all(decode_env[k] == "1" for k in tpot_parity_flags)
     assert decode_env["SGLANG_OPT_LOCKSTEP_GC_INTERVAL"] == "500"
+    assert prefill_env["SGLANG_OPT_LOCKSTEP_GC_INTERVAL"] == "500"
     assert not any(k in prefill_env for k in tpot_parity_flags)
     assert prefill_env["SGLANG_SYMMETRIC_PUBLISH_ASYNC_READBACK"] == "1"
+    assert prefill_env["SGLANG_OPT_PUBLISH_READBACK_CACHE_GEN"] == "1"
     assert "SGLANG_SYMMETRIC_PUBLISH_ASYNC_READBACK" not in decode_env
+    assert "SGLANG_OPT_PUBLISH_READBACK_CACHE_GEN" not in decode_env
     # A long prompt's chunks share each pass with the waiting prompts that fit; only prefill workers chunk prompts.
     assert prefill_env["SGLANG_PREFILL_CHUNK_SHARE"] == "0.5"
+    assert prefill_env["SGLANG_OPT_PREFILL_CHUNK_SHARE_FAST_SKIP"] == "1"
     assert "SGLANG_PREFILL_CHUNK_SHARE" not in decode_env
+    assert "SGLANG_OPT_PREFILL_CHUNK_SHARE_FAST_SKIP" not in decode_env
     # A chunked prompt is passed by at most a tenth of its own uncached tokens.
     assert prefill_env["SGLANG_PREFILL_CHUNK_SHARE_ALLOWANCE"] == "0.1"
     assert "SGLANG_PREFILL_CHUNK_SHARE_ALLOWANCE" not in decode_env
@@ -371,9 +379,11 @@ def test_v41_6p6d_config_is_a_static_dp4_split(stack):
     for env in (prefill_env, decode_env):
         assert env["SGLANG_HICACHE_HOST_HEADROOM_TOKENS"] == "1048576"
         assert env["SGLANG_FLUSH_SLACK_MAX_HOLD"] == "8"
-    # A finished request's release runs at the next flush, at most 128 K prompt tokens of releases a flush.
+    # Finished decode requests and RELEASED prefill exports run their KV checkpoints at the next flush shadow.
     assert decode_env["SGLANG_FINISH_RELEASE_TOKENS_PER_PASS"] == "131072"
-    assert "SGLANG_FINISH_RELEASE_TOKENS_PER_PASS" not in prefill_env
+    assert prefill_env["SGLANG_FINISH_RELEASE_TOKENS_PER_PASS"] == "262144"
+    assert prefill_env["SGLANG_OPT_DEFER_EXPORT_RELEASE"] == "1"
+    assert "SGLANG_OPT_DEFER_EXPORT_RELEASE" not in decode_env
     # DSpark's draft-to-verify glue switches: decode steps only.
     dspark_glue = ("SGLANG_OPT_DSV41_TARGET_VERIFY_METADATA_GLUE", "SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW",
                    "SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE", "SGLANG_OPT_DSV41_DSPARK_MID_FOLD",

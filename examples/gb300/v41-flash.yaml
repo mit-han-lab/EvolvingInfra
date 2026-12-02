@@ -72,14 +72,24 @@ roles:
       SGLANG_HICACHE_HOST_HEADROOM_TOKENS: 1048576
       SGLANG_HICACHE_WRITE_PACE_BYTES: 33554432
       SGLANG_FLUSH_SLACK_MAX_HOLD: 8
+      # Defer RELEASED P-leg export KV checkpoints (tree insert + backup) out of symmetric_pre_schedule before the
+      # DP4 gather barrier into the post-launch flush shadow (256 K prompt tokens per flush), and keep Python GC
+      # synchronized across DP4 prefill ranks every 500 steps to avoid STW gather-barrier skew.
+      SGLANG_OPT_DEFER_EXPORT_RELEASE: 1
+      SGLANG_FINISH_RELEASE_TOKENS_PER_PASS: 262144
+      SGLANG_OPT_LOCKSTEP_GC_INTERVAL: 500
       # An exported chunk's page ids and generations are read on a copy-engine side stream after the last
-      # pre-WAR mark. The scheduler thread then does not wait for the forward it has just launched. Only a
-      # worker that exports P-legs reads them.
+      # pre-WAR mark. Cache each sub-allocator's _page_gen snapshot per mark (batched into the first chunk read)
+      # so chunk and lease generation queries reuse pinned host memory without extra event sync round trips.
       SGLANG_SYMMETRIC_PUBLISH_ASYNC_READBACK: 1
+      SGLANG_OPT_PUBLISH_READBACK_CACHE_GEN: 1
       # FCFS chunk sharing: while a long prompt's 8,192-token chunks run, the waiting prompts that fit whole beside
       # them join each pass in arrival order (none is reordered), and the chunk keeps at least half the pass. Under
       # plain FCFS they waited for all its chunks: at CC c=3072, 98% of the P-legs that queued >= 1 s did so.
+      # Fast-skip avoids re-walking the radix tree on waiting requests already proven too large at the current
+      # UnifiedRadixCache.insert_epoch.
       SGLANG_PREFILL_CHUNK_SHARE: 0.5
+      SGLANG_OPT_PREFILL_CHUNK_SHARE_FAST_SKIP: 1
       # A chunked prompt lets other prompts join its passes up to a tenth of its own uncached tokens, then takes
       # whole passes again: it ends at most 10% later than under plain FCFS, however many short prompts arrive. At CC
       # c=3072 (two same-rack pairs each against chunk sharing alone): server-side TTFT p99 -36% and -30%, prompts
@@ -108,6 +118,8 @@ roles:
       # DMA runs 18x faster on SWA (209 us vs 3.8 ms) with zero SM wave contention.
       SGLANG_HICACHE_WRITE_BACK_SM_COPY: 0
       SGLANG_OPT_HICACHE_STAGED_BATCH_ALL_SIZES: 1
+      SGLANG_OPT_HICACHE_STAGED_PAGE_CHUNK: 256
+      SGLANG_OPT_HICACHE_ASYNC_WRITE_SUBMIT: 1
       # Each decode pass's DP-attention sync rows are gathered one pass ahead, so no rank's launch waits for
       # another rank's import or finish work (scheduler_components/dp_sync_ahead.py).
       SGLANG_DP_SYNC_AHEAD: 1
