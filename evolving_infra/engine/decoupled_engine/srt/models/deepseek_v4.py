@@ -4093,10 +4093,14 @@ class DeepseekV4Model(nn.Module):
             device_module.Stream()
             if _is_cuda
             and self.engram_layout is not None
-            and envs.SGLANG_OPT_DSV41_ENGRAM_PREFETCH.get()
+            and (
+                envs.SGLANG_OPT_DSV41_ENGRAM_PREFETCH.get()
+                or envs.SGLANG_OPT_DSV41_DECODE_ENGRAM_PREFETCH.get()
+            )
             else None
         )
         self._engram_prefetch_layers: Optional[list] = None
+        self._engram_decode_prefetch_layers: Optional[list] = None
 
         if not _is_cuda:
             self.use_fused_mhc_post_pre = (
@@ -4219,29 +4223,46 @@ class DeepseekV4Model(nn.Module):
     def _engram_prefetch(
         self, forward_batch: ForwardBatch, in_graph: bool
     ) -> Optional[EngramPrefetch]:
-        """An EngramPrefetch for a prefill forward when every Engram table reads
-        in place and every Engram layer precedes the bounded-replay tail (whose
-        row selection the prefetched rows would miss); None keeps the lookups at
-        the layers. Decode and verify steps look up a few rows per rank (tens of
-        microseconds per layer): there is nothing to hide, and rows read ahead
-        would only take SMs from layer 0."""
-        if self._engram_prefetch_layers is None:
-            ids = [
-                i
-                for i in range(self.start_layer, self.end_layer)
-                if self.layers[i].engram is not None
-            ]
-            before_tail = self.late_layer_start is None or (
-                ids and max(ids) < self.late_layer_start
-            )
-            self._engram_prefetch_layers = (
-                [self.layers[i].engram for i in ids] if before_tail else []
-            )
-        engrams = self._engram_prefetch_layers
+        """An EngramPrefetch for a prefill forward (and optionally decode/verify
+        when SGLANG_OPT_DSV41_DECODE_ENGRAM_PREFETCH is set) when every Engram
+        table reads in place and (for prefill) precedes any bounded-replay tail;
+        None keeps the lookups at the layers."""
+        is_prefill = forward_batch.forward_mode.is_extend_without_speculative()
+        if is_prefill:
+            if not envs.SGLANG_OPT_DSV41_ENGRAM_PREFETCH.get():
+                return None
+            if self._engram_prefetch_layers is None:
+                ids = [
+                    i
+                    for i in range(self.start_layer, self.end_layer)
+                    if self.layers[i].engram is not None
+                ]
+                before_tail = self.late_layer_start is None or (
+                    ids and max(ids) < self.late_layer_start
+                )
+                self._engram_prefetch_layers = (
+                    [self.layers[i].engram for i in ids] if before_tail else []
+                )
+            engrams = self._engram_prefetch_layers
+        else:
+            if (
+                not envs.SGLANG_OPT_DSV41_DECODE_ENGRAM_PREFETCH.get()
+                or forward_batch.forward_mode.is_idle()
+            ):
+                return None
+            if getattr(self, "_engram_decode_prefetch_layers", None) is None:
+                self._engram_decode_prefetch_layers = [
+                    self.layers[i].engram
+                    for i in range(self.start_layer, self.end_layer)
+                    if self.layers[i].engram is not None
+                ]
+            engrams = self._engram_decode_prefetch_layers
         if (
             self.engram_stream is None
-            or not forward_batch.forward_mode.is_extend_without_speculative()
-            or check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
+            or (
+                is_prefill
+                and check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
+            )
             # Scheduler-staged rows replace the lookup; staging is set up after load.
             or not EngramPrefetch.applies(engrams)
         ):

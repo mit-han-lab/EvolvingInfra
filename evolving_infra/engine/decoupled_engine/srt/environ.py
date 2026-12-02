@@ -3046,6 +3046,11 @@ class Envs:
     # right after the hash, so the reads overlap the layers before each engram
     # layer (EngramPrefetch); decode and verify steps look up at the layer.
     SGLANG_OPT_DSV41_ENGRAM_PREFETCH = EnvBool(True)
+    # Opt-in: also enable EngramPrefetch side-stream overlap on decode and
+    # target-verify steps (captured natively into full decode CUDA graphs as
+    # fork/join stream events, hiding host-NUMA engram_gather_peer behind
+    # preceding decoder layers).
+    SGLANG_OPT_DSV41_DECODE_ENGRAM_PREFETCH = EnvBool(False)
 
     # Kernels and indexer
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)
