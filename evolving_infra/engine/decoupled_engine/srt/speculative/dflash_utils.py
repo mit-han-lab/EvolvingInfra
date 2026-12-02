@@ -10,7 +10,7 @@ from typing import Any, List, Optional, Tuple
 import torch
 import torch.nn.functional as F
 
-from decoupled_engine.kernels.ops.sampling.renorm import top_k_renorm_prob, top_p_renorm_prob
+from decoupled_engine.srt.layers.sampling_renorm import top_k_renorm_prob, top_p_renorm_prob
 from decoupled_engine.kernels.ops.speculative.verify_sampling import (
     tree_speculative_sampling_target_only,
 )
