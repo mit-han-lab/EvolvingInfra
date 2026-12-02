@@ -37,8 +37,10 @@ import torch
 
 from decoupled_engine.kernels.ops.speculative.dspark.blockwise_rejection import RejectionNoise
 from decoupled_engine.srt.distributed.parallel_state import graph_capture
+from decoupled_engine.srt.environ import envs
 from decoupled_engine.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
 from decoupled_engine.srt.speculative.dspark_components.dspark_verify import (
+    BLOCKWISE_TOP_K_MAX,
     AcceptOuts,
     DsparkVerifyEpilogue,
     StaticVerifyIO,
@@ -52,13 +54,21 @@ logger = logging.getLogger(__name__)
 
 class GraphSamplingInfo(msgspec.Struct, frozen=True):
     """The SamplingBatchInfo fields the sampling accept reads, for an all-sampled
-    batch without top-k / top-p."""
+    batch (with optional blockwise top-k truncation)."""
 
     temperatures: torch.Tensor
+    top_ks: Optional[torch.Tensor] = None
     is_all_greedy: bool = False
     is_any_greedy: bool = False
     need_top_k_sampling: bool = False
     need_top_p_sampling: bool = False
+
+
+class GraphDraftInput(msgspec.Struct, frozen=True):
+    """Static top-k bounds read by blockwise_rejection_applies / top_k_thresholds."""
+
+    max_top_k: int = 0
+    uniform_top_k_value: Optional[int] = None
 
 
 def sampling_accept_commit_lens(
@@ -73,6 +83,8 @@ def sampling_accept_commit_lens(
     fused_argmax: bool,
     block_verification: bool,
     rejection_noise: Optional[RejectionNoise],
+    top_ks: Optional[torch.Tensor] = None,
+    graph_draft_input: Optional[GraphDraftInput] = None,
 ) -> Optional[torch.Tensor]:
     """The eager sampling accept and finalize into the epilogue's static buffers;
     returns the gated commit lengths when ``gated``."""
@@ -87,14 +99,23 @@ def sampling_accept_commit_lens(
         greedy_mask=params.greedy_mask[:bs],
         temperatures=params.temperatures[:bs],
         greedy_draft=draft_sampler.greedy_draft,
+        corrected_lse=(
+            None
+            if draft_sampler.greedy_draft or draft_sampler.step_lse is None
+            else draft_sampler.step_lse[:bs]
+        ),
     )
     correct_len, bonus, cap_trim_lens = accept_draft_tokens(
         candidates=io.candidates,
         target_logits=io.logits,
         draft_block=draft_block,
         # params.temperatures is the batch's, clamped at 1e-5 (resolve_draft_params).
-        sampling_info=GraphSamplingInfo(temperatures=params.temperatures[:bs]),
-        draft_input=None,
+        sampling_info=GraphSamplingInfo(
+            temperatures=params.temperatures[:bs],
+            top_ks=top_ks,
+            need_top_k_sampling=top_ks is not None,
+        ),
+        draft_input=graph_draft_input,
         gamma=stride - 1,
         verify_num_draft_tokens=stride,
         fused_argmax=fused_argmax,
@@ -138,15 +159,30 @@ class DsparkSamplingAcceptGraph:
         block_verification: bool,
         device,
         rejection_noise: Optional[RejectionNoise] = None,
+        support_top_k: bool = False,
+        overlap_commit_kv: bool = False,
     ) -> None:
         self._epilogue = epilogue
         self._resolve_draft_sampler = resolve_draft_sampler
         self._tp_sync = tp_sync
         self._fused_argmax = fused_argmax
         self._block_verification = block_verification
+        self._device = device
         self._rejection_noise = rejection_noise
+        self._support_top_k = bool(support_top_k)
+        self._overlap_commit_kv = bool(overlap_commit_kv)
         # The region always commits; padded rows are gated by verify_lens.
         self._gate = torch.ones((1,), dtype=torch.int32, device=device)
+        self._top_ks_buf = (
+            torch.ones((epilogue.max_bs,), dtype=torch.int32, device=device)
+            if self._support_top_k
+            else None
+        )
+        self._staged_top_ks_key: Optional[tuple] = None
+        self._draft_cache_loc_buf: Optional[torch.Tensor] = None
+        self._capture_stream: Optional[torch.cuda.Stream] = None
+        self._proj_stream: Optional[torch.cuda.Stream] = None
+        self._proj_event: Optional[torch.cuda.Event] = None
         self._graphs: dict[Hashable, torch.cuda.CUDAGraph] = {}
         self._warmed_up: set[Hashable] = set()
         self._pool = None
@@ -155,7 +191,62 @@ class DsparkSamplingAcceptGraph:
         # Set by run(): whether this step's region committed the engram history.
         self.committed_engram = False
 
-    def run(self, *, bs: int, target_logits: torch.Tensor) -> Optional[AcceptOuts]:
+    def _select_static_io(
+        self,
+        *,
+        bs: int,
+        target_logits: torch.Tensor,
+        target_hidden: Optional[torch.Tensor],
+        replayed_graph_bs: Optional[int],
+    ) -> Optional[tuple[int, StaticVerifyIO]]:
+        epilogue = self._epilogue
+        candidates = []
+        smallest = min((b for b in epilogue.static_io if b >= bs), default=None)
+        if smallest is not None:
+            candidates.append(smallest)
+        if (
+            replayed_graph_bs is not None
+            and replayed_graph_bs in epilogue.static_io
+            and replayed_graph_bs >= bs
+            and replayed_graph_bs not in candidates
+        ):
+            candidates.append(replayed_graph_bs)
+        for graph_bs in candidates:
+            if replayed_graph_bs is not None and graph_bs > replayed_graph_bs:
+                continue
+            io = epilogue.static_io[graph_bs]
+            if target_logits.data_ptr() != io.logits.data_ptr():
+                continue
+            if target_hidden is not None and (
+                io.hidden is None or target_hidden.data_ptr() != io.hidden.data_ptr()
+            ):
+                continue
+            return graph_bs, io
+        return None
+
+    def _stage_top_ks(
+        self, *, bs: int, graph_bs: int, top_ks: torch.Tensor, pad_val: int
+    ) -> torch.Tensor:
+        buf = self._top_ks_buf
+        key = (bs, graph_bs, top_ks, pad_val)
+        if self._staged_top_ks_key != key:
+            buf[:bs].copy_(top_ks.reshape(-1)[:bs].to(buf.dtype))
+            if bs < graph_bs:
+                buf[bs:graph_bs].fill_(pad_val)
+            self._staged_top_ks_key = key
+        return buf[:graph_bs]
+
+    def run(
+        self,
+        *,
+        bs: int,
+        target_logits: torch.Tensor,
+        target_hidden: Optional[torch.Tensor] = None,
+        sampling_info=None,
+        draft_input=None,
+        replayed_graph_bs: Optional[int] = None,
+        draft_cache_loc: Optional[torch.Tensor] = None,
+    ) -> Optional[AcceptOuts]:
         """This step's accept through the region, or None when the step must take the
         eager path. Reads only host state every TP rank holds identically."""
         if self.disabled:
@@ -166,20 +257,102 @@ class DsparkSamplingAcceptGraph:
         ):
             return None
         epilogue = self._epilogue
-        graph_bs = min((b for b in epilogue.static_io if b >= bs), default=None)
-        if graph_bs is None:
+        selected = self._select_static_io(
+            bs=bs,
+            target_logits=target_logits,
+            target_hidden=target_hidden,
+            replayed_graph_bs=replayed_graph_bs,
+        )
+        if selected is None:
             return None
-        io = epilogue.static_io[graph_bs]
-        # The replayed verify graph must be the one whose buffers were recorded.
-        if target_logits.data_ptr() != io.logits.data_ptr():
-            return None
+        graph_bs, io = selected
+
+        need_top_k = bool(
+            sampling_info is not None and sampling_info.need_top_k_sampling
+        )
+        top_ks_tensor: Optional[torch.Tensor] = None
+        graph_draft_input: Optional[GraphDraftInput] = None
+        topk_key: Hashable = (False, 0, None)
+        if need_top_k:
+            if (
+                not self._support_top_k
+                or self._top_ks_buf is None
+                or draft_input is None
+                or self._rejection_noise is None
+                or self._block_verification
+                or int(draft_input.max_top_k) > BLOCKWISE_TOP_K_MAX
+            ):
+                return None
+            max_top_k = int(draft_input.max_top_k)
+            uniform_top_k = draft_input.uniform_top_k_value
+            pad_val = int(uniform_top_k) if uniform_top_k is not None else max_top_k
+            top_ks_tensor = self._stage_top_ks(
+                bs=bs,
+                graph_bs=graph_bs,
+                top_ks=sampling_info.top_ks,
+                pad_val=max(pad_val, 1),
+            )
+            graph_draft_input = GraphDraftInput(
+                max_top_k=max_top_k, uniform_top_k_value=uniform_top_k
+            )
+            fast_bf16_topk = bool(
+                envs.SGLANG_OPT_DSV41_FAST_TOPK_THRESHOLDS.get()
+                and io.logits.is_cuda
+                and io.logits.dtype == torch.bfloat16
+                and io.logits.stride(-1) == 1
+            )
+            topk_key = (
+                True,
+                0 if fast_bf16_topk else max_top_k,
+                None if fast_bf16_topk else uniform_top_k,
+            )
+
+        cache_loc_override: Optional[torch.Tensor] = None
+        if (
+            draft_cache_loc is not None
+            and draft_cache_loc.data_ptr() != io.out_cache_loc.data_ptr()
+        ):
+            if self._draft_cache_loc_buf is None:
+                self._draft_cache_loc_buf = torch.zeros(
+                    (epilogue.max_bs * epilogue.stride,),
+                    dtype=torch.int64,
+                    device=self._device,
+                )
+            n_real = bs * epilogue.stride
+            self._draft_cache_loc_buf[:n_real].copy_(
+                draft_cache_loc.reshape(-1)[:n_real].to(torch.int64)
+            )
+            cache_loc_override = self._draft_cache_loc_buf[
+                : graph_bs * epilogue.stride
+            ]
+
+        overlap_stream = None
+        overlap_event = None
+        if (
+            self._overlap_commit_kv
+            and epilogue.deferred_commit is None
+            and torch.device(self._device).type == "cuda"
+        ):
+            if self._proj_stream is None:
+                self._proj_stream = torch.cuda.Stream(device=self._device)
+                self._proj_event = torch.cuda.Event()
+            overlap_stream = self._proj_stream
+            overlap_event = self._proj_event
+
         key = (
             graph_bs,
             io.logits.data_ptr(),
+            0 if io.hidden is None else io.hidden.data_ptr(),
             draft_sampler.params.temperatures.data_ptr(),
             0
             if draft_sampler.step_logits is None
             else draft_sampler.step_logits.data_ptr(),
+            0
+            if draft_sampler.step_lse is None
+            else draft_sampler.step_lse.data_ptr(),
+            topk_key,
+            0 if cache_loc_override is None else cache_loc_override.data_ptr(),
+            overlap_stream is not None,
         )
         region = partial(
             epilogue.run_static,
@@ -192,9 +365,14 @@ class DsparkSamplingAcceptGraph:
                 fused_argmax=self._fused_argmax,
                 block_verification=self._block_verification,
                 rejection_noise=self._rejection_noise,
+                top_ks=top_ks_tensor,
+                graph_draft_input=graph_draft_input,
             ),
             gate=self._gate,
-            kv_projected=True,
+            kv_projected=epilogue.deferred_commit is not None,
+            overlap_proj_stream=overlap_stream,
+            overlap_proj_event=overlap_event,
+            cache_loc_override=cache_loc_override,
         )
         self.committed_engram = epilogue.engram_history() is not None
         self._run(key, region)
@@ -221,17 +399,28 @@ class DsparkSamplingAcceptGraph:
             self._pool = torch.cuda.graph_pool_handle()
         graph = torch.cuda.CUDAGraph()
         try:
-            # graph_capture() enables pynccl, which the in-graph accept broadcast needs.
-            with (
-                graph_capture() as ctx,
-                torch.cuda.graph(
+            if self._tp_sync.enabled(SpecTpSyncSite.DSPARK_ACCEPT_SAMPLE):
+                # graph_capture() enables pynccl, which the in-graph accept broadcast needs.
+                with (
+                    graph_capture() as ctx,
+                    torch.cuda.graph(
+                        graph,
+                        pool=self._pool,
+                        stream=ctx.stream,
+                        capture_error_mode="thread_local",
+                    ),
+                ):
+                    region()
+            else:
+                if self._capture_stream is None:
+                    self._capture_stream = torch.cuda.Stream(device=self._device)
+                with torch.cuda.graph(
                     graph,
                     pool=self._pool,
-                    stream=ctx.stream,
+                    stream=self._capture_stream,
                     capture_error_mode="thread_local",
-                ),
-            ):
-                region()
+                ):
+                    region()
         except Exception:
             logger.warning(
                 "DSpark sampling-accept graph capture failed for %s; sampling steps "

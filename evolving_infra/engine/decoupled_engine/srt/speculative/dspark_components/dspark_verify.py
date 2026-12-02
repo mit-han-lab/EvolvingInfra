@@ -645,8 +645,13 @@ class DsparkVerifyEpilogue:
         accept_tail_max_bs: int = 0,
         deferred_commit: Optional[DeferredContextCommit] = None,
         post_fold: bool = False,
+        capture_io_only: bool = False,
     ) -> None:
         self.max_bs = int(max_bs)
+        # When True (SGLANG_OPT_DSV41_DP_SAMPLING_ACCEPT_GRAPH), the target
+        # verify graph only records static_io without running unused greedy
+        # accept kernels; DsparkSamplingAcceptGraph runs the full sampled tail.
+        self.capture_io_only = bool(capture_io_only)
         # SGLANG_OPT_DSV41_DSPARK_POST_FOLD: static graphs also scatter new seq lens
         # and the bonus into the FutureMap's slots; built at the first warmup.
         self._post_fold = bool(post_fold)
@@ -712,6 +717,7 @@ class DsparkVerifyEpilogue:
         self.block_accept_lens_buf = (
             torch.zeros((self.max_bs,), dtype=torch.int32, device=device)
             if envs.SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH.get()
+            or self.capture_io_only
             else None
         )
         # SGLANG_SIMULATE_ACC_LEN: the step's correct length, filled per step.
@@ -795,6 +801,8 @@ class DsparkVerifyEpilogue:
         )
         if capturing:
             self.static_io[bs] = io
+        if self.capture_io_only:
+            return
         committed_engram = self.run_static(
             io, accept=self._accept_static_greedy, gate=self.inject_gate_buf
         )
@@ -802,13 +810,39 @@ class DsparkVerifyEpilogue:
             self.folds_engram_commit = True
 
     def run_static(
-        self, io: StaticVerifyIO, *, accept, gate: torch.Tensor, kv_projected=False
+        self,
+        io: StaticVerifyIO,
+        *,
+        accept,
+        gate: torch.Tensor,
+        kv_projected=False,
+        overlap_proj_stream: Optional[torch.cuda.Stream] = None,
+        overlap_proj_event: Optional[torch.cuda.Event] = None,
+        cache_loc_override: Optional[torch.Tensor] = None,
     ) -> bool:
         """Run ``accept`` into the accept buffers, then the commits gated by ``gate``;
         returns whether the engram history was committed."""
         bs = io.candidates.shape[0]
         verify_lens = self.verify_lens_buf[:bs]
         folds = self.folds_commit
+        commit = self.deferred_commit
+        preprojected_kvs = None
+        if (
+            folds
+            and commit is None
+            and overlap_proj_stream is not None
+            and overlap_proj_event is not None
+            and io.hidden is not None
+            and io.hidden.is_cuda
+        ):
+            pool = self.commit_ctx.resolve_pool()
+            cur_stream = torch.cuda.current_stream()
+            overlap_proj_stream.wait_stream(cur_stream)
+            with torch.cuda.stream(overlap_proj_stream), torch.inference_mode():
+                preprojected_kvs = self.commit_ctx.draft_model.project_commit_kv(
+                    main_hidden=io.hidden, pool=pool
+                )
+                overlap_proj_event.record(overlap_proj_stream)
         gated_commit_lens = accept(io, verify_lens=verify_lens, gate=gate, gated=folds)
         # Both accept branches leave the ungated commit lengths in commit_lens_buf.
         committed_engram = self._commit_engram_history(
@@ -821,14 +855,26 @@ class DsparkVerifyEpilogue:
         if self._post_fold:
             self._scatter_future_relay(io.req_pool_indices, bs)
         if not folds:
+            if preprojected_kvs is not None:
+                torch.cuda.current_stream().wait_event(overlap_proj_event)
             return committed_engram
-        cache_loc = io.out_cache_loc
+        cache_loc = io.out_cache_loc if cache_loc_override is None else cache_loc_override
         state_slot = None
         if self.commit_ctx.kv_injector.swa_ring_size is not None:
             state_slot = (
                 io.req_pool_indices.view(-1, 1).expand(bs, self.stride).reshape(-1)
             )
-        commit = self.deferred_commit
+        if preprojected_kvs is not None:
+            torch.cuda.current_stream().wait_event(overlap_proj_event)
+            self.commit_ctx.kv_injector.store_preprojected_target_hidden(
+                kvs=preprojected_kvs,
+                cache_loc=cache_loc,
+                cache_loc_2d=cache_loc.view(bs, self.stride),
+                positions=io.positions,
+                commit_lens=gated_commit_lens,
+                state_slot=state_slot,
+            )
+            return committed_engram
         if commit is not None and (kv_projected or commit.join_projection()):
             commit.stage(
                 cache_loc=cache_loc,

@@ -85,6 +85,7 @@ from decoupled_engine.srt.speculative.dspark_components.dspark_synthetic_oracle 
     solve_chain_accept_prob,
 )
 from decoupled_engine.srt.speculative.dspark_components.dspark_verify import (
+    BLOCKWISE_TOP_K_MAX,
     CommitInjectCtx,
     DsparkVerifyEpilogue,
     TargetVerifyExecutor,
@@ -410,10 +411,24 @@ class DSparkWorkerV2(BaseSpecWorker):
             and not get_parallel().attn_dp_enabled
             and get_parallel().pp_size == 1
         )
+        dp_sampling_accept_graph = bool(
+            envs.SGLANG_OPT_DSV41_DP_SAMPLING_ACCEPT_GRAPH.get()
+            and target_is_dsv41
+            and self._verify_planner.mode_value == "static"
+            and self._draft_is_moe
+            and get_parallel().attn_dp_enabled
+            and get_parallel().attn_tp_size == 1
+            and get_parallel().pp_size == 1
+            and is_cuda()
+        )
         # ROCm (V4.1 target only): inside a HIP graph the accept-site TP broadcasts
         # need the group's pynccl communicator
         if (
-            (self._verify_planner.is_compact_mode or static_epilogue_supported)
+            (
+                self._verify_planner.is_compact_mode
+                or static_epilogue_supported
+                or dp_sampling_accept_graph
+            )
             and self._decode_graph_allowed
             and (is_cuda() or (is_cuda_alike() and target_is_dsv41))
         ):
@@ -435,6 +450,8 @@ class DSparkWorkerV2(BaseSpecWorker):
                     static_epilogue_supported
                     and envs.SGLANG_OPT_DSV41_DSPARK_POST_FOLD.get()
                 ),
+                capture_io_only=dp_sampling_accept_graph
+                and not static_epilogue_supported,
                 commit_ctx=CommitInjectCtx(
                     draft_model=self.draft_model,
                     block_pos_offsets=self._block_pos_offsets,
@@ -450,6 +467,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                             )
                         )
                         if envs.SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH.get()
+                        or dp_sampling_accept_graph
                         else None
                     ),
                 ),
@@ -458,10 +476,12 @@ class DSparkWorkerV2(BaseSpecWorker):
                 self._verify_epilogue.capture_hook
             )
             if (
-                envs.SGLANG_OPT_DSV41_SAMPLING_ACCEPT_GRAPH.get()
-                and static_epilogue_supported
-                and is_cuda()
-            ):
+                (
+                    envs.SGLANG_OPT_DSV41_SAMPLING_ACCEPT_GRAPH.get()
+                    and static_epilogue_supported
+                )
+                or dp_sampling_accept_graph
+            ) and is_cuda():
                 self._sampling_accept_graph = DsparkSamplingAcceptGraph(
                     epilogue=self._verify_epilogue,
                     resolve_draft_sampler=lambda: self._draft_sampler,
@@ -470,6 +490,9 @@ class DSparkWorkerV2(BaseSpecWorker):
                     block_verification=get_spec().speculative_use_block_verification,
                     device=self.device,
                     rejection_noise=self._rejection_noise,
+                    support_top_k=dp_sampling_accept_graph,
+                    overlap_commit_kv=dp_sampling_accept_graph
+                    and envs.SGLANG_OPT_DSV41_OVERLAP_COMMIT_KV_PROJ.get(),
                 )
 
         oracle_accept_rate = server_args.synthetic_oracle_dspark_accept_rate
@@ -1178,6 +1201,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         # the cuda graph off its own buffers, where the mask below never lands.
         fold_eligible = (
             self._verify_executor.verify_epilogue is not None
+            and not self._verify_executor.verify_epilogue.capture_io_only
             and proposal.folded
             # The epilogue's in-graph accept is greedy (AcceptGreedy);
             # sampling batches must take the eager accept path even when the
@@ -1262,11 +1286,29 @@ class DSparkWorkerV2(BaseSpecWorker):
                 proposal_folded=proposal.folded,
                 sampling_info=sampling_info,
                 simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+                draft_input=draft_input,
             )
         ):
-            region_accept = self._sampling_accept_graph.run(
-                bs=bs, target_logits=logits_output.next_token_logits
+            target_runner = self.target_worker.model_runner.decode_cuda_graph_runner
+            replayed_graph_bs = (
+                getattr(target_runner, "bs", None) if target_runner is not None else None
             )
+            draft_cache_loc = (
+                self._kv_injector.ids_for(verify_window.kv_loc_plan)
+                if self.draft_model_runner.kv_index_translator.is_translating
+                or self.target_worker.model_runner.kv_index_translator.is_translating
+                else None
+            )
+            with self._draft_context():
+                region_accept = self._sampling_accept_graph.run(
+                    bs=bs,
+                    target_logits=logits_output.next_token_logits,
+                    target_hidden=logits_output.hidden_states,
+                    sampling_info=sampling_info,
+                    draft_input=draft_input,
+                    replayed_graph_bs=replayed_graph_bs,
+                    draft_cache_loc=draft_cache_loc,
+                )
         # The accept and its commits ran in a graph: the verify graph's fold or the
         # sampling-accept region replayed right after it.
         graph_accept = folded_accept or region_accept is not None
@@ -1425,20 +1467,30 @@ class DSparkWorkerV2(BaseSpecWorker):
         proposal_folded: bool,
         sampling_info,
         simulate_bonus_sampling_info,
+        draft_input=None,
     ) -> bool:
         """An all-sampled static step the sampling-accept region reproduces exactly."""
-        return (
-            self._sampling_accept_graph is not None
-            and proposal_folded
-            and self._verify_planner.mode_value == "static"
-            and sampling_info is not None
-            and not sampling_info.is_any_greedy
-            and not sampling_info.need_top_k_sampling
-            and not sampling_info.need_top_p_sampling
-            and verify_logits_adjustments_are_noop(sampling_info)
-            and simulate_bonus_sampling_info is None
-            and not batch.has_grammar
-        )
+        if (
+            self._sampling_accept_graph is None
+            or not proposal_folded
+            or self._verify_planner.mode_value != "static"
+            or sampling_info is None
+            or sampling_info.is_any_greedy
+            or sampling_info.need_top_p_sampling
+            or not verify_logits_adjustments_are_noop(sampling_info)
+            or simulate_bonus_sampling_info is not None
+            or batch.has_grammar
+        ):
+            return False
+        if sampling_info.need_top_k_sampling:
+            return bool(
+                self._sampling_accept_graph._support_top_k
+                and draft_input is not None
+                and self._rejection_noise is not None
+                and not get_spec().speculative_use_block_verification
+                and int(draft_input.max_top_k) <= BLOCKWISE_TOP_K_MAX
+            )
+        return True
 
     def _future_relay_in_graph(self, *, run_compact: bool, folded_accept: bool):
         """The FutureMap relay this step's static graph already scattered into

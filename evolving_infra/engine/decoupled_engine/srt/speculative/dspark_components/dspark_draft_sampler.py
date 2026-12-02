@@ -102,7 +102,7 @@ class DsparkDraftSampler:
             and not self.greedy_draft
             and self.markov_head.vocab_shard is None
         ):
-            self.step_lse = torch.empty(
+            self.step_lse = torch.zeros(
                 (self.max_bs, self.gamma), dtype=torch.float32, device=device
             )
 

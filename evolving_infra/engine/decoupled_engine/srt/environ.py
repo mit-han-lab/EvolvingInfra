@@ -3178,6 +3178,12 @@ class Envs:
     # for large batches (m > 48) so decode verify batches (192..256 rows) stay
     # fused without 4x redundant combine+RMSNorm work.
     SGLANG_OPT_DSV41_MHC_COMBINE_NORM_ALL_M = EnvBool(False)
+    # Under attention DP (attn_tp == 1) on DeepSeek-V4.1 CUDA, capture the
+    # post-verify sampled accept + top-k thresholds + engram history commit +
+    # overlapped project_commit_kv / store_commit_kv as one CUDA graph per
+    # batch bucket, without running unused greedy argmax inside the target
+    # verify graph.
+    SGLANG_OPT_DSV41_DP_SAMPLING_ACCEPT_GRAPH = EnvBool(False)
     # DSpark verify on CUDA: fork draft project_commit_kv (main_proj + main_norm +
     # CommitKvProj) onto a side stream right before accept_and_finalize so it hides
     # behind memory-bound top-k + blockwise rejection without contending with target
