@@ -132,7 +132,9 @@ class DsparkDraftSampler:
         )
         return steps
 
-    def _step_logits(self, base_logits: torch.Tensor) -> torch.Tensor:
+    def _ensure_step_logits(
+        self, dtype: torch.dtype, device: torch.device
+    ) -> torch.Tensor:
         if self.step_logits is None:
             # The runner's warmup calls the tail eagerly before capture.
             # torch.cuda's capture query raises on XPU builds.
@@ -144,10 +146,13 @@ class DsparkDraftSampler:
             assert not capturing
             self.step_logits = torch.empty(
                 (self.max_bs, self.gamma, _step_logits_width(self.model)),
-                dtype=self.markov_head.step_logits_dtype(base_logits.dtype),
-                device=base_logits.device,
+                dtype=self.markov_head.step_logits_dtype(dtype),
+                device=device,
             )
         return self.step_logits
+
+    def _step_logits(self, base_logits: torch.Tensor) -> torch.Tensor:
+        return self._ensure_step_logits(base_logits.dtype, base_logits.device)
 
     def stage_sampling_params(self, *, bs: int, sampling_info) -> None:
         """Must run before the draft graph replay that reads these buffers."""
@@ -188,7 +193,27 @@ class DsparkDraftSampler:
             )
 
     def _markov_block(self, model_hidden, sample_hidden, anchor, bs: int):
-        base_logits, confidence_features = self.model.compute_base_logits(model_hidden)
+        direct_out = None
+        if (
+            envs.SGLANG_OPT_DSV41_DSPARK_INPLACE_MARKOV_W2.get()
+            and not self.greedy_draft
+            and self.markov_head.vocab_shard is None
+            and not getattr(self.model, "_use_fp32_lm_head", False)
+            and getattr(self.model, "lm_head", None) is not None
+        ):
+            lm_head = self.model.lm_head
+            step_buf = self._ensure_step_logits(
+                lm_head.weight.dtype, model_hidden.device
+            )
+            direct_out = step_buf[:bs].view(bs * self.gamma, -1)
+        if direct_out is not None:
+            base_logits, confidence_features = self.model.compute_base_logits(
+                model_hidden, out=direct_out
+            )
+        else:
+            base_logits, confidence_features = self.model.compute_base_logits(
+                model_hidden
+            )
         base_logits = base_logits.view(bs, self.gamma, -1)
         draft_tokens, _ = draft_markov_block(
             markov_head=self.markov_head,

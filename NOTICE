@@ -55,6 +55,9 @@ DeepInfer <path>@a679bb8"):
   adapted from deepinfer/worker/base.py.
 - Opt-in DSparkAttention MegaAttention + fp8_einsum path (srt/models/deepseek_v4_dspark.py),
   adapted from deepinfer/model_executor/models/v4_modules/attn.py.
+- Opt-in DSpark in-place markov_w2 bias accumulation (srt/models/dspark.py,
+  srt/speculative/dspark_components/dspark_draft.py), adapted from
+  deepinfer/model_executor/models/mtp/dflash.py.
 
 docker/patches/mooncake-rdma-polling-only.patch modifies Mooncake
 (https://github.com/kvcache-ai/Mooncake, Apache License 2.0), which the runtime

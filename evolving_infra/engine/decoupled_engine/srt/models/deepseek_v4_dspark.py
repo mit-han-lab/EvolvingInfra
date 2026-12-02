@@ -1401,11 +1401,15 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             hc_eps=self.hc_eps,
         )
 
-    def compute_base_logits(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def compute_base_logits(
+        self, x: torch.Tensor, *, out: Optional[torch.Tensor] = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         x_post_hc = self.collapse_hc_head(x)
-        return self._logits_from_x_post_hc(x_post_hc), x_post_hc
+        return self._logits_from_x_post_hc(x_post_hc, out=out), x_post_hc
 
-    def _logits_from_x_post_hc(self, x_post_hc: torch.Tensor) -> torch.Tensor:
+    def _logits_from_x_post_hc(
+        self, x_post_hc: torch.Tensor, *, out: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
         if self.lm_head is None:
             raise ValueError(
                 "DeepseekV4ForCausalLMDSpark requires the target lm_head "
@@ -1417,7 +1421,21 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         if self._use_fp32_lm_head and weight.is_floating_point():
             local_logits = F.linear(x.float(), weight.float())
         else:
-            local_logits = project_through_lm_head(x, self.lm_head)
+            direct_out = (
+                out
+                if (
+                    out is not None
+                    and not self._opt_markov_w2_tp_shard
+                    and getattr(self.lm_head, "tp_size", 1) == 1
+                    and int(getattr(self.lm_head, "org_vocab_size", weight.shape[0]))
+                    == weight.shape[0]
+                    and out.shape == (x.shape[0], weight.shape[0])
+                    and out.dtype == weight.dtype
+                    and out.is_contiguous()
+                )
+                else None
+            )
+            local_logits = project_through_lm_head(x, self.lm_head, out=direct_out)
         if self._opt_markov_w2_tp_shard:
             return local_logits
         return gather_and_crop_vocab(local_logits, self.lm_head)

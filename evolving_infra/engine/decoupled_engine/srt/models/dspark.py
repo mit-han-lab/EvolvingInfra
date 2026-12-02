@@ -185,7 +185,9 @@ def prepare_dspark_mxfp8_lm_head(lm_head: Optional[nn.Module]) -> bool:
 
 
 def _mxfp8_lm_head_matmul_deepgemm(
-    hidden: torch.Tensor, lm_head: nn.Module
+    hidden: torch.Tensor,
+    lm_head: nn.Module,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Draft-only logits = hidden @ weight.T via DeepGEMM MXFP8 (UE8M0, block 32)."""
     prepare_dspark_mxfp8_lm_head(lm_head)
@@ -203,13 +205,30 @@ def _mxfp8_lm_head_matmul_deepgemm(
         scale_tma_aligned=True,
         scale_ue8m0=True,
     )
-    out = w8a8_mxfp8_matmul_deepgemm(
-        x_q, w_q, x_s, w_s, output_dtype=hidden.dtype
-    )
-    return out.view(*hidden.shape[:-1], w_q.shape[0])
+    out_2d = None
+    if (
+        out is not None
+        and out.dtype == hidden.dtype
+        and out.is_contiguous()
+        and out.numel() == hidden_2d.shape[0] * w_q.shape[0]
+    ):
+        out_2d = out.view(hidden_2d.shape[0], w_q.shape[0])
+    if out_2d is not None:
+        res = w8a8_mxfp8_matmul_deepgemm(
+            x_q, w_q, x_s, w_s, output_dtype=hidden.dtype, out=out_2d
+        )
+    else:
+        res = w8a8_mxfp8_matmul_deepgemm(
+            x_q, w_q, x_s, w_s, output_dtype=hidden.dtype
+        )
+    return res.view(*hidden.shape[:-1], w_q.shape[0])
 
 
-def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:
+def project_through_lm_head(
+    hidden: torch.Tensor,
+    lm_head: nn.Module,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
     """Project draft hidden states through the target head; a quantized head
     stores `weight` packed, so it needs its own kernel instead of a matmul."""
     quant_method = lm_head.quant_method
@@ -221,7 +240,7 @@ def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.T
         and hidden.dtype == torch.bfloat16
         and _can_use_mxfp8_draft_lm_head(weight)
     ):
-        return _mxfp8_lm_head_matmul_deepgemm(hidden, lm_head)
+        return _mxfp8_lm_head_matmul_deepgemm(hidden, lm_head, out=out)
     if (
         _DSPARK_FP8_LM_HEAD
         and weight.is_floating_point()
@@ -229,6 +248,12 @@ def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.T
         and weight.shape[-1] % 16 == 0
     ):
         return _fp8_lm_head_matmul(hidden, lm_head)
+    if (
+        out is not None
+        and out.dtype == weight.dtype
+        and out.shape == (*hidden.shape[:-1], weight.shape[0])
+    ):
+        return torch.matmul(hidden.to(weight.dtype), weight.T, out=out)
     return torch.matmul(hidden.to(weight.dtype), weight.T)
 
 
@@ -271,6 +296,22 @@ class BaseDSparkMarkovHead(nn.Module, ABC):
         """The w2 weight when the bias is exactly the GEMV of the previous
         token's embedding, for the fused greedy kernel; otherwise None."""
         return None
+
+    def can_add_step_bias_inplace(self, base_logits: torch.Tensor) -> bool:
+        """Whether this head can accumulate step bias directly into a
+        ``[bs, vocab]`` slice of ``base_logits`` via ``addmm_``."""
+        del base_logits
+        return False
+
+    def add_step_bias_inplace(
+        self,
+        prev_tokens: torch.Tensor,
+        step_logits: torch.Tensor,
+        *,
+        hidden_states: Optional[torch.Tensor],
+        state: Optional[torch.Tensor],
+    ) -> Optional[torch.Tensor]:
+        raise NotImplementedError
 
 
 class VanillaMarkov(BaseDSparkMarkovHead):
@@ -362,6 +403,34 @@ class VanillaMarkov(BaseDSparkMarkovHead):
             cls.step_bias is VanillaMarkov.step_bias
             and cls.project_bias is VanillaMarkov.project_bias
         )
+
+    def can_add_step_bias_inplace(self, base_logits: torch.Tensor) -> bool:
+        # Adapted from DeepInfer deepinfer/model_executor/models/mtp/dflash.py@a679bb8:
+        # accumulate markov_w2 directly into the [bs, vocab] step-logit slice.
+        return bool(
+            self._w2_rows is None
+            and self.vocab_shard is None
+            and self._bias_is_w2_gemv()
+            and isinstance(self.markov_w2, nn.Linear)
+            and self.markov_w2.bias is None
+            and self.markov_w2.weight.dtype == base_logits.dtype
+            and self.markov_w1.weight.dtype == base_logits.dtype
+            and self.markov_w2.weight.shape[0] == base_logits.shape[-1]
+            and base_logits.stride(-1) == 1
+        )
+
+    def add_step_bias_inplace(
+        self,
+        prev_tokens: torch.Tensor,
+        step_logits: torch.Tensor,
+        *,
+        hidden_states: Optional[torch.Tensor],
+        state: Optional[torch.Tensor],
+    ) -> Optional[torch.Tensor]:
+        del hidden_states
+        latent = self.get_prev_embeddings(prev_tokens)
+        step_logits.addmm_(latent, self.markov_w2.weight.T)
+        return state
 
 
 class Nemotron35VanillaMarkov(VanillaMarkov):

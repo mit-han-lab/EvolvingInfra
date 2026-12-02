@@ -3163,6 +3163,12 @@ class Envs:
     # deep_gemm.fp8_einsum wo_a -> MXFP8 wo_b fast path as target MQALayer
     # (adapted from DeepInfer v4_modules/attn.py@a679bb8, strictly draft-only).
     SGLANG_OPT_DSV41_DSPARK_MEGA_ATTN = EnvBool(False)
+    # DSpark draft sampling: write lm_head base logits directly into the step
+    # logits buffer and accumulate markov_w2 in-place via addmm_, then sample
+    # with MarkovSampleStep(bias=None, logits_out=None) (adapted from DeepInfer
+    # mtp/dflash.py@a679bb8). Eliminates bias allocation and cuts per-step
+    # vocab-logit HBM traffic by >2x.
+    SGLANG_OPT_DSV41_DSPARK_INPLACE_MARKOV_W2 = EnvBool(False)
     # DSpark verify on CUDA: fork draft project_commit_kv (main_proj + main_norm +
     # CommitKvProj) onto a side stream right before accept_and_finalize so it hides
     # behind memory-bound top-k + blockwise rejection without contending with target

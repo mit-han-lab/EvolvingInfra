@@ -308,10 +308,13 @@ class MarkovSampleStep:
         logits_out,
         lse_out=None,
     ):
-        assert base_logits.ndim == bias.ndim == 2
-        assert bias.shape[0] == base_logits.shape[0]
-        assert bias.shape[1] <= base_logits.shape[1]
-        assert bias.stride(1) == base_logits.stride(1) == 1
+        assert base_logits.ndim == 2
+        assert base_logits.stride(1) == 1
+        if bias is not None:
+            assert bias.ndim == 2
+            assert bias.shape[0] == base_logits.shape[0]
+            assert bias.shape[1] <= base_logits.shape[1]
+            assert bias.stride(1) == 1
         assert temperatures.shape == (base_logits.shape[0],)
         assert temperatures.dtype == torch.float32 and temperatures.stride(0) == 1
         assert offset.dtype == torch.int64 and offset.numel() == 1
@@ -335,7 +338,7 @@ class MarkovSampleStep:
         cls,
         *,
         base_logits: torch.Tensor,
-        bias: torch.Tensor,
+        bias: Optional[torch.Tensor],
         temperatures: torch.Tensor,
         key: int,
         offset: torch.Tensor,
@@ -360,7 +363,7 @@ class MarkovSampleStep:
             logits_out,
             lse_out=lse_out,
         )
-        rows, width = bias.shape
+        rows, width = base_logits.shape if bias is None else bias.shape
         launch = functools.partial(
             _launch_partial,
             temperatures=temperatures,
@@ -421,7 +424,7 @@ class MarkovSampleStep:
         cls,
         *,
         base_logits: torch.Tensor,
-        bias: torch.Tensor,
+        bias: Optional[torch.Tensor],
         temperatures: torch.Tensor,
         key: int,
         offset: torch.Tensor,
@@ -448,9 +451,10 @@ class MarkovSampleStep:
             logits_out,
             lse_out=lse_out,
         )
-        rows, width = bias.shape
+        rows, width = base_logits.shape if bias is None else bias.shape
         value = base_logits.to(torch.float32, copy=True)
-        value[:, :width] += bias.float()
+        if bias is not None:
+            value[:, :width] += bias.float()
         value = value.to(step_dtype).float()
         if gather is not None and logits_out is not None:
             full = gather_logits(value.to(step_dtype))[:, : logits_out.shape[1]]

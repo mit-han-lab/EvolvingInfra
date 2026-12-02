@@ -207,8 +207,12 @@ def _draft_step(
     step: int,
     logits_out: Optional[torch.Tensor],
     lse_out: Optional[torch.Tensor] = None,
+    inplace_w2: bool = False,
+    keep_logits: Optional[bool] = None,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
-    if logits_out is None and len(prev_tokens) == 1:
+    if keep_logits is None:
+        keep_logits = logits_out is not None
+    if not keep_logits and len(prev_tokens) == 1:
         # One greedy row, no logits kept: one kernel does the GEMV, add and argmax.
         w2_weight = markov_head.greedy_w2_weight()
         # The kernel reads one w2 row per base-logit column.
@@ -219,6 +223,26 @@ def _draft_step(
                 w2_weight=w2_weight,
             )
             return tokens, state
+    if inplace_w2:
+        state = markov_head.add_step_bias_inplace(
+            prev_tokens,
+            base_logits,
+            hidden_states=hidden_states,
+            state=state,
+        )
+        tokens = MarkovSampleStep.execute(
+            base_logits=base_logits,
+            bias=None,
+            temperatures=temperatures,
+            key=noise.key,
+            offset=noise.offset,
+            step=step,
+            step_dtype=markov_head.step_logits_dtype(base_logits.dtype),
+            logits_out=None,
+            has_sampled_rows=None if keep_logits else False,
+            lse_out=lse_out,
+        )
+        return tokens, state
     bias, state = markov_head.step_bias(
         prev_tokens, hidden_states=hidden_states, state=state
     )
@@ -242,7 +266,7 @@ def _draft_step(
         step_dtype=markov_head.step_logits_dtype(base_logits.dtype),
         logits_out=logits_out,
         # Rows sample at their temperatures only when the step logits are kept.
-        has_sampled_rows=None if logits_out is not None else False,
+        has_sampled_rows=None if keep_logits else False,
         lse_out=lse_out if shard is None else None,
         **sharded,
     )
@@ -265,12 +289,32 @@ def draft_markov_block(
     """Returns the drafted tokens and the [bs, gamma, vocab] step logits,
     written to ``logits_out`` or allocated here; a greedy draft keeps none."""
     bs, gamma = base_logits.shape[:2]
+    use_inplace = bool(
+        envs.SGLANG_OPT_DSV41_DSPARK_INPLACE_MARKOV_W2.get()
+        and markov_head.can_add_step_bias_inplace(base_logits)
+    )
     if not greedy_draft and logits_out is None:
-        logits_out = torch.empty(
-            (bs, gamma, step_logits_width(markov_head, base_logits.shape[-1])),
-            dtype=markov_head.step_logits_dtype(base_logits.dtype),
-            device=base_logits.device,
+        if use_inplace:
+            logits_out = base_logits
+        else:
+            logits_out = torch.empty(
+                (bs, gamma, step_logits_width(markov_head, base_logits.shape[-1])),
+                dtype=markov_head.step_logits_dtype(base_logits.dtype),
+                device=base_logits.device,
+            )
+    step_inplace = bool(
+        use_inplace
+        and (
+            greedy_draft
+            or (
+                logits_out is not None
+                and logits_out.data_ptr() == base_logits.data_ptr()
+                and logits_out.shape == base_logits.shape
+                and logits_out.stride() == base_logits.stride()
+                and logits_out.dtype == base_logits.dtype
+            )
         )
+    )
     state = markov_head.init_state(draft_hidden)
     prev_tokens = anchor_tokens.long()
     draft_tokens = []
@@ -284,8 +328,10 @@ def draft_markov_block(
             temperatures=step_temperatures,
             noise=noise,
             step=step,
-            logits_out=None if greedy_draft else logits_out[:, step],
+            logits_out=None if (greedy_draft or step_inplace) else logits_out[:, step],
             lse_out=None if (greedy_draft or lse_out is None) else lse_out[:, step],
+            inplace_w2=step_inplace,
+            keep_logits=not greedy_draft,
         )
         prev_tokens = tp_sync.sync(SpecTpSyncSite.DSPARK_DRAFT, prev_tokens)
         draft_tokens.append(prev_tokens)
