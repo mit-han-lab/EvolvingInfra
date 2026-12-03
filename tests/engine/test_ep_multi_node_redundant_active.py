@@ -127,7 +127,7 @@ def test_multi_node_redundant_active_beats_static_and_preserves_invariants(nnode
     counts_t = torch.from_numpy(toks)
 
     base_active, base_valid = ar.build_active_map(p2l, counts_t, layout, logical, extra)
-    lb_static = ar._rank_load_balance(base_active, base_valid, counts_t.sum(0), layout)
+    lb_static = ar._rank_load_balance(base_active, base_valid, counts_t.sum(0).float(), layout)
 
     new_p2l, new_active, new_valid = ar.build_active_map_with_redundant_rows(
         p2l, counts_t, layout, logical, extra, gpus, r, active_width
@@ -135,7 +135,7 @@ def test_multi_node_redundant_active_beats_static_and_preserves_invariants(nnode
     _check_all_invariants(
         new_p2l, base, base_gpu, new_active, new_valid, layout, logical, gpus, r, active_width
     )
-    lb_new = ar._rank_load_balance(new_active, new_valid, counts_t.sum(0), layout)
+    lb_new = ar._rank_load_balance(new_active, new_valid, counts_t.sum(0).float(), layout)
 
     assert lb_static > 1.35
     assert lb_new < 1.08, f"expected near-1.0 balance, got {lb_new:.4f} (static {lb_static:.4f})"
@@ -200,7 +200,7 @@ def test_set_redundant_rows_with_explicit_active_replicas_preserves_storage():
 
     # Construct ExpertLocationMetadata directly with fixed-width active buffers.
     all_phys = el.logical_to_all_physical_map_vectorized(
-        p2l, num_logical_experts=logical, ep_size=ep, moe_ep_rank=0
+        p2l, num_logical_experts=logical, ep_size=ep, moe_ep_rank=None
     )
     all_phys_padded = torch.nn.functional.pad(
         all_phys, (0, ep * rows - all_phys.shape[-1]), value=-1
@@ -224,7 +224,7 @@ def test_set_redundant_rows_with_explicit_active_replicas_preserves_storage():
         active_slot_ids=init_slot_ids.clone(),
         logical_to_active_kernel_map=ar.active_kernel_map(init_active, init_slot_ids).clone(),
         active_slot_physical_ids=ar.active_slot_physical_ids(init_slots, layout).clone(),
-        moe_ep_rank=0,
+        moe_ep_rank=None,
     )
     ptrs_before = (
         meta.physical_to_logical_map.data_ptr(),
