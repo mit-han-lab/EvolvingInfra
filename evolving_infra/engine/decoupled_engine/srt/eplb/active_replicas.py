@@ -699,7 +699,7 @@ def build_active_map_with_redundant_rows(
                 xq_slot_lookup[r_idx][e_val] = base_rows + red_slot
 
         for e_idx in range(num_logical_experts):
-            ranks_e = assigned_ranks[e_idx]
+            ranks_e = sorted(assigned_ranks[e_idx])
             bg = int(bg_layer[e_idx])
             num_valid_out[l_idx, e_idx] = len(ranks_e)
             for rep_idx, r_idx in enumerate(ranks_e):
