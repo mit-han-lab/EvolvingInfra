@@ -407,19 +407,17 @@ def build_active_map(
     )
 
 
-def _quarter_hall_feasible(
+def _quarter_hall_feasible_delta(
     rem_by_q: np.ndarray,
     free_by_q: np.ndarray,
     xq_free_by_q: np.ndarray,
     bg: int,
     rq: int,
-    occ_r: int,
-    xq_r: int,
-    slots_per_rank: int,
-    num_redundant: int,
+    delta_xq: int,
 ) -> bool:
     """Exact necessary & sufficient quarter-level feasibility after placing one
-    replica of base quarter ``bg`` on rank ``r`` (quarter ``rq``).
+    replica of base quarter ``bg`` on a rank in quarter ``rq`` whose effective
+    cross-quarter capacity decreases by ``delta_xq`` (0 or 1).
 
     With maximal home matching (shortcutting any ``p -> q -> r`` transit),
     every exporter quarter (``rem_q > free_q``) must ship ``rem_q - free_q``
@@ -428,9 +426,6 @@ def _quarter_hall_feasible(
     exporters and importers are disjoint, a valid assignment of all remaining
     jobs exists iff ``sum_q max(0, rem_q - free_q) <= sum_q min(xq_q, max(0, free_q - rem_q))``.
     """
-    old_cap = min(slots_per_rank - occ_r, num_redundant - xq_r)
-    new_cap = min(slots_per_rank - occ_r - 1, num_redundant - xq_r - (1 if rq != bg else 0))
-    delta_xq = old_cap - new_cap
     export_need = 0
     import_cap = 0
     for q in range(len(rem_by_q)):
@@ -611,22 +606,28 @@ def build_active_map_with_redundant_rows(
                 if not cand.any():
                     feasible_layer = False
                     break
-                # Apply Hall feasibility filter on candidate ranks.
+                # Exact Hall feasibility depends only on (rq, delta_xq):
+                # for rq != bg, delta_xq is always 1; for rq == bg, 0 or 1.
+                rem_slots_arr = slots_per_rank - occ
+                rem_xq_arr = num_redundant_per_rank - xq
+                delta_arr = np.where(is_xq, 1, (rem_slots_arr <= rem_xq_arr).astype(np.int64))
                 hall_ok = np.zeros(ep_size, dtype=bool)
-                for r_idx in np.flatnonzero(cand):
-                    r_int = int(r_idx)
-                    if _quarter_hall_feasible(
-                        rem_by_q,
-                        free_by_q,
-                        xq_free_by_q,
-                        bg,
-                        int(gpu_of[r_int]),
-                        int(occ[r_int]),
-                        int(xq[r_int]),
-                        slots_per_rank,
-                        num_redundant_per_rank,
-                    ):
-                        hall_ok[r_int] = True
+                for rq_val in range(num_gpus_per_node):
+                    q_mask = cand & (gpu_of == rq_val)
+                    if not q_mask.any():
+                        continue
+                    if rq_val != bg:
+                        if _quarter_hall_feasible_delta(
+                            rem_by_q, free_by_q, xq_free_by_q, bg, rq_val, 1
+                        ):
+                            hall_ok |= q_mask
+                    else:
+                        for d_val in (0, 1):
+                            d_mask = q_mask & (delta_arr == d_val)
+                            if d_mask.any() and _quarter_hall_feasible_delta(
+                                rem_by_q, free_by_q, xq_free_by_q, bg, rq_val, d_val
+                            ):
+                                hall_ok |= d_mask
                 elig = hall_ok if hall_ok.any() else cand
 
                 scores = np.maximum(loads + v[None, :], peaks[None, :]).sum(-1)

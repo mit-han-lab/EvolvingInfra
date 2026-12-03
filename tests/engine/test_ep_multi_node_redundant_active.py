@@ -120,9 +120,9 @@ def test_multi_node_redundant_active_beats_static_and_preserves_invariants(nnode
     for l_idx in range(layers):
         w = 1.0 / (np.arange(1, logical + 1) ** 1.1)
         rng.shuffle(w)
-        # Boost quarter 0 by 2.5x so quarter-trapped static active_replicas > 1.40.
+        # Boost quarter 0 by 1.5x so quarter-trapped static active_replicas > 1.75.
         q0 = base_gpu[l_idx] == 0
-        w[q0] *= 2.5
+        w[q0] *= 1.5
         toks[:, l_idx, :] = w[None, :] * rng.lognormal(0.0, 0.15, size=(8, logical)) * 1e4
     counts_t = torch.from_numpy(toks)
 
