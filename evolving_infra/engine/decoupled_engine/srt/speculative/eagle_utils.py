@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, List, Optional, Tuple
 import torch
 
 from decoupled_engine.kernels.ops.sampling import softmax as sampling_softmax
-from decoupled_engine.kernels.ops.sampling.renorm import top_k_renorm_prob, top_p_renorm_prob
+from decoupled_engine.srt.layers.sampling_renorm import top_k_renorm_prob, top_p_renorm_prob
 from decoupled_engine.kernels.ops.speculative.spec_tree import (
     TreeMaskMode,
     build_tree_kernel_efficient_func,

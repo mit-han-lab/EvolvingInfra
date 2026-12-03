@@ -1,3 +1,4 @@
+# Adapted from SGLang python/sglang/srt/function_call/json_array_parser.py (commit 297e54fd10), modified for evolving-infra.
 from typing import List
 
 from decoupled_engine.srt.entrypoints.openai.protocol import Tool
@@ -41,18 +42,6 @@ class JsonArrayParser(BaseFormatDetector):
         Streaming incremental parsing with tool validation.
         """
         return super().parse_streaming_increment(new_text, tools)
-
-    def finish(self, tools: List[Tool]) -> StreamingParseResult:
-        # An increment sends a call's name before its arguments, so drain the
-        # arguments of calls that arrived whole in the last chunk.
-        normal_text, calls = "", []
-        while True:
-            result = self.parse_streaming_increment("", tools)
-            normal_text += result.normal_text
-            progress = [call for call in result.calls if call.name or call.parameters]
-            if not progress:
-                return StreamingParseResult(normal_text=normal_text, calls=calls)
-            calls.extend(progress)
 
     def structure_info(self) -> callable:
         """

@@ -1,7 +1,7 @@
 # Changes from SGLang
 
 The engine is SGLang's `python/sglang` at upstream release v0.5.23 (commit `297e54fd10`), renamed to
-`decoupled_engine`. Of its 6147 files, 85 are new and 146 are modified upstream files; the
+`decoupled_engine`. Of its 6147 files, 86 are new and 156 are modified upstream files; the
 rest differ from upstream only by the rename. Paths below are relative to `decoupled_engine/`.
 [README.md](README.md#relation-to-sglang) says what the changes do.
 
@@ -11,7 +11,7 @@ To list the modified files again:
 git grep -l 'Adapted from SGLang' -- evolving_infra/engine/decoupled_engine
 ```
 
-## New files (85)
+## New files (86)
 
 | Directory | Files |
 |---|---|
@@ -21,6 +21,7 @@ git grep -l 'Adapted from SGLang' -- evolving_infra/engine/decoupled_engine
 | `srt/disaggregation/pull/` | `__init__.py`, `api.py`, `importer.py`, `owner.py`, `protocol.py`, `read_engine.py` |
 | `srt/disaggregation/symmetric/` | `README.md`, `__init__.py`, `admit_after_launch.py`, `consensus.py`, `export_table.py`, `fake_planes.py`, `import_queue.py`, `late_d_sym.py`, `launch_thread.py`, `marks.py`, `planes.py`, `publish_readback.py`, `scheduler_mixin.py` |
 | `srt/entrypoints/openai/` | `encoding_dsv4.py` |
+| `srt/layers/` | `sampling_renorm.py` |
 | `srt/layers/attention/dsv4/` | `visible_window.py` |
 | `srt/managers/scheduler_components/` | `collective_guard.py`, `decode_load_consumer.py`, `deferred_write_submit.py`, `gate_pending_reorder.py`, `m2_lockstep_stats.py`, `next_batch_host_prefetch.py`, `phase_timers.py`, `prefill_routing_snapshot.py`, `prefill_state_push.py`, `prefill_timeline.py`, `prefill_work.py`, `sched_tracer.py` |
 | `srt/mem_cache/` | `ce_2d_load.py`, `ce_loader.py`, `ce_peer.py`, `ce_submit.c`, `cpu_page_book.py`, `dedup_ipc_fanout.py`, `dsa_host_dedup.py`, `dsv4_host_dedup.py`, `dsv4_window_defaults.py`, `hicache_pipelined_sync.py`, `host_copy_bytes.py`, `load_quarantine.py`, `peer_gpu_export.py`, `peer_gpu_export_cache.py`, `peer_kv_demote.py`, `peer_kv_namespace.py`, `peer_kv_servicer.py`, `peer_kv_touch.py`, `staged_ce_load.py`, `swa_backfill.py` |
@@ -32,7 +33,7 @@ git grep -l 'Adapted from SGLang' -- evolving_infra/engine/decoupled_engine
 | `srt/multimodal/processors/` | `deepseek_v4_vl.py`, `glm5v.py` |
 | `srt/speculative/dspark_components/` | `dspark_synthetic_oracle.py` |
 
-## Modified upstream files (146)
+## Modified upstream files (156)
 
 Each carries the header `Adapted from SGLang <upstream path> (commit 297e54fd10)`.
 
@@ -43,6 +44,7 @@ Each carries the header `Adapted from SGLang <upstream path> (commit 297e54fd10)
 | `kernels/ops/attention/dsv4/` | `attn_metadata_kernels.py`, `sparse_prefill_kernels.py` |
 | `kernels/ops/kvcache/` | `dsa_index_k_cache.py` |
 | `kernels/ops/memory/` | `allocator.py`, `common.py` |
+| `kernels/ops/sampling/` | `renorm.py` |
 | `kernels/ops/speculative/dspark/` | `dspark_accept.py`, `dspark_verify_window.py` |
 | `multimodal_gen/runtime/utils/` | `hf_diffusers_utils.py` |
 | `srt/` | `environ.py`, `server_args.py` |
@@ -51,7 +53,7 @@ Each carries the header `Adapted from SGLang <upstream path> (commit 297e54fd10)
 | `srt/batch_overlap/` | `two_batch_overlap.py` |
 | `srt/configs/` | `model_config.py` |
 | `srt/distributed/` | `bootstrap.py` |
-| `srt/eplb/` | `expert_distribution.py` |
+| `srt/eplb/` | `expert_distribution.py`, `expert_location.py` |
 | `srt/disaggregation/` | `decode.py`, `decode_hicache_mixin.py`, `decode_schedule_batch_mixin.py`, `kv_events.py`, `prefill.py`, `utils.py` |
 | `srt/disaggregation/base/` | `conn.py` |
 | `srt/disaggregation/common/` | `conn.py` |
@@ -59,13 +61,16 @@ Each carries the header `Adapted from SGLang <upstream path> (commit 297e54fd10)
 | `srt/disaggregation/nixl/` | `conn.py` |
 | `srt/distributed/device_communicators/` | `mooncake_transfer_engine.py` |
 | `srt/entrypoints/` | `api_contract.py`, `engine.py`, `grpc_bridge.py`, `http_server.py` |
-| `srt/entrypoints/openai/` | `protocol.py`, `serving_chat.py`, `serving_completions.py`, `utils.py` |
-| `srt/function_call/` | `glm47_moe_detector.py`, `glm4_moe_detector.py`, `utils.py` |
+| `srt/entrypoints/openai/` | `protocol.py`, `serving_chat.py`, `serving_completions.py`, `serving_responses.py`, `utils.py` |
+| `srt/function_call/` | `base_format_detector.py`, `function_call_parser.py`, `glm47_moe_detector.py`, `glm4_moe_detector.py`, `json_array_parser.py`, `utils.py` |
 | `srt/hardware_backend/npu/dsv4/` | `dsv4_memory_pool.py` |
+| `srt/layers/` | `sampler.py` |
 | `srt/layers/attention/` | `deepseek_v4_backend.py`, `dsa_backend.py` |
 | `srt/layers/attention/dsa/` | `dsa_indexer.py` |
 | `srt/layers/attention/dsv4/` | `sparse_prefill_utils.py` |
 | `srt/layers/moe/` | `hash_topk.py`, `mega_moe.py`, `topk.py` |
+| `srt/layers/moe/fused_moe_triton/` | `layer.py` |
+| `srt/layers/quantization/` | `moe_wna16.py` |
 | `srt/managers/` | `cache_controller.py`, `detokenizer_manager.py`, `io_struct.py`, `load_snapshot.py`, `multi_tokenizer_mixin.py`, `schedule_batch.py`, `schedule_policy.py`, `scheduler.py`, `tokenizer_control_mixin.py`, `tokenizer_manager.py`, `tp_worker.py`, `utils.py` |
 | `srt/managers/scheduler_components/` | `batch_result_processor.py`, `dp_attn.py`, `invariant_checker.py`, `kv_events_publisher.py`, `load_inquirer.py`, `metrics_reporter.py`, `output_streamer.py`, `request_receiver.py`, `weight_updater.py` |
 | `srt/mem_cache/` | `allocation.py`, `base_prefix_cache.py`, `cache_init_params.py`, `common.py`, `deepseek_v4_memory_pool.py`, `events.py`, `hicache_storage.py`, `index_key_cache.py`, `kv_cache_builder.py`, `kv_cache_configurator.py`, `l2_transfer.py`, `memory_pool.py`, `memory_pool_host.py`, `radix_cache.py`, `registry.py`, `unified_radix_cache.py`, `utils.py` |
@@ -82,7 +87,7 @@ Each carries the header `Adapted from SGLang <upstream path> (commit 297e54fd10)
 | `srt/multimodal/processors/` | `kimi_k25.py` |
 | `srt/observability/` | `metrics_collector.py`, `req_time_stats.py` |
 | `srt/sampling/` | `sampling_batch_info.py`, `sampling_params.py` |
-| `srt/speculative/` | `dflash_utils.py`, `eagle_disaggregation.py`, `eagle_info.py`, `eagle_utils.py`, `eagle_worker_common.py`, `eagle_worker_v2.py` |
+| `srt/speculative/` | `dflash_utils.py`, `eagle_disaggregation.py`, `eagle_info.py`, `eagle_utils.py`, `eagle_worker_common.py`, `eagle_worker_v2.py`, `spec_utils.py` |
 | `srt/speculative/dspark_components/` | `dspark_verify.py`, `dspark_worker_v2.py` |
 | `srt/utils/` | `common.py`, `device_timer.py`, `json_response.py`, `numa_utils.py`, `triton_load_watch.py` |
 | `srt/utils/hf_transformers/` | `processor.py` |
@@ -100,6 +105,12 @@ Backported from SGLang; the files they touch count as modified above.
 | #48693 | A staged prefetch is not deferred as an idle failure while KV awaits a transfer (here also a symmetric export). |
 | #46934 | Sub-window SWA hits from the storage tier under a mid-tree anchor are kept (Python TreeCore; this engine has no Rust TreeCore). |
 | #49170 | Active DP decode ranks stay out of DeepSeek-V4.1's idle tail replay. |
+| #46700 | SWA tombstone recovery never starts below the request's protected prefix, so it does not free pages the node keeps. |
+| #48117 | A draft token the grammar matcher rejects prunes its branch instead of raising into the scheduler. |
+| #45363 | EPLB weight loaders fill every local replica of an expert, not only the one dispatch picks. |
+| #41269, #51779 | Under DP attention, the DSA EAGLE draft keeps its CUDA graph when the top-k seed is missing; a rank-local eager fallback deadlocked the draft MoE collectives. |
+| #38565 | Top-p / top-k renorm runs FlashInfer's deterministic kernels when tp_size > 1 (sampler, EAGLE and DFlash verify), so TP ranks commit the same token. |
+| #50615 | A streamed chunk that holds several complete tool calls emits all of them, in generation order (chat completions and responses). |
 
 ## Fixes since the fork point
 

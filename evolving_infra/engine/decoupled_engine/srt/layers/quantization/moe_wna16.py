@@ -1,3 +1,4 @@
+# Adapted from SGLang python/sglang/srt/layers/quantization/moe_wna16.py (commit 297e54fd10), modified for evolving-infra.
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/quantization/moe_wna16.py
@@ -235,11 +236,12 @@ def _local_expert_ids(layer, expert_id: int) -> List[int]:
     expert-parallel slice this rank stores.
     """
     metadata = get_global_expert_location_metadata()
-    physical = (
-        [expert_id]
-        if metadata is None or not layer.uses_expert_location
-        else metadata.logical_to_all_physical(layer.layer_id, expert_id)
-    )
+    if metadata is None or not layer.uses_expert_location:
+        physical = [expert_id]
+    else:
+        physical = metadata.logical_to_all_physical(layer.layer_id, expert_id)
+        if expert_id < metadata.num_logical_experts:
+            physical = layer._local_routed_expert_ids(physical)
     local = (layer._map_global_expert_id_to_local_expert_id(p) for p in physical)
     return [i for i in local if 0 <= i < layer.num_local_experts]
 
