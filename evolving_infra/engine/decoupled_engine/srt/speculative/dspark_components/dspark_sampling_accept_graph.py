@@ -158,7 +158,9 @@ class DsparkSamplingAcceptGraph:
     # addresses move, and the further keys run eagerly. Keep the cap well above
     # typical verify-graph bucket counts so high-concurrency decode ranks do not
     # silently fall back to eager Python sampling.
-    MAX_GRAPHS = 192
+    # Sized to cover high-batch decode concurrency (up to bs=384/rank on 7P:5D/8P:4D)
+    # without falling back to eager sampling-accept on new raw batch sizes.
+    MAX_GRAPHS = 384
 
     def __init__(
         self,

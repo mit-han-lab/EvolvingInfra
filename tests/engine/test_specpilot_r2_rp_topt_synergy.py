@@ -124,7 +124,7 @@ def test_sampling_accept_graph_ragged_clamps_padded_cutoff_and_gates_kv():
     gated = torch.minimum(commit_lens, verify_lens.to(torch.int32)) * gate
     assert gated.tolist() == [4, 3, 0, 0]
     assert verify_lens.clamp(min=1).tolist() == [5, 3, 1, 1]
-    assert DsparkSamplingAcceptGraph.MAX_GRAPHS >= 192
+    assert DsparkSamplingAcceptGraph.MAX_GRAPHS >= 384
     assert callable(sampling_accept_commit_lens)
     assert StaticVerifyIO is not None
     assert RaggedVerifyLayout is not None
