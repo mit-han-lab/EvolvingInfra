@@ -1932,7 +1932,23 @@ class HiCacheController:
         # move indices to GPU if using kernels, to host if using direct indexing
         if self.io_backend == "kernel":
             if not host_indices.is_cuda:
-                host_indices = host_indices.to(self.device, non_blocking=True)
+                from decoupled_engine.srt.mem_cache.pool_host.common import (
+                    PinnedH2DStagingRing,
+                    async_load_indices_enabled,
+                )
+
+                if async_load_indices_enabled():
+                    ring = getattr(self, "_pinned_h2d_ring", None)
+                    if ring is None:
+                        ring = PinnedH2DStagingRing()
+                        self._pinned_h2d_ring = ring
+                    host_indices = ring.copy_to_device(
+                        host_indices,
+                        self.device,
+                        stream=getattr(self, "_load_index_stream", None),
+                    )
+                else:
+                    host_indices = host_indices.to(self.device, non_blocking=True)
             return host_indices, device_indices
         elif self.io_backend == "direct":
             if self.mem_pool_host.layout == "layer_first":
@@ -2059,10 +2075,30 @@ class HiCacheController:
     def _shared_loader(self):
         return getattr(getattr(self, "host_dedup", None), "loader", None)
 
-    def _move_load_op_indices(self, op):
+    def _move_load_op_indices(self, op, *, stream=None):
         """_move_op_indices for loads; with the shared loader, device indices
         stay on the GPU (the loader thread moves them)."""
         if self._shared_loader() is None:
+            from decoupled_engine.srt.mem_cache.pool_host.common import (
+                async_load_indices_enabled,
+            )
+
+            if self.io_backend == "kernel" and async_load_indices_enabled():
+                prev_stream = getattr(self, "_load_index_stream", None)
+                h2d = (
+                    stream
+                    if stream is not None
+                    else getattr(
+                        getattr(self, "l2_transfer_engine", None),
+                        "host_to_device_stream",
+                        None,
+                    )
+                )
+                self._load_index_stream = h2d
+                try:
+                    return self._move_op_indices(op)
+                finally:
+                    self._load_index_stream = prev_stream
             return self._move_op_indices(op)
         self._loader_moves_device_indices = True
         try:
@@ -2279,15 +2315,17 @@ class HiCacheController:
         if len(self.load_queue) == 0:
             return None
         op = CacheOperation.merge_ops(self.load_queue)
-        host_indices, device_indices, pool_transfers = self._move_load_op_indices(op)
-        self.load_queue.clear()
-        start_event = device_module.Event()
-        start_event.record()
         h2d = (
             stream
             if stream is not None
             else self.l2_transfer_engine.host_to_device_stream
         )
+        host_indices, device_indices, pool_transfers = self._move_load_op_indices(
+            op, stream=h2d
+        )
+        self.load_queue.clear()
+        start_event = device_module.Event()
+        start_event.record()
         q3 = self._q3_load(op)
         if self.load_fence_stream is not None and not q3:
             # Reclaimed pages may still be written by the in-flight forward.

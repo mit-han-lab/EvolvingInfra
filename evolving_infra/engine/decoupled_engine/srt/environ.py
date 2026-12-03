@@ -1671,6 +1671,16 @@ class Envs:
     # stalls from the scheduler thread while preserving exact FIFO ack_write_queue
     # ordering and stream fences. Default off.
     SGLANG_OPT_HICACHE_ASYNC_WRITE_SUBMIT = EnvBool(False)
+    # Opt-in: stage pageable CPU host_indices through a reusable pinned host
+    # buffer ring on host_to_device_stream during HiCache kernel-backend loads
+    # instead of calling pageable host_indices.to(device, non_blocking=True) on
+    # the default compute stream (which drains in-flight decode forwards for
+    # 18-28 ms on the decode scheduler thread). Default off.
+    SGLANG_OPT_HICACHE_ASYNC_LOAD_INDICES = EnvBool(False)
+    # Opt-in: override HICACHE_LOAD_BLOCK_QUOTA (default 16 SMs) for page-first
+    # H2D restoration kernels to limit SM wave contention with lockstep decode.
+    # 0 keeps the default 16.
+    SGLANG_OPT_HICACHE_LOAD_BLOCK_QUOTA = EnvInt(0)
     # Write-through pacing, for a loop with the deferred write submit
     # (scheduler_components/deferred_write_submit.py). Free host-tier tokens
     # (the anchor pool) kept ahead of the write-throughs: each flush, right
@@ -3266,6 +3276,11 @@ class Envs:
     # projections (Engram.wkv and DSpark main_proj) through DeepGEMM when
     # num_tokens <= 768 instead of FlashInfer (prefill > 768 stays on FlashInfer).
     SGLANG_OPT_DSV41_DENSE_DEEPGEMM = EnvBool(False)
+    # DeepSeek-V4.1 Blackwell high-batch decode/verify (bs > 128, M in 769..2048):
+    # keep wq_b (32768/36864), DSpark main_proj, and Engram.wkv on DeepGEMM
+    # instead of falling off at M=768 onto FlashInfer CuTe-DSL (prefill > 2048
+    # still stays on FlashInfer). Default off.
+    SGLANG_OPT_DSV41_HIGH_M_DEEPGEMM = EnvBool(False)
     # DeepSeek-V4.1 decode CUDA graph hygiene: avoid empty alt_stream fork/join
     # around MegaMoE when shared experts are fused (86 dead graph edges/step) and
     # skip hc_stats_stream fork when residual.stats is already precomputed by

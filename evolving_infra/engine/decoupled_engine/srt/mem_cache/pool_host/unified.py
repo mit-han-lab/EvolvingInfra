@@ -850,9 +850,23 @@ class UnifiedPageEnvelopeHostPool(HostKVCache):
         )
         if io_backend == "kernel":
             if not host_indices.is_cuda:
-                host_indices = host_indices.to(
-                    self._device_page_buffer.device, non_blocking=True
+                from decoupled_engine.srt.mem_cache.pool_host.common import (
+                    PinnedH2DStagingRing,
+                    async_load_indices_enabled,
                 )
+
+                if async_load_indices_enabled():
+                    ring = getattr(self, "_pinned_h2d_ring", None)
+                    if ring is None:
+                        ring = PinnedH2DStagingRing()
+                        self._pinned_h2d_ring = ring
+                    host_indices = ring.copy_to_device(
+                        host_indices, self._device_page_buffer.device
+                    )
+                else:
+                    host_indices = host_indices.to(
+                        self._device_page_buffer.device, non_blocking=True
+                    )
             return host_indices, device_indices
         if io_backend == "direct":
             if self.layout == "layer_first":

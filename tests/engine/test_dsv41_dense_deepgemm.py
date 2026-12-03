@@ -65,3 +65,31 @@ def test_fp8_linear_routes_bf16_to_deepgemm_within_max_rows(monkeypatch):
     layer.deepgemm_mxfp8_max_rows = 0
     method.apply(layer, x_small)
     assert calls[-1] == ("fi", (384, 128), None)
+
+
+def test_high_m_deepgemm_flag_default_off():
+    assert envs.SGLANG_OPT_DSV41_HIGH_M_DEEPGEMM.default is False
+
+
+def test_wq_b_deepgemm_rows_high_m_extension(monkeypatch):
+    from decoupled_engine.srt.models.deepseek_v4 import wq_b_deepgemm_rows
+
+    monkeypatch.setenv("SGLANG_OPT_DSV41_HIGH_M_DEEPGEMM", "0")
+    assert wq_b_deepgemm_rows(768, 32768) is True
+    assert wq_b_deepgemm_rows(768, 36864) is True
+    assert wq_b_deepgemm_rows(832, 32768) is False
+    assert wq_b_deepgemm_rows(1280, 36864) is False
+    assert wq_b_deepgemm_rows(8192, 32768) is False
+
+    monkeypatch.setenv("SGLANG_OPT_DSV41_HIGH_M_DEEPGEMM", "1")
+    for width in (32768, 36864):
+        assert wq_b_deepgemm_rows(768, width) is True
+        assert wq_b_deepgemm_rows(832, width) is True
+        assert wq_b_deepgemm_rows(1280, width) is True
+        assert wq_b_deepgemm_rows(1536, width) is True
+        assert wq_b_deepgemm_rows(2048, width) is True
+        # Prefill row counts remain on FlashInfer.
+        assert wq_b_deepgemm_rows(2049, width) is False
+        assert wq_b_deepgemm_rows(8192, width) is False
+    # Non-wq_b widths remain False.
+    assert wq_b_deepgemm_rows(1024, 16384) is False

@@ -80,7 +80,10 @@ from decoupled_engine.srt.mem_cache.pool_host.base import (
 from decoupled_engine.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
     HICACHE_LOAD_BLOCK_QUOTA,
+    PinnedH2DStagingRing,
+    async_load_indices_enabled,
     get_allocator_from_storage,
+    hicache_load_block_quota,
     make_kernel_ptr_table,
 )
 from decoupled_engine.srt.mem_cache.pool_host.hisparse import HiSparseHostPoolMixin
@@ -412,7 +415,14 @@ class _DSV4TailHostMixin:
         host_items = tail.host_items(host_rows)
         device_items = tail.device_items(device_rows)
         if not host_items.is_cuda:
-            host_items = host_items.to(device_items.device, non_blocking=True)
+            if device_items.is_cuda and async_load_indices_enabled():
+                ring = getattr(self, "_pinned_h2d_ring", None)
+                if ring is None:
+                    ring = PinnedH2DStagingRing()
+                    self._pinned_h2d_ring = ring
+                host_items = ring.copy_to_device(host_items, device_items.device)
+            else:
+                host_items = host_items.to(device_items.device, non_blocking=True)
         transfer_kv_per_layer_mla_pf_lf(
             src=self.kv_buffer,
             dst=dst,
@@ -421,7 +431,7 @@ class _DSV4TailHostMixin:
             layer_id=layer_id,
             item_size=tail.item_bytes,
             src_layout_dim=self.layer_num * tail.item_bytes,
-            block_quota=HICACHE_LOAD_BLOCK_QUOTA,
+            block_quota=hicache_load_block_quota(),
         )
 
     def _poison_loaded_heads(
@@ -979,7 +989,7 @@ class DeepSeekV4PagedHostPool(_DSV4TailHostMixin, HiSparseHostPoolMixin, HostKVC
                 layer_id=layer_id,
                 item_size=self.item_bytes,
                 src_layout_dim=self.layer_num * self.item_bytes,
-                block_quota=HICACHE_LOAD_BLOCK_QUOTA,
+                block_quota=hicache_load_block_quota(),
             )
         elif io_backend == "direct" and self.layout == "layer_first":
             transfer_kv_direct(
@@ -1561,7 +1571,7 @@ class DeepSeekV4StateHostPool(_DSV4TailHostMixin, HostKVCache):
                 layer_id=layer_id,
                 item_size=self.state_page_bytes,
                 src_layout_dim=self.layer_num * self.state_page_bytes,
-                block_quota=HICACHE_LOAD_BLOCK_QUOTA,
+                block_quota=hicache_load_block_quota(),
             )
         elif io_backend == "direct" and self.layout == "layer_first":
             transfer_kv_direct(

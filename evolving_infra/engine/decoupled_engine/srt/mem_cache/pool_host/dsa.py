@@ -36,6 +36,7 @@ from decoupled_engine.srt.mem_cache.pool_host.common import (
     HICACHE_LOAD_BLOCK_QUOTA,
     _cuda_host_unregister,
     get_allocator_from_storage,
+    hicache_load_block_quota,
     make_kernel_ptr_table,
 )
 from decoupled_engine.srt.mem_cache.pool_host.host_pool_decl import (
@@ -483,7 +484,7 @@ class DSAIndexerPoolHost(HostKVCache):
                     layer_id=host_layer_id,
                     item_size=self.indexer_page_stride_size,
                     src_layout_dim=self.indexer_layout_dim,
-                    block_quota=HICACHE_LOAD_BLOCK_QUOTA,
+                    block_quota=hicache_load_block_quota(),
                 )
             else:
                 raise ValueError(f"Unsupported layout: {self.layout}")

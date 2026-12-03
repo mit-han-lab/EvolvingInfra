@@ -27,6 +27,74 @@ _VMM_MAPPED_ATTR = "_sglang_vmm_mapped"
 HICACHE_LOAD_BLOCK_QUOTA = 16
 
 
+def hicache_load_block_quota() -> int:
+    """Block quota for page-first H2D restoration kernels."""
+    override = int(envs.SGLANG_OPT_HICACHE_LOAD_BLOCK_QUOTA.get())
+    return override if override > 0 else HICACHE_LOAD_BLOCK_QUOTA
+
+
+def async_load_indices_enabled() -> bool:
+    """Whether pageable HiCache host_indices use pinned async H2D staging."""
+    return bool(envs.SGLANG_OPT_HICACHE_ASYNC_LOAD_INDICES.get())
+
+
+class PinnedH2DStagingRing:
+    """Reusable pinned CPU staging ring for non-blocking H2D index uploads.
+
+    Staging pageable CPU index tensors into pinned host memory and copying on
+    the target transfer stream avoids the implicit default-stream synchronize
+    triggered by ``pageable_cpu_tensor.to(cuda_device, non_blocking=True)``.
+    """
+
+    def __init__(self, num_slots: int = 8) -> None:
+        self._num_slots = max(1, int(num_slots))
+        self._slot = 0
+        self._bufs: list[torch.Tensor | None] = [None] * self._num_slots
+        self._events: list[object | None] = [None] * self._num_slots
+
+    def copy_to_device(
+        self,
+        src: torch.Tensor,
+        device: str | torch.device,
+        stream: object | None = None,
+    ) -> torch.Tensor:
+        if src.is_cuda:
+            return src
+        dev = torch.device(device)
+        if dev.type != "cuda" or src.numel() == 0:
+            return src.to(dev, non_blocking=True)
+        if src.is_pinned():
+            if stream is not None:
+                with torch.cuda.stream(stream):
+                    dst = torch.empty(src.shape, dtype=src.dtype, device=dev)
+                    dst.copy_(src, non_blocking=True)
+                    return dst
+            return src.to(dev, non_blocking=True)
+        idx = self._slot
+        self._slot = (idx + 1) % self._num_slots
+        ev = self._events[idx]
+        if ev is not None:
+            ev.synchronize()
+        need = src.numel()
+        buf = self._bufs[idx]
+        if buf is None or buf.dtype != src.dtype or buf.numel() < need:
+            cap = max(need, 4096)
+            buf = torch.empty(cap, dtype=src.dtype, device="cpu", pin_memory=True)
+            self._bufs[idx] = buf
+        pinned = buf[:need].view(src.shape)
+        pinned.copy_(src)
+        target_stream = (
+            stream if stream is not None else torch.cuda.current_stream(dev)
+        )
+        with torch.cuda.stream(target_stream):
+            dst = torch.empty(src.shape, dtype=src.dtype, device=dev)
+            dst.copy_(pinned, non_blocking=True)
+            done = ev if ev is not None else torch.cuda.Event()
+            done.record(target_stream)
+            self._events[idx] = done
+        return dst
+
+
 def host_buffer_registration_ranges(buffer: torch.Tensor) -> list[tuple[int, int]]:
     """Reuse page-aligned CUDA registration boundaries for peer RDMA.
 

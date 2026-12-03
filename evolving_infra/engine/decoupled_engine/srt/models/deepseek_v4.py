@@ -1085,7 +1085,14 @@ _WQ_B_DEEPGEMM_ROWS = {
 def wq_b_deepgemm_rows(rows: int, width: int) -> bool:
     """Whether wq_b's GEMM with this many rows and output columns runs on DeepGEMM
     (SGLANG_OPT_DSV41_WQ_B_DEEPGEMM)."""
-    return rows in _WQ_B_DEEPGEMM_ROWS.get(width, ())
+    allowed = _WQ_B_DEEPGEMM_ROWS.get(width)
+    if allowed is None:
+        return False
+    if rows in allowed:
+        return True
+    if envs.SGLANG_OPT_DSV41_HIGH_M_DEEPGEMM.get() and 768 < rows <= 2048:
+        return True
+    return False
 
 
 def merged_index_q_rows(

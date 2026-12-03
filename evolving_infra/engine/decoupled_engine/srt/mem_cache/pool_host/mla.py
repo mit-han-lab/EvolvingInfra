@@ -36,6 +36,7 @@ from decoupled_engine.srt.mem_cache.pool_host.base import (
 from decoupled_engine.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
     HICACHE_LOAD_BLOCK_QUOTA,
+    hicache_load_block_quota,
     make_kernel_ptr_table,
 )
 from decoupled_engine.srt.mem_cache.pool_host.hisparse import HiSparseHostPoolMixin
@@ -837,7 +838,7 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                         layer_id=host_layer_id,
                         item_size=self.token_stride_size,
                         src_layout_dim=self.layout_dim,
-                        block_quota=HICACHE_LOAD_BLOCK_QUOTA,
+                        block_quota=hicache_load_block_quota(),
                     )
             else:
                 raise ValueError(f"Unsupported layout: {self.layout}")

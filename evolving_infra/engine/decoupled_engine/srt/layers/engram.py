@@ -1455,7 +1455,9 @@ class Engram(nn.Module):
         )
         if envs.SGLANG_OPT_DSV41_DENSE_DEEPGEMM.get():
             self.wkv.deepgemm_mxfp8_input = True
-            self.wkv.deepgemm_mxfp8_max_rows = 768
+            self.wkv.deepgemm_mxfp8_max_rows = (
+                2048 if envs.SGLANG_OPT_DSV41_HIGH_M_DEEPGEMM.get() else 768
+            )
         self.q_weight = nn.Parameter(torch.ones(hc_mult, dim), requires_grad=False)
         self.k_weight = nn.Parameter(torch.ones(hc_mult, dim), requires_grad=False)
 
