@@ -440,6 +440,7 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
         from decoupled_engine.srt.speculative.ragged_verify import (
             RaggedVerifyMode,
             read_ragged_verify_mode,
+            rp_topt_zero_lag_enabled,
         )
 
         # CP size may still be implicit here; validate_deepseek_v4_cp resolves it.
@@ -448,8 +449,15 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             and cfg.enable_prefill_cp
             and cfg.cp_strategy == "interleave"
         )
+        supported_ragged_decode = (
+            cfg.disaggregation_mode in ("decode", "symmetric")
+            and rp_topt_zero_lag_enabled()
+        )
         if (
-            read_ragged_verify_mode() is not RaggedVerifyMode.STATIC
+            (
+                read_ragged_verify_mode() is not RaggedVerifyMode.STATIC
+                and not supported_ragged_decode
+            )
             or cfg.disaggregation_transfer_backend not in ("mooncake", "nixl")
             or (
                 (cfg.enable_prefill_cp or cfg.attn_cp_size != 1)

@@ -85,6 +85,7 @@ def sampling_accept_commit_lens(
     rejection_noise: Optional[RejectionNoise],
     top_ks: Optional[torch.Tensor] = None,
     graph_draft_input: Optional[GraphDraftInput] = None,
+    use_cutoff_verify_lens: bool = False,
 ) -> Optional[torch.Tensor]:
     """The eager sampling accept and finalize into the epilogue's static buffers;
     returns the gated commit lengths when ``gated``."""
@@ -124,6 +125,7 @@ def sampling_accept_commit_lens(
         draft_input=graph_draft_input,
         gamma=stride - 1,
         verify_num_draft_tokens=stride,
+        cutoff_verify_lens=verify_lens.clamp(min=1) if use_cutoff_verify_lens else None,
         fused_argmax=fused_argmax,
         block_verification=block_verification,
         rejection_noise=rejection_noise,
@@ -152,11 +154,11 @@ class DsparkSamplingAcceptGraph:
     """Per-batch-size CUDA graphs of the sampling accept region of static verify."""
 
     # One key per verify-graph batch size is expected (44 buckets up to bs=128,
-    # ~60 up to bs=256); more means addresses move, and the further keys run
-    # eagerly. Keep the cap well above typical verify-graph bucket counts so
-    # high-concurrency decode ranks (bs >= 58) do not silently fall back to
-    # eager Python sampling.
-    MAX_GRAPHS = 128
+    # ~60 up to bs=256, plus uniform/ragged variants under rp_topt); more means
+    # addresses move, and the further keys run eagerly. Keep the cap well above
+    # typical verify-graph bucket counts so high-concurrency decode ranks do not
+    # silently fall back to eager Python sampling.
+    MAX_GRAPHS = 192
 
     def __init__(
         self,
@@ -189,6 +191,11 @@ class DsparkSamplingAcceptGraph:
         )
         self._staged_top_ks_key: Optional[tuple] = None
         self._draft_cache_loc_buf: Optional[torch.Tensor] = None
+        self._ragged_candidates_buf: Optional[torch.Tensor] = None
+        self._ragged_seq_lens_buf: Optional[torch.Tensor] = None
+        self._ragged_req_pool_indices_buf: Optional[torch.Tensor] = None
+        self._ragged_out_cache_loc_buf: Optional[torch.Tensor] = None
+        self._ragged_positions_buf: Optional[torch.Tensor] = None
         self._capture_stream: Optional[torch.cuda.Stream] = None
         self._proj_stream: Optional[torch.cuda.Stream] = None
         self._proj_event: Optional[torch.cuda.Event] = None
@@ -394,6 +401,193 @@ class DsparkSamplingAcceptGraph:
             overlap_proj_stream=overlap_stream,
             overlap_proj_event=overlap_event,
             cache_loc_override=cache_loc_override,
+        )
+        self.committed_engram = epilogue.engram_history() is not None
+        self._run(key, region)
+        return epilogue.read_accept(bs)
+
+    def run_ragged(
+        self,
+        *,
+        bs: int,
+        verify_ids_2d: torch.Tensor,
+        prefix_lens: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        positions_2d: torch.Tensor,
+        cache_loc: torch.Tensor,
+        verify_lens: torch.Tensor,
+        target_logits_buf: Optional[torch.Tensor],
+        target_hidden_buf: Optional[torch.Tensor],
+        sampling_info=None,
+        draft_input=None,
+        capture_bs: Optional[list[int]] = None,
+    ) -> Optional[AcceptOuts]:
+        """CUDA-graphed sampling-accept region for zero-lag rp_topt compact verify.
+        Stages tiny per-step metadata into persistent fixed-address buffers and
+        reads target logits/hidden directly from persistent strided or graph buffers."""
+        if (
+            self.disabled
+            or target_logits_buf is None
+            or target_hidden_buf is None
+            or bs <= 0
+        ):
+            return None
+        draft_sampler = self._resolve_draft_sampler()
+        if draft_sampler is None or (
+            not draft_sampler.greedy_draft and draft_sampler.step_logits is None
+        ):
+            return None
+        epilogue = self._epilogue
+        if bs > epilogue.max_bs:
+            return None
+        if capture_bs:
+            graph_bs = min((b for b in capture_bs if b >= bs), default=None)
+            if graph_bs is None or graph_bs > epilogue.max_bs:
+                return None
+        else:
+            graph_bs = bs
+        stride = epilogue.stride
+        need_rows = graph_bs * stride
+        if (
+            target_logits_buf.shape[0] < need_rows
+            or target_hidden_buf.shape[0] < need_rows
+        ):
+            return None
+
+        need_top_k = bool(
+            sampling_info is not None and sampling_info.need_top_k_sampling
+        )
+        top_ks_tensor: Optional[torch.Tensor] = None
+        graph_draft_input: Optional[GraphDraftInput] = None
+        topk_key: Hashable = (False, 0, None)
+        if need_top_k:
+            if (
+                not self._support_top_k
+                or self._top_ks_buf is None
+                or draft_input is None
+                or self._rejection_noise is None
+                or self._block_verification
+                or int(draft_input.max_top_k) > BLOCKWISE_TOP_K_MAX
+            ):
+                return None
+            max_top_k = int(draft_input.max_top_k)
+            uniform_top_k = draft_input.uniform_top_k_value
+            pad_val = int(uniform_top_k) if uniform_top_k is not None else max_top_k
+            top_ks_tensor = self._stage_top_ks(
+                bs=bs,
+                graph_bs=graph_bs,
+                top_ks=sampling_info.top_ks,
+                uniform_top_k=uniform_top_k,
+                pad_val=max(pad_val, 1),
+            )
+            graph_draft_input = GraphDraftInput(
+                max_top_k=max_top_k, uniform_top_k_value=uniform_top_k
+            )
+            fast_bf16_topk = bool(
+                envs.SGLANG_OPT_DSV41_FAST_TOPK_THRESHOLDS.get()
+                and target_logits_buf.is_cuda
+                and target_logits_buf.dtype == torch.bfloat16
+                and target_logits_buf.stride(-1) == 1
+            )
+            topk_key = (
+                True,
+                0 if fast_bf16_topk else max_top_k,
+                None if fast_bf16_topk else uniform_top_k,
+            )
+
+        if self._ragged_candidates_buf is None:
+            max_bs = epilogue.max_bs
+            dev = self._device
+            self._ragged_candidates_buf = torch.zeros(
+                (max_bs, stride), dtype=verify_ids_2d.dtype, device=dev
+            )
+            self._ragged_seq_lens_buf = torch.zeros(
+                (max_bs,), dtype=prefix_lens.dtype, device=dev
+            )
+            self._ragged_req_pool_indices_buf = torch.zeros(
+                (max_bs,), dtype=req_pool_indices.dtype, device=dev
+            )
+            self._ragged_out_cache_loc_buf = torch.zeros(
+                (max_bs * stride,), dtype=torch.int64, device=dev
+            )
+            self._ragged_positions_buf = torch.zeros(
+                (max_bs * stride,), dtype=positions_2d.dtype, device=dev
+            )
+
+        n_real = bs * stride
+        self._ragged_candidates_buf[:bs].copy_(verify_ids_2d)
+        self._ragged_seq_lens_buf[:bs].copy_(prefix_lens[:bs])
+        self._ragged_req_pool_indices_buf[:bs].copy_(req_pool_indices[:bs])
+        self._ragged_out_cache_loc_buf[:n_real].copy_(
+            cache_loc.reshape(-1)[:n_real].to(torch.int64)
+        )
+        self._ragged_positions_buf[:n_real].copy_(positions_2d.reshape(-1)[:n_real])
+        if bs < graph_bs:
+            self._ragged_candidates_buf[bs:graph_bs].zero_()
+            self._ragged_seq_lens_buf[bs:graph_bs].zero_()
+            self._ragged_req_pool_indices_buf[bs:graph_bs].zero_()
+            self._ragged_out_cache_loc_buf[n_real:need_rows].zero_()
+            self._ragged_positions_buf[n_real:need_rows].zero_()
+
+        epilogue.begin_step(verify_lens, armed=True)
+        io = StaticVerifyIO(
+            candidates=self._ragged_candidates_buf[:graph_bs],
+            logits=target_logits_buf[:need_rows],
+            hidden=target_hidden_buf[:need_rows],
+            seq_lens=self._ragged_seq_lens_buf[:graph_bs],
+            req_pool_indices=self._ragged_req_pool_indices_buf[:graph_bs],
+            out_cache_loc=self._ragged_out_cache_loc_buf[:need_rows],
+            positions=self._ragged_positions_buf[:need_rows],
+        )
+
+        overlap_stream = None
+        overlap_event = None
+        if (
+            self._overlap_commit_kv
+            and epilogue.deferred_commit is None
+            and torch.device(self._device).type == "cuda"
+        ):
+            if self._proj_stream is None:
+                self._proj_stream = torch.cuda.Stream(device=self._device)
+                self._proj_event = torch.cuda.Event()
+            overlap_stream = self._proj_stream
+            overlap_event = self._proj_event
+
+        key = (
+            "ragged",
+            graph_bs,
+            io.logits.data_ptr(),
+            io.hidden.data_ptr(),
+            draft_sampler.params.temperatures.data_ptr(),
+            0
+            if draft_sampler.step_logits is None
+            else draft_sampler.step_logits.data_ptr(),
+            0
+            if draft_sampler.step_lse is None
+            else draft_sampler.step_lse.data_ptr(),
+            topk_key,
+            overlap_stream is not None,
+        )
+        region = partial(
+            epilogue.run_static,
+            io,
+            accept=partial(
+                sampling_accept_commit_lens,
+                draft_sampler=draft_sampler,
+                epilogue=epilogue,
+                tp_sync=self._tp_sync,
+                fused_argmax=self._fused_argmax,
+                block_verification=self._block_verification,
+                rejection_noise=self._rejection_noise,
+                top_ks=top_ks_tensor,
+                graph_draft_input=graph_draft_input,
+                use_cutoff_verify_lens=True,
+            ),
+            gate=self._gate,
+            kv_projected=epilogue.deferred_commit is not None,
+            overlap_proj_stream=overlap_stream,
+            overlap_proj_event=overlap_event,
+            cache_loc_override=None,
         )
         self.committed_engram = epilogue.engram_history() is not None
         self._run(key, region)

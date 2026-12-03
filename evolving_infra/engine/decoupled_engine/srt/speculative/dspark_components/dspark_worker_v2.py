@@ -414,7 +414,10 @@ class DSparkWorkerV2(BaseSpecWorker):
         dp_sampling_accept_graph = bool(
             envs.SGLANG_OPT_DSV41_DP_SAMPLING_ACCEPT_GRAPH.get()
             and target_is_dsv41
-            and self._verify_planner.mode_value == "static"
+            and (
+                self._verify_planner.mode_value == "static"
+                or self._verify_planner.rp_topt_enabled
+            )
             and self._draft_is_moe
             and get_parallel().attn_dp_enabled
             and get_parallel().attn_tp_size == 1
@@ -1384,7 +1387,6 @@ class DSparkWorkerV2(BaseSpecWorker):
         if (
             not folded_accept
             and can_run_cuda_graph
-            and not run_compact
             and self._sampling_graph_eligible(
                 batch=batch,
                 proposal_folded=proposal.folded,
@@ -1394,25 +1396,50 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
         ):
             target_runner = self.target_worker.model_runner.decode_cuda_graph_runner
-            replayed_graph_bs = (
-                getattr(target_runner, "bs", None) if target_runner is not None else None
-            )
-            draft_cache_loc = (
-                self._kv_injector.ids_for(verify_window.kv_loc_plan)
-                if self.draft_model_runner.kv_index_translator.is_translating
-                or self.target_worker.model_runner.kv_index_translator.is_translating
-                else None
-            )
-            with self._draft_context():
-                region_accept = self._sampling_accept_graph.run(
-                    bs=bs,
-                    target_logits=logits_output.next_token_logits,
-                    target_hidden=logits_output.hidden_states,
-                    sampling_info=sampling_info,
-                    draft_input=draft_input,
-                    replayed_graph_bs=replayed_graph_bs,
-                    draft_cache_loc=draft_cache_loc,
+            if not run_compact:
+                replayed_graph_bs = (
+                    getattr(target_runner, "bs", None)
+                    if target_runner is not None
+                    else None
                 )
+                draft_cache_loc = (
+                    self._kv_injector.ids_for(verify_window.kv_loc_plan)
+                    if self.draft_model_runner.kv_index_translator.is_translating
+                    or self.target_worker.model_runner.kv_index_translator.is_translating
+                    else None
+                )
+                with self._draft_context():
+                    region_accept = self._sampling_accept_graph.run(
+                        bs=bs,
+                        target_logits=logits_output.next_token_logits,
+                        target_hidden=logits_output.hidden_states,
+                        sampling_info=sampling_info,
+                        draft_input=draft_input,
+                        replayed_graph_bs=replayed_graph_bs,
+                        draft_cache_loc=draft_cache_loc,
+                    )
+            elif self._verify_planner.rp_topt_enabled and layout is not None:
+                capture_bs = (
+                    getattr(target_runner, "capture_bs", None)
+                    if target_runner is not None
+                    else None
+                )
+                cache_loc = self._kv_injector.ids_for(verify_window.kv_loc_plan)
+                with self._draft_context():
+                    region_accept = self._sampling_accept_graph.run_ragged(
+                        bs=bs,
+                        verify_ids_2d=verify_ids_2d,
+                        prefix_lens=prefix_lens,
+                        req_pool_indices=batch.req_pool_indices,
+                        positions_2d=verify_window.positions_2d,
+                        cache_loc=cache_loc,
+                        verify_lens=layout.verify_lens,
+                        target_logits_buf=self._verify_executor._last_compact_logits_buf,
+                        target_hidden_buf=self._verify_executor._last_compact_hidden_buf,
+                        sampling_info=sampling_info,
+                        draft_input=draft_input,
+                        capture_bs=capture_bs,
+                    )
         # The accept and its commits ran in a graph: the verify graph's fold or the
         # sampling-accept region replayed right after it.
         graph_accept = folded_accept or region_accept is not None
@@ -1581,7 +1608,10 @@ class DSparkWorkerV2(BaseSpecWorker):
         if (
             self._sampling_accept_graph is None
             or not proposal_folded
-            or self._verify_planner.mode_value != "static"
+            or (
+                self._verify_planner.mode_value != "static"
+                and not self._verify_planner.rp_topt_enabled
+            )
             or sampling_info is None
             or sampling_info.is_any_greedy
             or sampling_info.need_top_p_sampling

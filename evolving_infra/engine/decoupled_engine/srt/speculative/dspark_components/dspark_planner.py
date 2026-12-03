@@ -418,7 +418,11 @@ class DSparkVerifyPlanner:
             return None
         if self._rp_topt is not None:
             bs = int(req_pool_indices.shape[0])
-            tier_num_reqs = bs if global_num_reqs is None else global_num_reqs
+            runner = getattr(self.model_runner, "decode_cuda_graph_runner", None)
+            dp_local = bool(getattr(runner, "_dp_local_graph_bucketing", False))
+            tier_num_reqs = (
+                bs if (dp_local or global_num_reqs is None) else global_num_reqs
+            )
             graph_num_tokens = self.rp_topt_tier_num_tokens(tier_num_reqs)
             if graph_num_tokens is None or confidence is None:
                 return None

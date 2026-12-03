@@ -185,6 +185,8 @@ class TargetVerifyExecutor:
         self._overlap_commit_kv = overlap_commit_kv
         self._strided_logits_buf: Optional[torch.Tensor] = None
         self._strided_hidden_buf: Optional[torch.Tensor] = None
+        self._last_compact_logits_buf: Optional[torch.Tensor] = None
+        self._last_compact_hidden_buf: Optional[torch.Tensor] = None
 
     def _scatter_compact_into_scratch(
         self,
@@ -221,7 +223,7 @@ class TargetVerifyExecutor:
                     bs,
                 ),
             )
-            buf = torch.empty(
+            buf = torch.zeros(
                 (cap_bs * stride, dim), dtype=compact.dtype, device=compact.device
             )
             setattr(self, attr, buf)
@@ -631,7 +633,13 @@ class TargetVerifyExecutor:
             )
         logits_output = target_verify.logits_output
 
-        if self.verify_epilogue is not None and target_verify.can_run_cuda_graph:
+        self._last_compact_logits_buf = None
+        self._last_compact_hidden_buf = None
+        if (
+            self.verify_epilogue is not None
+            and not self.verify_epilogue.capture_io_only
+            and target_verify.can_run_cuda_graph
+        ):
             strided_logits = self.verify_epilogue.strided_logits
             hidden_strided = self.verify_epilogue.strided_hidden
             assert strided_logits is not None and hidden_strided is not None, (
@@ -648,6 +656,19 @@ class TargetVerifyExecutor:
                     "DSpark verify requires target hidden states, got None."
                 )
             hidden_strided = compact_hidden[: bs * stride]
+            if (
+                self.verify_epilogue is not None
+                and self.verify_epilogue.capture_io_only
+                and target_verify.can_run_cuda_graph
+            ):
+                cap_pair = self.verify_epilogue.ragged_io.get(layout.graph_num_tokens)
+                if (
+                    cap_pair is not None
+                    and cap_pair[0].data_ptr() == strided_logits.data_ptr()
+                    and cap_pair[1].data_ptr() == hidden_strided.data_ptr()
+                ):
+                    self._last_compact_logits_buf = cap_pair[0]
+                    self._last_compact_hidden_buf = cap_pair[1]
         else:
             compact_logits = logits_output.next_token_logits
             strided_logits = self._scatter_compact_into_scratch(
@@ -667,6 +688,8 @@ class TargetVerifyExecutor:
                 stride=stride,
                 kind="hidden",
             )
+            self._last_compact_logits_buf = self._strided_logits_buf
+            self._last_compact_hidden_buf = self._strided_hidden_buf
         apply_logits_adjustments_strided(
             next_token_logits=strided_logits,
             sampling_info=sampling_info,
@@ -818,6 +841,8 @@ class DsparkVerifyEpilogue:
         self.folds_engram_commit = False
         # Per captured static batch size; the sampling-accept region's replays read them.
         self.static_io: dict[int, StaticVerifyIO] = {}
+        # Per captured ragged num_tokens tier (when capture_io_only=True): (logits, hidden).
+        self.ragged_io: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 
     def capture_hook(self, runner, out, forward_batch, num_tokens) -> None:
         if (
@@ -833,6 +858,16 @@ class DsparkVerifyEpilogue:
             return
         if not runner.ragged_verify_mode:
             self._static_epilogue(out, forward_batch)
+            return
+        if self.capture_io_only:
+            capturing = (
+                torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+            )
+            if capturing:
+                self.ragged_io[int(num_tokens)] = (
+                    out.next_token_logits,
+                    out.hidden_states,
+                )
             return
         self(
             compact_logits=out.next_token_logits,
@@ -1553,13 +1588,15 @@ def accept_draft_tokens(
     gamma: int,
     verify_num_draft_tokens: int,
     cutoff_layout: Optional[RaggedVerifyLayout] = None,
+    cutoff_verify_lens: Optional[torch.Tensor] = None,
     fused_argmax: bool = False,
     block_verification: bool = False,
     rejection_noise: Optional[RejectionNoise] = None,
     oracle_markers: Optional[SyntheticOracleMarkers] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     greedy_mask = draft_block.greedy_mask
-    cutoff_verify_lens = None if cutoff_layout is None else cutoff_layout.verify_lens
+    if cutoff_verify_lens is None and cutoff_layout is not None:
+        cutoff_verify_lens = cutoff_layout.verify_lens
     all_greedy = sampling_info is None or sampling_info.is_all_greedy
     if all_greedy:
         accepted = AcceptGreedy.execute(

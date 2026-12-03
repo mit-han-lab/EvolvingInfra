@@ -931,6 +931,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             or not self.require_mlp_tp_gather
         ):
             return None
+        if self._dp_local_graph_bucketing and self.capture_num_tokens:
+            return self.capture_num_tokens[0]
         max_bs = self._max_dp_batch_size(forward_batch)
         if max_bs <= 0 or max_bs > self.max_bs:
             return None
@@ -2188,7 +2190,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             not self.require_mlp_tp_gather
             or self.require_attn_tp_gather
             or self.enable_two_batch_overlap
-            or self.ragged_verify_mode
+            or (self.ragged_verify_mode and self._rp_topt_sched is None)
         ):
             return _reject(
                 f"gather/mode flags (mlp_gather={self.require_mlp_tp_gather}, "
@@ -2286,8 +2288,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         out_cache_loc = forward_batch.out_cache_loc
         if (
             self._target_metadata_glue
-            and self.ragged_verify_mode
-            and self._rp_topt_slots_by_tokens is not None
+            and getattr(self, "ragged_verify_mode", False)
+            and getattr(self, "_rp_topt_slots_by_tokens", None) is not None
         ):
             if forward_batch.forward_mode.is_idle():
                 return True
