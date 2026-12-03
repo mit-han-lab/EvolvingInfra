@@ -315,6 +315,7 @@ def test_v41_6p6d_config_is_a_static_dp4_split(stack):
     assert "--ep-num-redundant-experts=16" in p and "--eplb-rebalance-num-iterations=1000" in p
     assert "--ep-num-redundant-experts=4" in d and "--eplb-rebalance-num-iterations=10000" in d
     # Prefill steps up to 16,384 tokens per rank replay breakable graphs; the decode role keeps the engine default.
+    assert "--swa-prefix-tails=7000" in p and "--swa-prefix-tails-from-pool" not in p
     assert "--cuda-graph-backend-prefill=breakable" in p and "--cuda-graph-max-bs-prefill=16384" in p
     assert not any(a.startswith("--cuda-graph-backend-prefill") or a.startswith("--cuda-graph-max-bs-prefill")
                    for a in d)
@@ -344,6 +345,7 @@ def test_v41_6p6d_config_is_a_static_dp4_split(stack):
         "SGLANG_OPT_DSV41_DP_SAMPLING_ACCEPT_GRAPH",
         "SGLANG_OPT_DSV41_DECODE_ENGRAM_PREFETCH",
         "SGLANG_OPT_DP_LOCAL_DECODE_GRAPH_BUCKETING",
+        "SGLANG_OPT_DECODE_NODE_REDUNDANT_ROW_REWRITE",
     )
     assert all(decode_env[k] == "1" for k in tpot_parity_flags)
     assert decode_env["SGLANG_OPT_LOCKSTEP_GC_INTERVAL"] == "500"

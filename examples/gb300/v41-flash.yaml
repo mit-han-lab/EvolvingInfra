@@ -52,7 +52,12 @@ roles:
       - --ep-num-redundant-experts=16
       - --expert-distribution-recorder-buffer-size=100
       - --eplb-rebalance-num-iterations=1000
-      - --swa-prefix-tails-from-pool      # one SWA tail per prefill chunk of the full pool: cached prompts stay reusable
+      # Keep 7,000 SWA prefix tails per rank (~73.4 GB / ~12,620 host SWA pages alongside ~66M FULL tokens):
+      # --swa-prefix-tails-from-pool divides full tokens by chunked_prefill_size, so raising the prefill chunk
+      # from 32,768 -> 65,536 (16K/rank) shrank SWA host pool 72.8 -> 50.5 GB (-31%), causing 775-902/min SWA
+      # host evictions and -1.0 to -1.8% prefix hit loss at c=4096/5120. Pinning 7,000 tails matches the
+      # proven 0-SWA-eviction capacity (6,944 at 8K/rank) while keeping 16K prefill BCG compute speed.
+      - --swa-prefix-tails=7000
       # Prefill steps of up to 16,384 tokens per DP rank replay breakable CUDA graphs (~12.7 GB per GPU on GB300,
       # leaving ~21 GB free VRAM). At 8,192 tokens/rank, ~61 ms BCG dispatch + ~45-60 ms host launch_gap exceeds
       # the ~98 ms GPU forward under high concurrency (c=4096/5120), capping prefill at ~63K tok/s/GPU (~78% GPU busy).
@@ -193,6 +198,10 @@ roles:
       SGLANG_OPT_DSV41_DP_SAMPLING_ACCEPT_GRAPH: 1
       SGLANG_OPT_DSV41_DECODE_ENGRAM_PREFETCH: 1
       SGLANG_OPT_DP_LOCAL_DECODE_GRAPH_BUCKETING: 1
+      # On multi-node node-scoped decode workers (--ep-redundant-experts-mode=runtime), rewrite each node's
+      # 4 intra-node redundant rows over NVLink (base rows untouched, zero cross-node weight moves) alongside
+      # active-replica switching to cut EP20/EP24 rank load max/mean from ~1.42 -> ~1.05 (safe no-op on 1-node EP4).
+      SGLANG_OPT_DECODE_NODE_REDUNDANT_ROW_REWRITE: 1
 router_args:
   - --pd-late-decode=off                   # late decode choice needs single-engine workers (no DP attention)
   # P placement: the preset's cost function, one candidate per (worker, DP rank), each rank with its own
