@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
 import time
 import zlib
 from array import array
@@ -422,6 +423,10 @@ class ImportQueue:
         self.pending: List[ImportEntry] = []
         # Allocated and begin_import()ed; waiting for READY.
         self.active: Dict[int, ImportEntry] = {}
+        # Dedicated non-blocking CUDA side stream for reader dst_pages D2H
+        # (SGLANG_OPT_DECODE_ASYNC_DST_PAGES), avoiding legacy Stream 0.
+        self._dst_pages_stream: Any = None
+        self._dst_pages_stream_lock = threading.Lock()
         # D-role SWA-tail import (closes a capacity gap): traditional
         # decode keeps SWA only for the live window (--swa-full-tokens-ratio
         # 0.1 -> 6.2x more full-attention tokens than a uniform-lifecycle
@@ -1972,6 +1977,23 @@ class ImportQueue:
             total_tokens=total_tokens,
         )
 
+    def _get_dst_pages_stream(self, device: Any) -> Any:
+        stream = getattr(self, "_dst_pages_stream", None)
+        if stream is not None:
+            return stream
+        lock = getattr(self, "_dst_pages_stream_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._dst_pages_stream_lock = lock
+        with lock:
+            stream = getattr(self, "_dst_pages_stream", None)
+            if stream is None:
+                import torch
+
+                stream = torch.cuda.Stream(device=device)
+                self._dst_pages_stream = stream
+        return stream
+
     def _dst_pages_fn(
         self, req: Req
     ) -> Callable[[ChunkReady], Dict[str, Sequence[int]]]:
@@ -1998,25 +2020,40 @@ class ImportQueue:
         # SWA-tail import: SWA pages below this token are not allocated here
         # (export_table.pool_pages_for_range reports them -1).
         swa_skip_before = int(getattr(req, "import_swa_skip_before", 0) or 0)
+        fast_dst_pages = bool(envs.SGLANG_OPT_DECODE_ASYNC_DST_PAGES.get())
+        io_stream = (
+            self._get_dst_pages_stream(device)
+            if fast_dst_pages and device.type == "cuda"
+            else None
+        )
 
         def dst_pages(chunk: ChunkReady) -> Dict[str, Sequence[int]]:
             with torch.cuda.device(device) if device.type == "cuda" else _nullcontext():
-                if row_ready is not None:
-                    torch.cuda.current_stream(device).wait_event(row_ready)
-                pages = dst_pages_for_range(
-                    req_to_token_pool=self.req_to_token_pool,
-                    token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
-                    req=req,
-                    token_start=chunk.token_start,
-                    token_end=chunk.token_end,
-                    page_size=self.page_size,
-                    swa_skip_before=swa_skip_before,
-                    # Mirrors ExportTable._make_chunk, which attaches POOL_STATE
-                    # rows to the is_last CHUNK_READY as well as to
-                    # FINAL.state_indices.
-                    include_state=chunk.is_last,
-                    total_tokens=len(req.origin_input_ids) if chunk.is_last else None,
+                stream_ctx = (
+                    torch.cuda.stream(io_stream)
+                    if io_stream is not None
+                    else _nullcontext()
                 )
+                with stream_ctx:
+                    if row_ready is not None:
+                        torch.cuda.current_stream(device).wait_event(row_ready)
+                    pages = dst_pages_for_range(
+                        req_to_token_pool=self.req_to_token_pool,
+                        token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
+                        req=req,
+                        token_start=chunk.token_start,
+                        token_end=chunk.token_end,
+                        page_size=self.page_size,
+                        swa_skip_before=swa_skip_before,
+                        # Mirrors ExportTable._make_chunk, which attaches POOL_STATE
+                        # rows to the is_last CHUNK_READY as well as to
+                        # FINAL.state_indices.
+                        include_state=chunk.is_last,
+                        total_tokens=(
+                            len(req.origin_input_ids) if chunk.is_last else None
+                        ),
+                        fast_reader_d2h=fast_dst_pages,
+                    )
             return mark_reused_pages(
                 pages, chunk.token_start, chunk.token_end, skip_before
             )

@@ -456,6 +456,8 @@ def pool_pages_for_range(
     token_end: int,
     page_size: int,
     swa_skip_before: int = 0,
+    include_generations: bool = True,
+    fast_reader_d2h: bool = False,
 ) -> List[PoolPages]:
     """Page indices per pool for `req`'s tokens [token_start, token_end).
 
@@ -491,6 +493,9 @@ def pool_pages_for_range(
 
     full_alloc, swa_alloc = _sub_allocators(token_to_kv_pool_allocator)
     cpu_rows = cpu_rows_of(req_to_token_pool)
+    kvcache = token_to_kv_pool_allocator.get_kvcache()
+    has_swa_pool = swa_alloc is not None and not _is_unified_kv(kvcache)
+
     if cpu_rows is not None:
         # Q4 runs only on the plain paged allocator (supported_reason): no
         # virtual ids, no SWA pool.
@@ -501,6 +506,50 @@ def pool_pages_for_range(
             int(p)
             for p in cpu_rows.page_ids(int(req.req_pool_idx), token_start, token_end)
         ]
+        swa_pages: Optional[List[int]] = None
+        swa_ratio = 1
+    elif fast_reader_d2h:
+        import torch
+
+        kv_indices = req_to_token_pool.req_to_token[
+            req.req_pool_idx, token_start:token_end
+        ]
+        kv_indices = token_to_kv_pool_allocator.translate_kv_indices_for_transfer(
+            kv_indices
+        )
+        full_reps = kv_indices[::page_size]
+        swa_pages = None
+        swa_ratio = 1
+        if has_swa_pool:
+            swa_ratio = _swa_pages_per_page(kvcache, page_size)
+            swa_page_tokens = page_size // swa_ratio
+            cut = min(
+                max(int(swa_skip_before) - token_start, 0),
+                token_end - token_start,
+            )
+            cut -= cut % swa_page_tokens
+            swa_tail_reps = kv_indices[cut::swa_page_tokens]
+            if swa_tail_reps.numel() > 0:
+                swa_reps = token_to_kv_pool_allocator.translate_loc_from_full_to_swa(
+                    swa_tail_reps
+                )
+                if full_reps.dtype != swa_reps.dtype:
+                    packed = torch.cat(
+                        (full_reps.to(torch.int64), swa_reps.to(torch.int64))
+                    )
+                else:
+                    packed = torch.cat((full_reps, swa_reps))
+                packed_np = packed.cpu().numpy()
+                n_full = int(full_reps.numel())
+                full_pages = (packed_np[:n_full] // page_size).tolist()
+                swa_pages = [-1] * (cut // swa_page_tokens) + (
+                    packed_np[n_full:] // swa_page_tokens
+                ).tolist()
+            else:
+                full_pages = (full_reps.cpu().numpy() // page_size).tolist()
+                swa_pages = [-1] * (cut // swa_page_tokens)
+        else:
+            full_pages = (full_reps.cpu().numpy() // page_size).tolist()
     else:
         kv_indices = req_to_token_pool.req_to_token[
             req.req_pool_idx, token_start:token_end
@@ -510,37 +559,51 @@ def pool_pages_for_range(
             kv_indices
         )
         full_pages = [int(p) for p in kv_to_page_indices(kv_indices, page_size)]
-    full_gens = page_generations(full_alloc, full_pages, page_size)
+        swa_pages = None
+        swa_ratio = 1
+
+    full_gens = (
+        page_generations(full_alloc, full_pages, page_size)
+        if include_generations
+        else []
+    )
     pools.append(
         PoolPages(pool=POOL_FULL, page_indices=full_pages, generations=full_gens)
     )
 
-    kvcache = token_to_kv_pool_allocator.get_kvcache()
-    if swa_alloc is not None and not _is_unified_kv(kvcache):
-        # Uniform lifecycle keeps SWA pages resident for the whole
-        # sequence, so the per-chunk window translation is well defined.
-        swa_ratio = _swa_pages_per_page(kvcache, page_size)
-        swa_page_tokens = page_size // swa_ratio
-        # D-role SWA-tail import: no SWA pages exist below swa_skip_before
-        # (the full->swa mapping there is cleared), so translate only the tail
-        # and pad the front with -1, one per SWA page the owner announces.
-        cut = min(max(int(swa_skip_before) - token_start, 0), token_end - token_start)
-        cut -= cut % swa_page_tokens
-        swa_indices = token_to_kv_pool_allocator.translate_loc_from_full_to_swa(
-            kv_indices[cut:]
-        )
-        swa_pages = [-1] * (cut // swa_page_tokens) + [
-            int(p) for p in kv_to_page_indices(swa_indices, swa_page_tokens)
-        ]
-        live = [p for p in swa_pages if p >= 0]
-        live_gens = page_generations(
-            swa_alloc, [p // swa_ratio for p in live], page_size
-        )
+    if has_swa_pool:
+        if swa_pages is None:
+            # Uniform lifecycle keeps SWA pages resident for the whole
+            # sequence, so the per-chunk window translation is well defined.
+            swa_ratio = _swa_pages_per_page(kvcache, page_size)
+            swa_page_tokens = page_size // swa_ratio
+            # D-role SWA-tail import: no SWA pages exist below swa_skip_before
+            # (the full->swa mapping there is cleared), so translate only the tail
+            # and pad the front with -1, one per SWA page the owner announces.
+            cut = min(
+                max(int(swa_skip_before) - token_start, 0),
+                token_end - token_start,
+            )
+            cut -= cut % swa_page_tokens
+            swa_indices = token_to_kv_pool_allocator.translate_loc_from_full_to_swa(
+                kv_indices[cut:]
+            )
+            swa_pages = [-1] * (cut // swa_page_tokens) + [
+                int(p) for p in kv_to_page_indices(swa_indices, swa_page_tokens)
+            ]
+        if include_generations:
+            live = [p for p in swa_pages if p >= 0]
+            live_gens = page_generations(
+                swa_alloc, [p // swa_ratio for p in live], page_size
+            )
+            swa_gens = [0] * (len(swa_pages) - len(live)) + live_gens
+        else:
+            swa_gens = []
         pools.append(
             PoolPages(
                 pool=POOL_SWA,
                 page_indices=swa_pages,
-                generations=[0] * (len(swa_pages) - len(live)) + live_gens,
+                generations=swa_gens,
             )
         )
 
@@ -557,11 +620,21 @@ def pool_pages_for_range(
 
 
 def dst_pages_for_range(
-    *, include_state: bool = False, total_tokens: Optional[int] = None, **kwargs
+    *,
+    include_state: bool = False,
+    total_tokens: Optional[int] = None,
+    fast_reader_d2h: bool = False,
+    **kwargs,
 ) -> Dict[str, List[int]]:
     """Reader-side view of `pool_pages_for_range`: {pool: local page indices}.
     `include_state` merges the reader's `state_indices_for` rows under
     POOL_STATE (import_queue._dst_pages_fn, for the last chunk)."""
+    if fast_reader_d2h:
+        kwargs = {
+            **kwargs,
+            "include_generations": False,
+            "fast_reader_d2h": True,
+        }
     out = {pp.pool: pp.page_indices for pp in pool_pages_for_range(**kwargs)}
     if include_state:
         out.update(

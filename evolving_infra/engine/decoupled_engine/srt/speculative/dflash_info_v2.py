@@ -158,14 +158,24 @@ class DFlashDraftInputV2(SpecInput):
         uniform_top_k = True
         nxt_kv_lens_sum = 0
         committed_seq_lens_sum = 0
+        if envs.SGLANG_OPT_DECODE_FAST_BATCH_PREP.get():
+            # Direct NumPy writes into the preallocated pinned CPU buffers avoid
+            # 3*bs PyTorch aten::select/as_strided/fill_ dispatches per step.
+            batch_seq_lens_dst = batch_seq_lens_cpu_t.numpy()
+            cur_kv_lens_dst = cur_kv_lens_cpu_t.numpy()
+            nxt_kv_lens_dst = nxt_kv_lens_cpu_t.numpy()
+        else:
+            batch_seq_lens_dst = batch_seq_lens_cpu_t
+            cur_kv_lens_dst = cur_kv_lens_cpu_t
+            nxt_kv_lens_dst = nxt_kv_lens_cpu_t
         for i, (req, cur, nxt) in enumerate(zip(batch.reqs, cur_kv_lens, nxt_kv_lens)):
             committed_len = int(req.kv.kv_committed_len)
             committed_seq_lens_sum += committed_len
             top_k = int(req.sampling_params.top_k)
 
-            batch_seq_lens_cpu_t[i] = committed_len
-            cur_kv_lens_cpu_t[i] = cur
-            nxt_kv_lens_cpu_t[i] = nxt
+            batch_seq_lens_dst[i] = committed_len
+            cur_kv_lens_dst[i] = cur
+            nxt_kv_lens_dst[i] = nxt
 
             nxt_kv_lens_sum += nxt
             if top_k > max_top_k:

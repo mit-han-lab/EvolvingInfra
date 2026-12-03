@@ -197,6 +197,12 @@ roles:
       # 4 intra-node redundant rows over NVLink (base rows untouched, zero cross-node weight moves) alongside
       # active-replica switching to cut EP20/EP24 rank load max/mean from ~1.42 -> ~1.05 (safe no-op on 1-node EP4).
       SGLANG_OPT_DECODE_NODE_REDUNDANT_ROW_REWRITE: 1
+      # Reader-side symmetric import dst_pages runs on a dedicated non-blocking CUDA side stream (no Stream 0),
+      # skips unused page_generations H2D/D2H syncs, strides SWA translation by page size, and fuses D2H readback.
+      SGLANG_OPT_DECODE_ASYNC_DST_PAGES: 1
+      # Reduce per-step decode update_running_batch CPU overhead (NumPy writes into pinned length buffers,
+      # reusable pinned keep_indices buffer ring in filter_batch, and page-aligned SWA eviction gating).
+      SGLANG_OPT_DECODE_FAST_BATCH_PREP: 1
 router_args:
   - --pd-late-decode=off                   # late decode choice needs single-engine workers (no DP attention)
   # P placement: the preset's cost function, one candidate per (worker, DP rank), each rank with its own

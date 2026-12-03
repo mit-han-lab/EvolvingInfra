@@ -2576,6 +2576,16 @@ class Envs:
     # active-replica dispatch can place up to R cross-quarter experts per GPU
     # and eliminate 4-quarter rank load imbalance (~1.42 -> ~1.05 max/mean).
     SGLANG_OPT_DECODE_NODE_REDUNDANT_ROW_REWRITE = EnvBool(False)
+    # Opt-in: reader-side symmetric import dst_pages translation runs on a
+    # dedicated non-blocking CUDA side stream (never legacy Stream 0), skips
+    # unused page_generations H2D/D2H round-trips, strides SWA translation by
+    # swa_page_tokens, and fuses FULL+SWA page-id readback into a single D2H.
+    SGLANG_OPT_DECODE_ASYNC_DST_PAGES = EnvBool(False)
+    # Opt-in: reduce per-step decode batch preparation CPU overhead inside
+    # update_running_batch (NumPy zero-copy writes into pinned length buffers,
+    # reusable pinned keep_indices buffer ring in filter_batch, and page-aligned
+    # SWA eviction gating).
+    SGLANG_OPT_DECODE_FAST_BATCH_PREP = EnvBool(False)
 
     # ===================================================================
     # DeepGEMM

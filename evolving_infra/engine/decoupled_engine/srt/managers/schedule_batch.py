@@ -4182,6 +4182,37 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 device=self.device, non_blocking=True
             )
 
+    def _make_filter_keep_indices_device(self, keep_indices: List[int]) -> torch.Tensor:
+        if not envs.SGLANG_OPT_DECODE_FAST_BATCH_PREP.get() or not is_pin_memory_available(
+            self.device
+        ):
+            return torch.tensor(
+                keep_indices,
+                dtype=torch.int64,
+                pin_memory=is_pin_memory_available(self.device),
+            ).to(self.device, non_blocking=True)
+        # 4-slot ring of reusable pinned host buffers eliminates per-finish
+        # cudaHostAlloc/cudaFreeHost churn while keeping 2-step overlap H2D safe.
+        n = len(keep_indices)
+        ring: Optional[List[torch.Tensor]] = getattr(self, "_filter_keep_cpu_ring", None)
+        idx = getattr(self, "_filter_keep_cpu_ring_idx", 0)
+        if ring is None:
+            cap = max(64, n)
+            ring = [
+                torch.empty((cap,), dtype=torch.int64, pin_memory=True)
+                for _ in range(4)
+            ]
+            self._filter_keep_cpu_ring = ring
+        buf = ring[idx]
+        if buf.numel() < n:
+            cap = max(n, buf.numel() * 2)
+            buf = torch.empty((cap,), dtype=torch.int64, pin_memory=True)
+            ring[idx] = buf
+        self._filter_keep_cpu_ring_idx = (idx + 1) & 3
+        view = buf[:n]
+        view.numpy()[:] = keep_indices
+        return view.to(self.device, non_blocking=True)
+
     def filter_batch(
         self,
         reqs_to_exclude: Optional[Union[Req, List[Req]]] = None,
@@ -4193,11 +4224,19 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 reqs_to_exclude = [reqs_to_exclude]
             elif reqs_to_exclude is None:
                 reqs_to_exclude = []
-            keep_indices = [
-                i
-                for i in range(len(self.reqs))
-                if not self.reqs[i].finished() and self.reqs[i] not in reqs_to_exclude
-            ]
+            if reqs_to_exclude and envs.SGLANG_OPT_DECODE_FAST_BATCH_PREP.get():
+                exclude_set = set(reqs_to_exclude)
+                keep_indices = [
+                    i
+                    for i in range(len(self.reqs))
+                    if not self.reqs[i].finished() and self.reqs[i] not in exclude_set
+                ]
+            else:
+                keep_indices = [
+                    i
+                    for i in range(len(self.reqs))
+                    if not self.reqs[i].finished() and self.reqs[i] not in reqs_to_exclude
+                ]
 
         if keep_indices is None or len(keep_indices) == 0:
             # Filter out all requests. Stale tensors are left as-is: is_empty()
@@ -4211,11 +4250,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             # No need to filter
             return
 
-        keep_indices_device = torch.tensor(
-            keep_indices,
-            dtype=torch.int64,
-            pin_memory=is_pin_memory_available(self.device),
-        ).to(self.device, non_blocking=True)
+        keep_indices_device = self._make_filter_keep_indices_device(keep_indices)
 
         if self.model_config.is_encoder_decoder:
             self.encoder_lens = self.encoder_lens[keep_indices_device]
@@ -4419,6 +4454,29 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         if _is_hip and envs.SGLANG_AMD_USE_FLYDSL_MEGA_MOE.get():
             due_this_forward = (self.forward_iter or 0) % eviction_interval == 0
             return lambda req: due_this_forward
+        if (
+            envs.SGLANG_OPT_DECODE_FAST_BATCH_PREP.get()
+            and self.tree_cache.page_size > 1
+            and self.tree_cache.supports_prefix_sharing()
+        ):
+            page_size = self.tree_cache.page_size
+            eff_window = (
+                (max(sliding_window_size, page_size) + page_size - 1) // page_size
+            ) * page_size
+
+            def _page_aligned_due(req: Req) -> bool:
+                pre_len = req.seqlen - 1
+                evicted = req.kv.get_evicted_seqlen(ComponentType.SWA)
+                if pre_len - sliding_window_size < evicted + eviction_interval:
+                    return False
+                # Match free_swa_out_of_window_slots exactly: still enter when
+                # swa_dead_lo advances evicted_seqlen, otherwise skip calls whose
+                # page-floored evict_threshold frees 0 whole pages.
+                if evicted < req.kv.swa_dead_lo(page_size):
+                    return True
+                return ((pre_len - eff_window) // page_size) * page_size > evicted
+
+            return _page_aligned_due
         return lambda req: (
             req.seqlen - 1 - sliding_window_size
             >= req.kv.get_evicted_seqlen(ComponentType.SWA) + eviction_interval
