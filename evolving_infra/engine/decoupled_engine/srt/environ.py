@@ -3206,6 +3206,12 @@ class Envs:
     # markov_w1 full and target lm_head untouched) and passes orig_to_sub into
     # rejection sampling so q(v)=0 outside the subset (mathematically lossless).
     SGLANG_OPT_DSV41_DRAFT_VOCAB_SUBSET_PATH = EnvStr("")
+    # DSpark zero-lag GPU rp_topt packed ragged verify schedule on DP+MegaMoE (empty = OFF).
+    # Comma-separated "bs:target_tokens" breakpoints (e.g. "16:112,24:144,36:216,48:256,64:352,96:480,128:512").
+    # Requires SGLANG_RAGGED_VERIFY_MODE=compact; computes identical graph_num_tokens from
+    # DP-gathered global_num_reqs (zero extra DP collective, zero 2-step host confidence lag)
+    # and schedules per-request verify lengths on GPU from current-step fresh confidence.
+    SGLANG_OPT_DSV41_RP_TOPT_SPEC = EnvStr("")
     # DSpark target verify on CUDA: keep target verify next_token_logits in BF16 in the
     # shared graph logits buffer (written directly by lm_head torch.mm out=buffer),
     # eliminating the BF16->FP32 cast copy and halving HBM reads in top-k / rejection / argmax.

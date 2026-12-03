@@ -778,9 +778,18 @@ def _handle_dspark(server_args: ServerArgs) -> None:
             from decoupled_engine.srt.speculative.ragged_verify import (
                 RaggedVerifyMode,
                 read_ragged_verify_mode,
+                rp_topt_zero_lag_enabled,
             )
 
-            if read_ragged_verify_mode() is not RaggedVerifyMode.STATIC:
+            allow_rp_topt_dp_megamoe = (
+                rp_topt_zero_lag_enabled()
+                and cfg.moe_a2a_backend == "megamoe"
+                and not envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get()
+            )
+            if (
+                read_ragged_verify_mode() is not RaggedVerifyMode.STATIC
+                and not allow_rp_topt_dp_megamoe
+            ):
                 raise ValueError(
                     "DSpark DP MoE or prefill coordination requires "
                     "SGLANG_RAGGED_VERIFY_MODE=static."

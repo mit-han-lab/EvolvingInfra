@@ -1185,14 +1185,23 @@ class DSV4RawVerifyMetadata:
         self.seq_lens.copy_(other.seq_lens)
         self.out_cache_loc.copy_(other.out_cache_loc)
 
-        self.extend_seq_lens = other.extend_seq_lens
+        if self.extend_seq_lens is not None and other.extend_seq_lens is not None:
+            self.extend_seq_lens.copy_(other.extend_seq_lens)
+        else:
+            self.extend_seq_lens = other.extend_seq_lens
         self.seq_lens_cpu = other.seq_lens_cpu
         self.c128_compress_metadata = _copy_or_replace(
             self.c128_compress_metadata, other.c128_compress_metadata
         )
 
-        self.extend_start_loc = other.extend_start_loc
-        self.verify_lens = other.verify_lens
+        if self.extend_start_loc is not None and other.extend_start_loc is not None:
+            self.extend_start_loc.copy_(other.extend_start_loc)
+        else:
+            self.extend_start_loc = other.extend_start_loc
+        if self.verify_lens is not None and other.verify_lens is not None:
+            self.verify_lens.copy_(other.verify_lens)
+        else:
+            self.verify_lens = other.verify_lens
         self.total_verify_tokens = other.total_verify_tokens
 
 
@@ -1425,12 +1434,20 @@ class DeepseekV4AttnBackend(
     def glue_target_verify_metadata(self) -> str:
         # The static target verify prep reads the runner's slots and own buffers only;
         # host lengths, online c128 MTP, trtllm, a request window and CP are unaudited.
+        from decoupled_engine.srt.speculative.ragged_verify import (
+            rp_topt_zero_lag_enabled,
+        )
+
         for bad, why in (
             (self.is_draft_runner, "a draft runner"),
             (self.needs_cpu_seq_lens, "host sequence lengths"),
             (self.trtllm_attn, "trtllm-gen attention"),
             (self.online_c128_mtp.enabled(), "online c128 MTP"),
-            (read_ragged_verify_mode() is not RaggedVerifyMode.STATIC, "ragged verify"),
+            (
+                read_ragged_verify_mode() is not RaggedVerifyMode.STATIC
+                and not rp_topt_zero_lag_enabled(),
+                "ragged verify",
+            ),
             (self.token_to_kv_pool.request_window is not None, "a request window"),
             (get_parallel().attn_cp_size != 1, "context parallelism"),
         ):
@@ -1491,6 +1508,12 @@ class DeepseekV4AttnBackend(
             )
         # Invariants are checked in RaggedVerifyLayout.__post_init__; a device-side
         # check here would D2H-sync the host-free verify prep path.
+        if (
+            layout.bs == bs
+            and layout.cap is None
+            and layout.total_verify_tokens == layout.graph_num_tokens
+        ):
+            return layout
         layout = layout.padded_to_bucket(padded_bs=bs)
         return layout
 
@@ -2322,7 +2345,7 @@ class DeepseekV4AttnBackend(
         assert extend_seq_lens is not None
 
         is_ragged = raw_metadata.verify_lens is not None
-        if is_ragged:
+        if is_ragged and raw_metadata.total_verify_tokens != bs * num_draft_tokens:
             seq_lens = seq_lens + extend_seq_lens
             num_q_tokens = raw_metadata.total_verify_tokens
             assert num_q_tokens > 0, "ragged verify raw metadata is stale/empty"
@@ -2381,7 +2404,13 @@ class DeepseekV4AttnBackend(
         if c128_compress_metadata is None and self.has_c128:
             c128_compress_metadata = create(compress_ratio=128)
         low = core_attn_metadata.low_ratios
-        rows_per_request = 1 if is_ragged else num_draft_tokens
+        # Compact uniform tiers (sum == bs * num_draft_tokens with each row <= num_draft_tokens)
+        # have every slot at exact width num_draft_tokens, preserving dense indexer grouping.
+        rows_per_request = (
+            num_draft_tokens
+            if (not is_ragged or num_q_tokens == bs * num_draft_tokens)
+            else 1
+        )
         return DSV4Metadata(
             core_attn_metadata,
             indexer_metadata,
@@ -2610,12 +2639,18 @@ class DeepseekV4AttnBackend(
                     ).to(torch.int32)
                 )
 
-            # Refresh low-ratio source metadata from the live decode inputs.
-            if (
-                metadata.core_metadata.low_ratios
-                and forward_batch.forward_mode.is_decode()
+            # Refresh low-ratio source metadata from the live decode / compact-verify inputs.
+            if metadata.core_metadata.low_ratios and (
+                forward_batch.forward_mode.is_decode()
+                or (
+                    forward_batch.forward_mode.is_target_verify()
+                    and not self.is_dspark_draft
+                    and resolve_ragged_verify_layout(forward_batch) is not None
+                )
             ):
-                metadata.low_ratio_req_indices = token_req_indices(forward_batch)
+                metadata.low_ratio_req_indices = token_req_indices(
+                    forward_batch, num_tokens=forward_batch.positions.shape[0]
+                )
                 metadata.low_ratio_pos_i64 = forward_batch.positions.to(torch.int64)
 
             if (
@@ -3738,6 +3773,36 @@ class DeepseekV4AttnBackend(
                 layer, x, req, pos, draft_len=self.speculative_num_draft_tokens
             )
         elif (
+            forward_batch.forward_mode.is_target_verify()
+            and not self.is_dspark_draft
+            and layer.compress_ratio in (1, 2)
+            and layer.compressor.use_fused_compress
+            and read_ragged_verify_mode() is RaggedVerifyMode.COMPACT
+            and resolve_ragged_verify_layout(forward_batch) is not None
+        ):
+            ragged_layout = resolve_ragged_verify_layout(forward_batch)
+            if (
+                self.speculative_num_draft_tokens is not None
+                and self.speculative_num_draft_tokens > 1
+                and x.shape[0]
+                == forward_batch.batch_size * self.speculative_num_draft_tokens
+            ):
+                self._low_ratio_compress_fused(
+                    layer, x, req, pos, draft_len=self.speculative_num_draft_tokens
+                )
+            else:
+                self._low_ratio_compress_fused(
+                    layer,
+                    x,
+                    req,
+                    pos,
+                    extend_offsets=(
+                        ragged_layout.qo_indptr_device[:-1],
+                        ragged_layout.verify_lens,
+                    ),
+                    allow_merged_weights=True,
+                )
+        elif (
             layer.compressor.use_fused_compress
             and forward_batch.forward_mode.is_extend_without_speculative()
             and forward_batch.extend_start_loc is not None
@@ -3829,7 +3894,16 @@ class DeepseekV4AttnBackend(
         )
 
     def _low_ratio_compress_fused(
-        self, layer, x, req, pos, *, draft_len=1, extend_offsets=None, projected=None
+        self,
+        layer,
+        x,
+        req,
+        pos,
+        *,
+        draft_len=1,
+        extend_offsets=None,
+        projected=None,
+        allow_merged_weights: bool = False,
     ) -> None:
         """Decode or target-verify; an extend batch passes ``extend_offsets``, the int32
         (first row, row count) of each request. ``projected`` is the compressor's
@@ -3849,7 +3923,7 @@ class DeepseekV4AttnBackend(
         layer_id = layer.layer_id
         if (
             projected is None
-            and extend_offsets is None
+            and (extend_offsets is None or allow_merged_weights)
             and getattr(compressor, "merged_weight", None) is not None
             and layer.indexer is not None
         ):

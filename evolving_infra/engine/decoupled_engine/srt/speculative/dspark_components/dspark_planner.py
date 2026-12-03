@@ -37,8 +37,11 @@ from decoupled_engine.srt.speculative.dspark_components.dspark_sts import (
 from decoupled_engine.srt.speculative.ragged_verify import (
     RaggedVerifyLayout,
     RaggedVerifyMode,
+    RpToptSchedule,
+    parse_rp_topt_spec,
     read_ragged_verify_mode,
     round_up_grid,
+    rp_topt_zero_lag_enabled,
 )
 from decoupled_engine.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 from decoupled_engine.srt.utils.common import require_mlp_tp_gather
@@ -130,11 +133,26 @@ class DSparkVerifyPlanner:
         self._ragged_verify_mode = read_ragged_verify_mode()
         self._schedule_cfg = DSparkScheduleConfig(gamma=self.gamma)
         self._budget_planner: Optional[HostConfidenceBudgetPlanner] = None
+        self._rp_topt: Optional[RpToptSchedule] = None
         self._dynamic_graph_tier = False
         self._dp_tier_gather_enabled = False
         self._is_verify_all = True
         self._uniform_layout_cache: dict = {}
-        if self._ragged_verify_mode is not RaggedVerifyMode.STATIC:
+        if rp_topt_zero_lag_enabled():
+            if self._confidence_head is None:
+                raise ValueError(
+                    "SGLANG_OPT_DSV41_RP_TOPT_SPEC requires a DSpark draft checkpoint "
+                    "with trained confidence_head weights."
+                )
+            self._rp_topt = parse_rp_topt_spec(envs.SGLANG_OPT_DSV41_RP_TOPT_SPEC.get())
+            self._is_verify_all = False
+            if tp_rank == 0:
+                logger.info(
+                    "DSpark zero-lag GPU rp_topt enabled: spec=%s (current-step fresh "
+                    "GPU confidence, deterministic DP graph tier, zero extra all_gather).",
+                    envs.SGLANG_OPT_DSV41_RP_TOPT_SPEC.get(),
+                )
+        elif self._ragged_verify_mode is not RaggedVerifyMode.STATIC:
             if self._confidence_head is None:
                 raise ValueError(
                     f"DSpark ragged-verify mode {self._ragged_verify_mode.value!r} "
@@ -214,6 +232,26 @@ class DSparkVerifyPlanner:
     @property
     def is_compact_mode(self) -> bool:
         return self._ragged_verify_mode is RaggedVerifyMode.COMPACT
+
+    @property
+    def rp_topt_enabled(self) -> bool:
+        return self._rp_topt is not None
+
+    def rp_topt_tier_num_tokens(self, tier_num_reqs: int) -> Optional[int]:
+        if self._rp_topt is None or tier_num_reqs <= 0:
+            return None
+        capture_num_tokens = ragged_capture_num_tokens(model_runner=self.model_runner)
+        if capture_num_tokens is None:
+            return None
+        max_slots = ragged_capture_max_slots(model_runner=self.model_runner)
+        if max_slots is not None and tier_num_reqs > max_slots:
+            return None
+        raw = self._rp_topt.target_tokens_for(
+            tier_num_reqs, verify_num_draft_tokens=self.verify_num_draft_tokens
+        )
+        if raw > capture_num_tokens[-1]:
+            return None
+        return round_up_grid(raw, capture_num_tokens)
 
     @property
     def is_verify_all(self) -> bool:
@@ -378,6 +416,41 @@ class DSparkVerifyPlanner:
     ) -> Optional[RaggedVerifyLayout]:
         if self._ragged_verify_mode is RaggedVerifyMode.STATIC:
             return None
+        if self._rp_topt is not None:
+            bs = int(req_pool_indices.shape[0])
+            tier_num_reqs = bs if global_num_reqs is None else global_num_reqs
+            graph_num_tokens = self.rp_topt_tier_num_tokens(tier_num_reqs)
+            if graph_num_tokens is None or confidence is None:
+                return None
+            local_budget = max(0, min(graph_num_tokens - bs, bs * self.gamma))
+            if local_budget == bs * self.gamma:
+                cache_key = ("rp_topt_full", bs, graph_num_tokens)
+                cached = self._uniform_layout_cache.get(cache_key)
+                if cached is None:
+                    stride = self.verify_num_draft_tokens
+                    vl = torch.full((bs,), stride, dtype=torch.int32, device=device)
+                    qo = torch.arange(
+                        0, (bs + 1) * stride, stride, dtype=torch.int32, device=device
+                    )
+                    cached = RaggedVerifyLayout(
+                        verify_lens=vl,
+                        graph_num_tokens=graph_num_tokens,
+                        extend_start_loc=qo[:-1],
+                        qo_indptr_device=qo,
+                        total_verify_tokens=bs * stride,
+                        is_uniform_full=True,
+                    )
+                    self._uniform_layout_cache[cache_key] = cached
+                return cached
+            verify_lens = ScheduleVerifyLensTopk.execute(
+                confidence=confidence,
+                budget=local_budget,
+                cfg=self._schedule_cfg,
+            ).to(device=device, dtype=torch.int32)
+            self._tp_sync.sync(SpecTpSyncSite.DSPARK_PLAN, verify_lens)
+            return RaggedVerifyLayout.from_verify_lens_device(
+                verify_lens=verify_lens, graph_num_tokens=graph_num_tokens
+            )
         if self._is_verify_all and self._ragged_verify_mode is RaggedVerifyMode.COMPACT:
             # Verify-all: the uniform layout (or None, past the captured grid)
             # is constant per (bs, tier); serve it from cache instead of paying

@@ -56,6 +56,7 @@ from decoupled_engine.srt.layers.linear import ReplicatedLinear
 from decoupled_engine.srt.layers.quantization.base_config import QuantizationConfig
 from decoupled_engine.srt.managers.schedule_batch import MM_PAD_SHIFT_VALUE
 from decoupled_engine.srt.model_executor.forward_batch_info import ForwardBatch
+from decoupled_engine.srt.speculative.ragged_verify import resolve_ragged_verify_layout
 from decoupled_engine.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph import (
     eager_on_graph,
 )
@@ -367,19 +368,44 @@ class EngramHasher(nn.Module):
         device = input_ids.device
         # Tokens at or past num_real are graph padding. History comes from
         # self.history via req_slots unless the scheduler supplied this extend's rows.
-        num_real, block, row, starts = num_tokens, 1, None, None
+        num_real, block, row, starts, extend_bs = num_tokens, 1, None, None, 0
         history, hist_via_slots = self.history, True
         if mode.is_decode():
             kmode = MODE_DECODE
             commit_rows, commit_last = req_slots, None
         elif mode.is_target_verify():
+            ragged_layout = resolve_ragged_verify_layout(forward_batch)
             block = int(forward_batch.spec_info.draft_token_num)
-            assert num_tokens == bs * block, (
-                "engram target-verify expects one equal block per request, got "
-                f"{num_tokens} tokens for {bs} requests of {block}"
-            )
-            kmode = MODE_VERIFY
-            commit_rows = commit_last = None
+            if ragged_layout is not None and num_tokens != bs * block:
+                # Compact ragged verify packs variable-length per-request runs
+                # into num_tokens <= bs * block. Map each token back to its
+                # request via qo_indptr[:-1] (refreshed in-place per CUDA-graph
+                # replay by _stage_ragged_verify_layout) with zero host sync.
+                starts = ragged_layout.qo_indptr_device[:-1]
+                assert starts.shape[0] == bs, (
+                    f"engram ragged target-verify starts len {starts.shape[0]} != bs {bs}"
+                )
+                extend_bs = bs
+                kmode = MODE_EXTEND
+                commit_rows = commit_last = None
+                if not _cuda_kernels(input_ids):
+                    row = (
+                        torch.searchsorted(
+                            ragged_layout.qo_indptr_device[1:],
+                            torch.arange(num_tokens, dtype=torch.int32, device=device),
+                            right=True,
+                        )
+                        .clamp_max(bs - 1)
+                        .to(torch.int64)
+                    )
+                    starts = starts.to(torch.int64)
+            else:
+                assert num_tokens == bs * block, (
+                    "engram target-verify expects one equal block per request, got "
+                    f"{num_tokens} tokens for {bs} requests of {block}"
+                )
+                kmode = MODE_VERIFY
+                commit_rows = commit_last = None
         else:
             assert mode.is_extend(), (
                 f"engram serves extend, target-verify and decode, not {mode}"
@@ -435,6 +461,7 @@ class EngramHasher(nn.Module):
                 starts=starts,
                 image_token_id=self.image_token_id,
                 mm_pad_shift=MM_PAD_SHIFT_VALUE,
+                extend_bs=extend_bs,
             )
         else:
             hash_ids, tokens = self._torch_hash_ids(

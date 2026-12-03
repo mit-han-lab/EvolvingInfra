@@ -76,9 +76,29 @@ def token_req_indices(forward_batch, *, num_tokens=None) -> torch.Tensor:
     if forward_batch.forward_mode.is_decode():
         return req
     if forward_batch.forward_mode.is_target_verify():
-        return torch.repeat_interleave(
-            req, int(forward_batch.spec_info.draft_token_num), output_size=num_tokens
+        from decoupled_engine.srt.speculative.ragged_verify import (
+            resolve_ragged_verify_layout,
         )
+
+        ragged_layout = resolve_ragged_verify_layout(forward_batch)
+        draft_num = int(forward_batch.spec_info.draft_token_num)
+        n_tok = int(
+            forward_batch.positions.shape[0] if num_tokens is None else num_tokens
+        )
+        if ragged_layout is not None and n_tok != req.shape[0] * draft_num:
+            if n_tok == 0 or req.shape[0] == 0:
+                return req.new_empty((0,))
+            row = (
+                torch.searchsorted(
+                    ragged_layout.qo_indptr_device[1:],
+                    torch.arange(n_tok, dtype=torch.int32, device=req.device),
+                    right=True,
+                )
+                .clamp_max(req.shape[0] - 1)
+                .to(torch.int64)
+            )
+            return req[row]
+        return torch.repeat_interleave(req, draft_num, output_size=num_tokens)
     assert forward_batch.forward_mode.is_extend(), (
         "the V4.1 torch attention path serves extend, target-verify and decode"
     )

@@ -425,7 +425,10 @@ class DSparkWorkerV2(BaseSpecWorker):
         # need the group's pynccl communicator
         if (
             (
-                self._verify_planner.is_compact_mode
+                (
+                    self._verify_planner.is_compact_mode
+                    and not get_parallel().attn_dp_enabled
+                )
                 or static_epilogue_supported
                 or dp_sampling_accept_graph
             )
@@ -657,6 +660,97 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
             if commit is not None:
                 commit.disarm()
+        if self._verify_planner.rp_topt_enabled and is_cuda():
+            self._prewarm_rp_topt_triton_kernels()
+
+    def _prewarm_rp_topt_triton_kernels(self) -> None:
+        """Pre-compile rp_topt's ragged-verify Triton kernels at startup so the
+        first pruned serving batch never pays 1+ s of cold JIT stalls."""
+        import triton
+
+        from decoupled_engine.kernels.ops.speculative.cache_locs import (
+            assign_extend_cache_locs_func,
+        )
+        from decoupled_engine.kernels.ops.speculative.dspark.dspark_schedule import (
+            ScheduleVerifyLensTopk,
+        )
+        from decoupled_engine.kernels.ops.speculative.dspark.dspark_verify_window import (
+            _ragged_finalize_kernel,
+            compact_row_index_triton,
+            compact_verify_ids_triton,
+            scatter_compact_to_strided_into,
+        )
+        from decoupled_engine.srt.speculative.ragged_verify import RaggedVerifyLayout
+
+        dev = self.device
+        stride = self.verify_num_draft_tokens
+        gamma = self.gamma
+        req_to_token = self.model_runner.req_to_token_pool.req_to_token
+        max_bs = max(get_exec().graph.cuda_graph_config.decode.bs)
+        warm_sizes = sorted({b for b in (17, 32, 36, 64, 128) if b <= max_bs} | {min(max_bs, 32)})
+        for bs in warm_sizes:
+            padded_total = max(bs * 4, 64)
+            for conf_dt in (torch.float32, torch.bfloat16):
+                conf = torch.full((bs, gamma), 0.7, dtype=conf_dt, device=dev)
+                vl = ScheduleVerifyLensTopk.execute(
+                    confidence=conf,
+                    budget=min(bs * 3, bs * gamma),
+                    cfg=self._verify_planner._schedule_cfg,
+                ).to(device=dev, dtype=torch.int32)
+            req_id, within, _valid = compact_row_index_triton(
+                verify_lens=vl, padded_total=padded_total, device=dev
+            )
+            zeros_i32 = torch.zeros(bs, dtype=torch.int32, device=dev)
+            ones_i32 = torch.ones(bs, dtype=torch.int32, device=dev)
+            real_cl = assign_extend_cache_locs_func(
+                req_pool_indices=zeros_i32,
+                req_to_token=req_to_token,
+                start_offset=zeros_i32,
+                end_offset=ones_i32,
+                batch_size=bs,
+                draft_token_num=stride,
+                device=dev,
+            )
+            prefix_i64 = torch.zeros(bs, dtype=torch.int64, device=dev)
+            pos_out = torch.empty(padded_total, dtype=torch.int64, device=dev)
+            cl_out = torch.empty(padded_total, dtype=real_cl.dtype, device=dev)
+            BLOCK = 256
+            _ragged_finalize_kernel[(triton.cdiv(padded_total, BLOCK),)](
+                req_id,
+                within,
+                prefix_i64,
+                real_cl,
+                pos_out,
+                cl_out,
+                bs,
+                padded_total,
+                real_cl.shape[0],
+                BLOCK=BLOCK,
+            )
+            dummy_layout = RaggedVerifyLayout.from_verify_lens_device(
+                verify_lens=vl, graph_num_tokens=padded_total
+            )
+            dbi = torch.zeros((bs, gamma), dtype=torch.int64, device=dev)
+            dtok = torch.zeros((bs, gamma), dtype=torch.int64, device=dev)
+            compact_verify_ids_triton(
+                draft_block_ids=dbi,
+                draft_tokens=dtok,
+                layout=dummy_layout,
+                device=dev,
+            )
+        vl8 = torch.full((8,), min(4, stride), dtype=torch.int32, device=dev)
+        for dt in (torch.bfloat16, torch.float32):
+            comp = torch.zeros((32, 1024), dtype=dt, device=dev)
+            out = torch.empty((8 * stride, 1024), dtype=dt, device=dev)
+            scatter_compact_to_strided_into(
+                compact=comp, verify_lens=vl8, out=out, stride=stride, fill_value=0.0
+            )
+        torch.cuda.synchronize()
+        if get_parallel().tp_rank == 0:
+            logger.info(
+                "Pre-warmed rp_topt ragged-verify Triton kernels for bs=%s.",
+                warm_sizes,
+            )
 
     def _defer_context_kv_eligible(self, static_epilogue_supported: bool) -> bool:
         """SGLANG_DSPARK_DEFER_CONTEXT_KV: only where nothing moves or reads draft KV
@@ -944,14 +1038,23 @@ class DSparkWorkerV2(BaseSpecWorker):
         return batch_output
 
     def _idle_verify_ragged_layout(self, batch: ScheduleBatch):
-        if batch.global_num_tokens is None or not self._verify_planner.is_compact_mode:
+        if (
+            batch.global_num_tokens is None
+            or not self._verify_planner.is_compact_mode
+            or self._verify_planner.rp_topt_enabled
+        ):
             return None
         global_bs = max(batch.global_num_tokens)
         if global_bs <= 0:
             return None
+        dp_tier = (
+            self._verify_planner.rp_topt_tier_num_tokens(global_bs)
+            if self._verify_planner.rp_topt_enabled
+            else self._dp_verify_tier_num_tokens(batch)
+        )
         return idle_ragged_layout(
             tier_num_reqs=global_bs,
-            dp_tier_num_tokens=self._dp_verify_tier_num_tokens(batch),
+            dp_tier_num_tokens=dp_tier,
             device=self.device,
             verify_num_draft_tokens=self.verify_num_draft_tokens,
             model_runner=self.model_runner,
@@ -1240,6 +1343,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                     sampling_info=sampling_info,
                     verify_window=verify_window,
                     inject_gate=fold_eligible,
+                    verify_ids_2d=verify_ids_2d,
                 )
             else:
                 if (
@@ -1315,13 +1419,17 @@ class DSparkWorkerV2(BaseSpecWorker):
         overlap_started = False
         if (
             not graph_accept
-            and not run_compact
             and self._overlap_commit_kv is not None
-            and logits_output.hidden_states is not None
+            and (
+                (run_compact and hidden_strided is not None)
+                or (not run_compact and logits_output.hidden_states is not None)
+            )
         ):
             with self._draft_context():
                 overlap_started = self._overlap_commit_kv.start(
-                    logits_output.hidden_states[: bs * self.verify_num_draft_tokens]
+                    hidden_strided
+                    if run_compact
+                    else logits_output.hidden_states[: bs * self.verify_num_draft_tokens]
                 )
         try:
             if region_accept is not None:

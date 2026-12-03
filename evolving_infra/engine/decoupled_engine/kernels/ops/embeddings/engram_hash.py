@@ -421,14 +421,16 @@ def engram_hash_ids(
     image_token_id: Optional[int] = None,
     mm_pad_shift: int = 0,
     block_t: int = 32,
+    extend_bs: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Hash ids [T, L, (n - 1) * heads] int64 and the predecessor table [T, n] int32.
     Reads ``history`` and never writes it.
 
     ``mode``: MODE_DECODE (row = t, offset 0), MODE_VERIFY (row = t // block),
-    MODE_EXTEND (``row`` [num_real] and ``starts`` [bs] give each token's request and
-    the run's first token). ``history`` is [rows, n - 1] oldest first; with
-    ``req_slots`` given it is indexed by ``req_slots[row]``, else by ``row``.
+    MODE_EXTEND (``row`` [num_real] or ``extend_bs > 0`` binary search over
+    ``starts`` [bs] give each token's request and the run's first token).
+    ``history`` is [rows, n - 1] oldest first; with ``req_slots`` given it is
+    indexed by ``req_slots[row]``, else by ``row``.
     Tokens at or past ``num_real`` are padding: PAD ids, zero predecessors.
     """
     out, tokens = _launch_hash_kernel(
@@ -451,6 +453,7 @@ def engram_hash_ids(
         out_cache_loc=None,
         write_tokens=True,
         block_t=block_t,
+        extend_bs=extend_bs,
     )
     return out, tokens
 

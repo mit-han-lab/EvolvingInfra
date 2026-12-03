@@ -183,6 +183,56 @@ class TargetVerifyExecutor:
         self._rejection_noise = rejection_noise
         self._simulated_correct_len = simulated_correct_len
         self._overlap_commit_kv = overlap_commit_kv
+        self._strided_logits_buf: Optional[torch.Tensor] = None
+        self._strided_hidden_buf: Optional[torch.Tensor] = None
+
+    def _scatter_compact_into_scratch(
+        self,
+        *,
+        compact: torch.Tensor,
+        layout: RaggedVerifyLayout,
+        stride: int,
+        kind: str,
+    ) -> torch.Tensor:
+        bs = layout.verify_lens.shape[0]
+        n_rows = bs * stride
+        dim = compact.shape[1]
+        if not compact.is_cuda:
+            return ScatterCompactToStrided.execute(
+                compact=compact,
+                layout=layout,
+                fill_value=0.0,
+                verify_num_draft_tokens=stride,
+            )
+        attr = "_strided_logits_buf" if kind == "logits" else "_strided_hidden_buf"
+        buf = getattr(self, attr)
+        if (
+            buf is None
+            or buf.shape[0] < n_rows
+            or buf.shape[1] != dim
+            or buf.dtype != compact.dtype
+            or buf.device != compact.device
+        ):
+            cap_bs = max(
+                bs,
+                getattr(
+                    getattr(self.model_runner, "decode_cuda_graph_runner", None),
+                    "max_bs",
+                    bs,
+                ),
+            )
+            buf = torch.empty(
+                (cap_bs * stride, dim), dtype=compact.dtype, device=compact.device
+            )
+            setattr(self, attr, buf)
+        out = buf[:n_rows]
+        return scatter_compact_to_strided_into(
+            compact=compact,
+            verify_lens=layout.verify_lens.to(device=compact.device),
+            out=out,
+            stride=stride,
+            fill_value=0.0,
+        )
 
     def accept_and_finalize(
         self,
@@ -427,16 +477,6 @@ class TargetVerifyExecutor:
         run_compact: bool,
         can_run_cuda_graph: bool = False,
     ) -> None:
-        if run_compact:
-            self.kv_injector.inject_ragged(
-                batch=batch,
-                layout=layout,
-                hidden_strided=hidden_strided,
-                commit_lens=commit_lens,
-                bs=bs,
-                kv_loc_plan=verify_window.kv_loc_plan,
-            )
-            return
         state_slot = None
         if self.kv_injector.swa_ring_size is not None:
             # A SWA ring needs the per-token draft req slot to address it
@@ -447,10 +487,10 @@ class TargetVerifyExecutor:
             state_slot = (
                 batch.req_pool_indices[:bs].view(-1, 1).expand(bs, vlen).reshape(-1)
             )
-        cache_loc = self.kv_injector.ids_for(verify_window.kv_loc_plan)
         if self._overlap_commit_kv is not None:
             preprojected_kvs = self._overlap_commit_kv.consume()
             if preprojected_kvs is not None:
+                cache_loc = self.kv_injector.ids_for(verify_window.kv_loc_plan)
                 self.kv_injector.store_preprojected_target_hidden(
                     kvs=preprojected_kvs,
                     cache_loc=cache_loc,
@@ -460,6 +500,17 @@ class TargetVerifyExecutor:
                     state_slot=state_slot,
                 )
                 return
+        if run_compact:
+            self.kv_injector.inject_ragged(
+                batch=batch,
+                layout=layout,
+                hidden_strided=hidden_strided,
+                commit_lens=commit_lens,
+                bs=bs,
+                kv_loc_plan=verify_window.kv_loc_plan,
+            )
+            return
+        cache_loc = self.kv_injector.ids_for(verify_window.kv_loc_plan)
         hidden = logits_output.hidden_states
         if hidden is None:
             raise RuntimeError("DSpark verify requires target hidden states, got None.")
@@ -497,7 +548,7 @@ class TargetVerifyExecutor:
         batch.out_cache_loc = ragged_window.verify_cache_loc
         seq_lens_cpu_backup = batch.seq_lens_cpu
         seq_lens_sum_backup = batch.seq_lens_sum
-        if seq_lens_cpu_backup is not None:
+        if not self._verify_backend_self_adds_seq_lens() and seq_lens_cpu_backup is not None:
             verify_lens_cpu = (
                 layout.verify_lens_cpu
                 if layout.verify_lens_cpu is not None
@@ -527,29 +578,59 @@ class TargetVerifyExecutor:
         sampling_info,
         verify_window: VerifyWindow,
         inject_gate: bool = False,
+        verify_ids_2d: Optional[torch.Tensor] = None,
     ) -> tuple[TargetVerifyResult, torch.Tensor]:
-        ragged_window = BuildRaggedVerifyWindow.execute(
-            batch=batch,
-            layout=layout,
-            draft_block_ids=draft_block_ids,
-            draft_tokens=draft_tokens,
-            bs=bs,
-            device=device,
-            verify_num_draft_tokens=self.verify_num_draft_tokens,
-            model_runner=self.model_runner,
-        )
-        if self.verify_epilogue is not None:
-            self.verify_epilogue.begin_step(layout.verify_lens, armed=inject_gate)
-        target_verify = self._run_ragged(
-            batch=batch,
-            layout=layout,
-            ragged_window=ragged_window,
-            sampling_info=sampling_info,
-            kv_loc_plan=verify_window.kv_loc_plan,
-        )
+        stride = self.verify_num_draft_tokens
+        if layout.is_uniform_full and verify_ids_2d is not None:
+            if self.verify_epilogue is not None:
+                self.verify_epilogue.begin_step(layout.verify_lens, armed=inject_gate)
+            verify_input = DFlashVerifyInput(
+                draft_token=verify_ids_2d.reshape(-1),
+                positions=verify_window.positions_2d.reshape(-1),
+                draft_token_num=stride,
+                custom_mask=None,
+                capture_hidden_mode=CaptureHiddenMode.FULL,
+                ragged_verify_layout=layout,
+                live_seq_lens_cpu=batch.seq_lens_cpu,
+                kv_loc_plan=verify_window.kv_loc_plan,
+            )
+            batch.out_cache_loc = verify_window.verify_cache_loc
+            seq_lens_cpu_backup = batch.seq_lens_cpu
+            seq_lens_sum_backup = batch.seq_lens_sum
+            if (
+                not self._verify_backend_self_adds_seq_lens()
+                and seq_lens_cpu_backup is not None
+            ):
+                batch.seq_lens_cpu = seq_lens_cpu_backup + stride
+                batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
+            target_verify = self._forward_prepared_verify(
+                batch=batch,
+                verify_input=verify_input,
+                seq_lens_cpu_backup=seq_lens_cpu_backup,
+                seq_lens_sum_backup=seq_lens_sum_backup,
+            )
+        else:
+            ragged_window = BuildRaggedVerifyWindow.execute(
+                batch=batch,
+                layout=layout,
+                draft_block_ids=draft_block_ids,
+                draft_tokens=draft_tokens,
+                bs=bs,
+                device=device,
+                verify_num_draft_tokens=stride,
+                model_runner=self.model_runner,
+            )
+            if self.verify_epilogue is not None:
+                self.verify_epilogue.begin_step(layout.verify_lens, armed=inject_gate)
+            target_verify = self._run_ragged(
+                batch=batch,
+                layout=layout,
+                ragged_window=ragged_window,
+                sampling_info=sampling_info,
+                kv_loc_plan=verify_window.kv_loc_plan,
+            )
         logits_output = target_verify.logits_output
 
-        stride = self.verify_num_draft_tokens
         if self.verify_epilogue is not None and target_verify.can_run_cuda_graph:
             strided_logits = self.verify_epilogue.strided_logits
             hidden_strided = self.verify_epilogue.strided_hidden
@@ -559,24 +640,32 @@ class TargetVerifyExecutor:
             )
             strided_logits = strided_logits[: bs * stride]
             hidden_strided = hidden_strided[: bs * stride]
+        elif layout.is_uniform_full:
+            strided_logits = logits_output.next_token_logits[: bs * stride]
+            compact_hidden = logits_output.hidden_states
+            if compact_hidden is None:
+                raise RuntimeError(
+                    "DSpark verify requires target hidden states, got None."
+                )
+            hidden_strided = compact_hidden[: bs * stride]
         else:
             compact_logits = logits_output.next_token_logits
-            strided_logits = ScatterCompactToStrided.execute(
+            strided_logits = self._scatter_compact_into_scratch(
                 compact=compact_logits,
                 layout=layout,
-                fill_value=0.0,
-                verify_num_draft_tokens=stride,
+                stride=stride,
+                kind="logits",
             )
             compact_hidden = logits_output.hidden_states
             if compact_hidden is None:
                 raise RuntimeError(
                     "DSpark verify requires target hidden states, got None."
                 )
-            hidden_strided = ScatterCompactToStrided.execute(
+            hidden_strided = self._scatter_compact_into_scratch(
                 compact=compact_hidden,
                 layout=layout,
-                fill_value=0.0,
-                verify_num_draft_tokens=stride,
+                stride=stride,
+                kind="hidden",
             )
         apply_logits_adjustments_strided(
             next_token_logits=strided_logits,
