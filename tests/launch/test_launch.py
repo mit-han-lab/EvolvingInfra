@@ -311,11 +311,17 @@ def test_v41_6p6d_config_is_a_static_dp4_split(stack):
     assert s.cfg["engine_env"]["SGLANG_OPT_DSV41_DSPARK_MHC_FUSIONS"] == 1
     assert s.cfg["engine_env"]["SGLANG_OPT_DSV41_WQ_B_DEEPGEMM"] == 1
     assert "--pd-late-decode=off" in s.cfg["router_args"]
+    assert "--kv-indexer-timeout-ms=1000" in s.cfg["router_args"]
+    assert "--kv-indexer-timeout-ms-per-100k-tokens=100" in s.cfg["router_args"]
+    ix_gb300 = s.indexer_config(cpus=144)
+    assert ix_gb300["threads"] == 16 and ix_gb300["query_processes"] == 32
+    ix_small = s.indexer_config(cpus=8)
+    assert ix_small["threads"] == 4 and ix_small["query_processes"] == 8
     p, d = (s.engine_argv(w, {}) for w in s.workers)
     assert "--ep-num-redundant-experts=16" in p and "--eplb-rebalance-num-iterations=1000" in p
     assert "--ep-num-redundant-experts=4" in d and "--eplb-rebalance-num-iterations=10000" in d
     # Prefill steps up to 16,384 tokens per rank replay breakable graphs; the decode role keeps the engine default.
-    assert "--swa-prefix-tails=7000" in p and "--swa-prefix-tails-from-pool" not in p
+    assert "--swa-prefix-tails-from-pool" in p and "--swa-prefix-tails=7000" not in p
     assert "--cuda-graph-backend-prefill=breakable" in p and "--cuda-graph-max-bs-prefill=16384" in p
     assert not any(a.startswith("--cuda-graph-backend-prefill") or a.startswith("--cuda-graph-max-bs-prefill")
                    for a in d)

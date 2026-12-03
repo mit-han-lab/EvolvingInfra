@@ -52,12 +52,7 @@ roles:
       - --ep-num-redundant-experts=16
       - --expert-distribution-recorder-buffer-size=100
       - --eplb-rebalance-num-iterations=1000
-      # Keep 7,000 SWA prefix tails per rank (~73.4 GB / ~12,620 host SWA pages alongside ~66M FULL tokens):
-      # --swa-prefix-tails-from-pool divides full tokens by chunked_prefill_size, so raising the prefill chunk
-      # from 32,768 -> 65,536 (16K/rank) shrank SWA host pool 72.8 -> 50.5 GB (-31%), causing 775-902/min SWA
-      # host evictions and -1.0 to -1.8% prefix hit loss at c=4096/5120. Pinning 7,000 tails matches the
-      # proven 0-SWA-eviction capacity (6,944 at 8K/rank) while keeping 16K prefill BCG compute speed.
-      - --swa-prefix-tails=7000
+      - --swa-prefix-tails-from-pool
       # Prefill steps of up to 16,384 tokens per DP rank replay breakable CUDA graphs (~12.7 GB per GPU on GB300,
       # leaving ~21 GB free VRAM). At 8,192 tokens/rank, ~61 ms BCG dispatch + ~45-60 ms host launch_gap exceeds
       # the ~98 ms GPU forward under high concurrency (c=4096/5120), capping prefill at ~63K tok/s/GPU (~78% GPU busy).
@@ -219,3 +214,8 @@ router_args:
   # pull and ~35 ms per 100k tokens. A single pull on an idle stack takes 24 ms + 106 ms per 100k.
   - --fetch-fixed-ms=135
   - --fetch-ms-per-100k-tokens=35
+  # Head-node KV-indexer deadline headroom under high concurrency (c=4096/5120): default paper preset
+  # (200 ms + 40 ms/100K) timed out 14K/9K queries and failed open to hit=0 (99% of the prefix-hit drop).
+  # Paired with CPU-scaled indexer threads (16) and query adapters (32) in launch/serve.py.
+  - --kv-indexer-timeout-ms=1000
+  - --kv-indexer-timeout-ms-per-100k-tokens=100

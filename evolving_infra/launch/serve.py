@@ -290,16 +290,25 @@ class Stack:
         path.write_text(json.dumps(value, indent=1))
         return str(path)
 
-    def start_services(self):
-        cfg, head, ws = self.cfg, self.head, self.workers
-        page, model, cid = cfg["page_size"], cfg["model"], "default"
-        indexer = self.write("indexer.json", {
-            "model_name": cfg["served_model_name"], "block_size": page, "eagle": self.eagle,
-            "indexer_port": INDEXER_PORT, "query_port": INDEXER_QUERY_PORT, "threads": 4,
+    def indexer_config(self, cpus: int | None = None) -> dict:
+        """Build the KV-directory indexer config, scaling threads and query adapters with host CPUs."""
+        cfg = self.cfg
+        ncpu = (os.cpu_count() or 8) if cpus is None else cpus
+        return {
+            "model_name": cfg["served_model_name"], "block_size": cfg["page_size"], "eagle": self.eagle,
+            "indexer_port": INDEXER_PORT, "query_port": INDEXER_QUERY_PORT,
+            "threads": min(16, max(4, ncpu // 8)),
+            "query_processes": min(32, max(8, ncpu // 4)),
             # Each worker's event bridge binds OS-assigned loopback ports (router/indexer/services.py).
             "workers": [{"instance_id": iid, "events_endpoint": f"tcp://{w.rank_ip(r)}:{w.events_port + r}",
                          "replay_endpoint": f"tcp://{w.rank_ip(r)}:{w.replay_port + r}"}
-                        for iid, w, r, _ in self.kv_instances()]})
+                        for iid, w, r, _ in self.kv_instances()],
+            **(cfg.get("indexer") or {})}
+
+    def start_services(self):
+        cfg, head, ws = self.cfg, self.head, self.workers
+        page, model, cid = cfg["page_size"], cfg["model"], "default"
+        indexer = self.write("indexer.json", self.indexer_config())
         shutil.rmtree(self.dir / "indexer", ignore_errors=True)
         self.start("indexer", [sys.executable, "-m", "evolving_infra.router.indexer", "--config", indexer,
                                "--output", str(self.dir / "indexer")])
