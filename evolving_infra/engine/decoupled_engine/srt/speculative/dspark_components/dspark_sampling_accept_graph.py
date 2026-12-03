@@ -104,6 +104,12 @@ def sampling_accept_commit_lens(
             if draft_sampler.greedy_draft or draft_sampler.step_lse is None
             else draft_sampler.step_lse[:bs]
         ),
+        draft_vocab_orig_to_sub=getattr(
+            draft_sampler.markov_head, "vocab_subset_orig_to_sub", None
+        ),
+        draft_vocab_sub_to_orig=getattr(
+            draft_sampler.markov_head, "vocab_subset_sub_to_orig", None
+        ),
     )
     correct_len, bonus, cap_trim_lens = accept_draft_tokens(
         candidates=io.candidates,

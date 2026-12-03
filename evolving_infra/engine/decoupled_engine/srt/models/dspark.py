@@ -224,6 +224,127 @@ def _mxfp8_lm_head_matmul_deepgemm(
     return res.view(*hidden.shape[:-1], w_q.shape[0])
 
 
+def load_draft_vocab_subset(
+    path: str, *, vocab_size: int, device: torch.device
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Load a draft-only frequency-ranked vocab subset JSON -> (sub_to_orig, orig_to_sub)."""
+    import json
+
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    raw = data["sub_to_orig"] if isinstance(data, dict) else data
+    if not raw:
+        raise ValueError(f"Draft vocab subset {path!r} is empty.")
+    seen: set[int] = set()
+    sub_list: list[int] = []
+    for tid in raw:
+        tid_int = int(tid)
+        if tid_int < 0 or tid_int >= vocab_size:
+            raise ValueError(
+                f"Draft vocab subset token id {tid_int} out of range [0, {vocab_size})."
+            )
+        if tid_int in seen:
+            raise ValueError(f"Draft vocab subset {path!r} has duplicate id {tid_int}.")
+        seen.add(tid_int)
+        sub_list.append(tid_int)
+    sub_to_orig = torch.tensor(sub_list, dtype=torch.int64, device=device)
+    orig_to_sub = torch.full((vocab_size,), -1, dtype=torch.int32, device=device)
+    orig_to_sub[sub_to_orig] = torch.arange(
+        len(sub_list), dtype=torch.int32, device=device
+    )
+    return sub_to_orig, orig_to_sub
+
+
+def prepare_dspark_mxfp8_lm_head_subset(
+    lm_head: Optional[nn.Module], sub_to_orig: torch.Tensor
+) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    """Build a draft-only subset weight for lm_head (MXFP8 DeepGEMM if eligible,
+    else BF16 slice). Never mutates the shared target lm_head weight."""
+    if lm_head is None or not hasattr(lm_head, "weight"):
+        return None
+    weight = lm_head.weight
+    sub_weight = weight.detach().index_select(0, sub_to_orig).contiguous()
+    if _can_use_mxfp8_draft_lm_head(sub_weight):
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "DSpark MXFP8 subset lm_head cache must be prepared before capture."
+            )
+        from decoupled_engine.kernels.ops.quantization.fp8_kernel import (
+            sglang_per_token_group_quant_fp8,
+        )
+
+        w_q, w_s = sglang_per_token_group_quant_fp8(
+            sub_weight,
+            32,
+            column_major_scales=True,
+            scale_tma_aligned=True,
+            scale_ue8m0=True,
+        )
+        lm_head._dspark_mxfp8_lm_head_subset_cache = (w_q, w_s)
+        lm_head._dspark_bf16_lm_head_subset_cache = None
+        if get_parallel().tp_rank == 0:
+            logger.info(
+                "DSpark draft MXFP8 vocab-subset lm_head prepared: shape=%s (%.1f MB).",
+                tuple(sub_weight.shape),
+                (w_q.nbytes + w_s.nbytes) / (1 << 20),
+            )
+        return (w_q, w_s)
+    lm_head._dspark_mxfp8_lm_head_subset_cache = None
+    lm_head._dspark_bf16_lm_head_subset_cache = sub_weight
+    return None
+
+
+def project_through_lm_head_subset(
+    hidden: torch.Tensor,
+    lm_head: nn.Module,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Project draft hidden states through the prepared vocab-subset lm_head."""
+    mxfp8_cache = getattr(lm_head, "_dspark_mxfp8_lm_head_subset_cache", None)
+    if mxfp8_cache is not None and hidden.shape[0] > 0 and hidden.dtype == torch.bfloat16:
+        w_q, w_s = mxfp8_cache
+        from decoupled_engine.kernels.ops.gemm.fp8_kernel import (
+            w8a8_mxfp8_matmul_deepgemm,
+        )
+        from decoupled_engine.kernels.ops.quantization.fp8_kernel import (
+            sglang_per_token_group_quant_fp8,
+        )
+
+        hidden_2d = hidden.reshape(-1, hidden.shape[-1]).contiguous()
+        x_q, x_s = sglang_per_token_group_quant_fp8(
+            hidden_2d,
+            32,
+            column_major_scales=True,
+            scale_tma_aligned=True,
+            scale_ue8m0=True,
+        )
+        out_2d = None
+        if (
+            out is not None
+            and out.dtype == hidden.dtype
+            and out.is_contiguous()
+            and out.numel() == hidden_2d.shape[0] * w_q.shape[0]
+        ):
+            out_2d = out.view(hidden_2d.shape[0], w_q.shape[0])
+        if out_2d is not None:
+            res = w8a8_mxfp8_matmul_deepgemm(
+                x_q, w_q, x_s, w_s, output_dtype=hidden.dtype, out=out_2d
+            )
+        else:
+            res = w8a8_mxfp8_matmul_deepgemm(
+                x_q, w_q, x_s, w_s, output_dtype=hidden.dtype
+            )
+        return res.view(*hidden.shape[:-1], w_q.shape[0])
+    sub_weight = lm_head._dspark_bf16_lm_head_subset_cache
+    if (
+        out is not None
+        and out.dtype == sub_weight.dtype
+        and out.shape == (*hidden.shape[:-1], sub_weight.shape[0])
+    ):
+        return torch.matmul(hidden.to(sub_weight.dtype), sub_weight.T, out=out)
+    return torch.matmul(hidden.to(sub_weight.dtype), sub_weight.T)
+
+
 def project_through_lm_head(
     hidden: torch.Tensor,
     lm_head: nn.Module,
@@ -271,6 +392,9 @@ class BaseDSparkMarkovHead(nn.Module, ABC):
     vocab_size: int
     # The rank's slice of a TP-sharded vocab; None when the vocab is whole.
     vocab_shard: Optional[VocabShard] = None
+    # Optional draft-only frequency-ranked vocab subset maps (None = full vocab).
+    vocab_subset_sub_to_orig: Optional[torch.Tensor] = None
+    vocab_subset_orig_to_sub: Optional[torch.Tensor] = None
 
     def init_state(
         self, hidden_states: Optional[torch.Tensor]

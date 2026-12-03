@@ -66,6 +66,9 @@ class DraftBlockResult(msgspec.Struct, frozen=True):
     greedy_draft: bool
     # Optional precomputed [bs, gamma] fp32 logsumexp(corrected_logits / T).
     corrected_lse: Optional[torch.Tensor] = None
+    # Optional draft vocab subset maps (None = full target vocab).
+    draft_vocab_orig_to_sub: Optional[torch.Tensor] = None
+    draft_vocab_sub_to_orig: Optional[torch.Tensor] = None
 
 
 class DraftForwardResult(msgspec.Struct, frozen=True):
@@ -191,7 +194,10 @@ class DraftNoise(msgspec.Struct, frozen=True):
 
 
 def step_logits_width(markov_head: BaseDSparkMarkovHead, base_width: int) -> int:
-    # Kept step logits are gathered whole over a sharded vocab.
+    # Kept step logits are gathered whole over a sharded vocab, or stay at Vs under a subset.
+    sub_to_orig = getattr(markov_head, "vocab_subset_sub_to_orig", None)
+    if sub_to_orig is not None:
+        return int(sub_to_orig.numel())
     return base_width if markov_head.vocab_shard is None else markov_head.vocab_size
 
 
@@ -210,6 +216,7 @@ def _draft_step(
     inplace_w2: bool = False,
     keep_logits: Optional[bool] = None,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    sub_to_orig = getattr(markov_head, "vocab_subset_sub_to_orig", None)
     if keep_logits is None:
         keep_logits = logits_out is not None
     if not keep_logits and len(prev_tokens) == 1:
@@ -222,6 +229,8 @@ def _draft_step(
                 prev_embeds=markov_head.get_prev_embeddings(prev_tokens),
                 w2_weight=w2_weight,
             )
+            if sub_to_orig is not None:
+                tokens = sub_to_orig.index_select(0, tokens)
             return tokens, state
     if inplace_w2:
         state = markov_head.add_step_bias_inplace(
@@ -242,6 +251,8 @@ def _draft_step(
             has_sampled_rows=None if keep_logits else False,
             lse_out=lse_out,
         )
+        if sub_to_orig is not None:
+            tokens = sub_to_orig.index_select(0, tokens)
         return tokens, state
     bias, state = markov_head.step_bias(
         prev_tokens, hidden_states=hidden_states, state=state
@@ -270,6 +281,8 @@ def _draft_step(
         lse_out=lse_out if shard is None else None,
         **sharded,
     )
+    if sub_to_orig is not None:
+        tokens = sub_to_orig.index_select(0, tokens)
     return tokens, state
 
 
@@ -385,6 +398,12 @@ def sample_draft_block(
         temperatures=params.temperatures,
         greedy_draft=greedy_draft,
         corrected_lse=step_lse,
+        draft_vocab_orig_to_sub=getattr(
+            markov_head, "vocab_subset_orig_to_sub", None
+        ),
+        draft_vocab_sub_to_orig=getattr(
+            markov_head, "vocab_subset_sub_to_orig", None
+        ),
     )
 
 
@@ -539,6 +558,12 @@ class DraftBlockProposer:
                     None
                     if self._greedy_draft or draft_sampler.step_lse is None
                     else draft_sampler.step_lse[:bs]
+                ),
+                draft_vocab_orig_to_sub=getattr(
+                    self.draft_model.markov_head, "vocab_subset_orig_to_sub", None
+                ),
+                draft_vocab_sub_to_orig=getattr(
+                    self.draft_model.markov_head, "vocab_subset_sub_to_orig", None
                 ),
             )
             if draft_sampler.confidence_out is not None:

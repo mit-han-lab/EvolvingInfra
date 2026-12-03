@@ -450,6 +450,7 @@ def _rejection_kernel(
     draft_logits_ptr,
     draft_stride_0,
     draft_stride_1,
+    orig_to_sub_ptr,
     target_temp_ptr,
     draft_temp_ptr,
     target_vocab,
@@ -464,6 +465,7 @@ def _rejection_kernel(
     HAS_DRAFT_LSE: tl.constexpr,
     HAS_CUTOFF: tl.constexpr,
     HAS_THRESHOLDS: tl.constexpr,
+    HAS_DRAFT_VOCAB_MAP: tl.constexpr,
 ):
     req = tl.program_id(0).to(tl.int64)
     seed = _step_seed(key, counter_ptr)
@@ -502,13 +504,22 @@ def _rejection_kernel(
                     d_lse = _global_lse(
                         d_max_ptr, d_sumexp_ptr, row, NUM_BLOCKS, PADDED_BLOCKS
                     )
+                if HAS_DRAFT_VOCAB_MAP:
+                    d_tok = tl.load(
+                        orig_to_sub_ptr + token, mask=valid, other=-1
+                    ).to(tl.int64)
+                    d_in = valid & (d_tok >= 0) & (d_tok < draft_vocab)
+                    d_tok_safe = tl.where(d_in, d_tok, 0)
+                else:
+                    d_in = token < draft_vocab
+                    d_tok_safe = token
                 log_q = (
                     tl.load(
                         draft_logits_ptr
                         + req * draft_stride_0
                         + i * draft_stride_1
-                        + token,
-                        mask=token < draft_vocab,
+                        + d_tok_safe,
+                        mask=d_in,
                         other=float("-inf"),
                     ).to(tl.float32)
                     / d_temp
@@ -562,6 +573,7 @@ def _resample_kernel(
     draft_logits_ptr,
     draft_stride_0,
     draft_stride_1,
+    orig_to_sub_ptr,
     target_temp_ptr,
     draft_temp_ptr,
     target_vocab,
@@ -574,6 +586,7 @@ def _resample_kernel(
     BLOCK: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
     HAS_THRESHOLDS: tl.constexpr,
+    HAS_DRAFT_VOCAB_MAP: tl.constexpr,
 ):
     req = tl.program_id(0).to(tl.int64)
     block_idx = tl.program_id(1)
@@ -604,9 +617,21 @@ def _resample_kernel(
         if HAS_DRAFT_LOGITS:
             d_temp = tl.load(draft_temp_ptr + req).to(tl.float32)
             log_p = t - tl.load(rej_lse_ptr + req)
+            if HAS_DRAFT_VOCAB_MAP:
+                d_offs = tl.load(
+                    orig_to_sub_ptr + offs, mask=mask, other=-1
+                ).to(tl.int64)
+                d_in = mask & (d_offs >= 0) & (d_offs < draft_vocab)
+                d_offs_safe = tl.where(d_in, d_offs, 0)
+            else:
+                d_in = offs < draft_vocab
+                d_offs_safe = offs
             log_q = tl.load(
-                draft_logits_ptr + req * draft_stride_0 + r * draft_stride_1 + offs,
-                mask=offs < draft_vocab,
+                draft_logits_ptr
+                + req * draft_stride_0
+                + r * draft_stride_1
+                + d_offs_safe,
+                mask=d_in,
                 other=float("-inf"),
             ).to(tl.float32) / d_temp - tl.load(rej_lse_ptr + bs + req)
             # log max(p - q, 0) = log p + log1p(-q / p), -inf where q >= p.
@@ -683,6 +708,7 @@ def blockwise_rejection_triton(
     cutoff_verify_lens: Optional[torch.Tensor] = None,
     target_thresholds: Optional[torch.Tensor] = None,
     draft_lse: Optional[torch.Tensor] = None,
+    draft_vocab_orig_to_sub: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """``draft_logits`` is pre-temperature, or None for a one-hot draft.
     ``draft_lse`` (optional fp32 [bs, >= stride - 1]) supplies precomputed
@@ -750,31 +776,40 @@ def blockwise_rejection_triton(
     verify_lens = (
         cutoff_verify_lens.to(device=device).contiguous() if has_cutoff else correct_len
     )
+    has_draft_vocab_map = has_draft and draft_vocab_orig_to_sub is not None
+    if has_draft_vocab_map:
+        assert draft_vocab_orig_to_sub.shape == (target_vocab,)
+        assert draft_vocab_orig_to_sub.dtype == torch.int32
+    orig_to_sub_ptr = (
+        draft_vocab_orig_to_sub if has_draft_vocab_map else verify_lens
+    )
     _rejection_kernel[(bs,)](
         correct_len, raw_len, trim, rej_lse,
         candidates, candidates.stride(0), verify_lens,
         t_max, t_sumexp, d_max, d_sumexp,
         dlse_ptr, dlse_s0, dlse_s1,
         target_logits, target_logits.stride(0), th_ptr,
-        d_ptr, d_s0, d_s1,
+        d_ptr, d_s0, d_s1, orig_to_sub_ptr,
         target_temperatures, draft_temperatures,
         target_vocab, draft_vocab, bs,
         noise.key, noise.counter,
         STRIDE=stride, NUM_BLOCKS=num_blocks, PADDED_BLOCKS=padded_blocks,
         HAS_DRAFT_LOGITS=has_draft, HAS_DRAFT_LSE=has_draft_lse,
         HAS_CUTOFF=has_cutoff, HAS_THRESHOLDS=has_thresholds,
+        HAS_DRAFT_VOCAB_MAP=has_draft_vocab_map,
         num_warps=1,
     )  # fmt: skip
     _resample_kernel[(bs, res_blocks)](
         res_max, res_arg, raw_len, rej_lse,
         candidates, candidates.stride(0),
         target_logits, target_logits.stride(0), th_ptr,
-        d_ptr, d_s0, d_s1,
+        d_ptr, d_s0, d_s1, orig_to_sub_ptr,
         target_temperatures, draft_temperatures,
         target_vocab, draft_vocab, bs,
         noise.key, noise.counter,
         STRIDE=stride, NUM_BLOCKS=res_blocks, BLOCK=_RESAMPLE_BLOCK,
         HAS_DRAFT_LOGITS=has_draft, HAS_THRESHOLDS=has_thresholds,
+        HAS_DRAFT_VOCAB_MAP=has_draft_vocab_map,
     )  # fmt: skip
     _insert_kernel[(bs,)](
         bonus, correct_len, raw_len, res_max, res_arg,
@@ -796,6 +831,7 @@ def blockwise_rejection_torch(
     cutoff_verify_lens: Optional[torch.Tensor] = None,
     target_thresholds: Optional[torch.Tensor] = None,
     draft_lse: Optional[torch.Tensor] = None,
+    draft_vocab_orig_to_sub: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Reference with the same math; draws from a generator seeded by (key, counter)."""
     bs, stride = candidates.shape
@@ -812,13 +848,17 @@ def blockwise_rejection_torch(
     if draft_logits is not None:
         d_temp = draft_temperatures.reshape(bs, 1, 1).float()
         d = draft_logits[:bs, :gamma].float() / d_temp
-        log_q = torch.full((bs, gamma, vocab), float("-inf"), device=d.device)
         if draft_lse is not None:
-            log_q[..., : d.shape[-1]] = (
-                d - draft_lse[:bs, :gamma].float().unsqueeze(-1)
-            )[..., :vocab]
+            d_log_q = d - draft_lse[:bs, :gamma].float().unsqueeze(-1)
         else:
-            log_q[..., : d.shape[-1]] = torch.log_softmax(d, -1)[..., :vocab]
+            d_log_q = torch.log_softmax(d, -1)
+        log_q = torch.full((bs, gamma, vocab), float("-inf"), device=d.device)
+        if draft_vocab_orig_to_sub is not None:
+            o2s = draft_vocab_orig_to_sub.to(device=d.device, dtype=torch.int64)
+            valid_v = (o2s >= 0) & (o2s < d.shape[-1])
+            log_q[..., valid_v] = d_log_q[..., o2s[valid_v]]
+        else:
+            log_q[..., : d.shape[-1]] = d_log_q[..., :vocab]
     else:
         log_q = torch.full((bs, gamma, vocab), float("-inf"), device=log_p.device)
         log_q.scatter_(-1, candidates[:, 1:].unsqueeze(-1), 0.0)

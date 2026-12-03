@@ -3201,6 +3201,11 @@ class Envs:
     # DeepGEMM copy of the shared target lm_head (strictly draft-only; target verify
     # keeps the exact BF16 head, so outputs remain lossless under greedy & sampling).
     SGLANG_OPT_DSV41_DSPARK_MXFP8_LM_HEAD = EnvBool(False)
+    # DSpark draft-only frequency-ranked vocab subset JSON path (empty = OFF).
+    # Restricts draft lm_head, markov_w2, and MarkovSampleStep to Vs tokens (keeping
+    # markov_w1 full and target lm_head untouched) and passes orig_to_sub into
+    # rejection sampling so q(v)=0 outside the subset (mathematically lossless).
+    SGLANG_OPT_DSV41_DRAFT_VOCAB_SUBSET_PATH = EnvStr("")
     # DSpark target verify on CUDA: keep target verify next_token_logits in BF16 in the
     # shared graph logits buffer (written directly by lm_head torch.mm out=buffer),
     # eliminating the BF16->FP32 cast copy and halving HBM reads in top-k / rejection / argmax.

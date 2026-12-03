@@ -73,8 +73,11 @@ from decoupled_engine.srt.models.dspark import (
     DSparkConfidenceHead,
     VocabShard,
     gather_and_crop_vocab,
+    load_draft_vocab_subset,
     prepare_dspark_mxfp8_lm_head,
+    prepare_dspark_mxfp8_lm_head_subset,
     project_through_lm_head,
+    project_through_lm_head_subset,
 )
 from decoupled_engine.srt.runtime_context import (
     get_exec,
@@ -820,6 +823,21 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
         )
         self._tp_shard: Optional[MarkovW2ShardGeometry] = None
         self._shard_group = None
+        self._w2_subset_weight: Optional[torch.Tensor] = None
+
+    def configure_vocab_subset(
+        self, *, sub_to_orig: torch.Tensor, orig_to_sub: torch.Tensor
+    ) -> None:
+        if self.vocab_shard is not None:
+            raise ValueError(
+                "SGLANG_OPT_DSV41_DRAFT_VOCAB_SUBSET_PATH requires unsharded draft "
+                "lm_head (--enable-dp-lm-head / attn_tp_size == 1)."
+            )
+        self.vocab_subset_sub_to_orig = sub_to_orig
+        self.vocab_subset_orig_to_sub = orig_to_sub
+        self._w2_subset_weight = (
+            self.markov_w2.weight.detach().index_select(0, sub_to_orig).contiguous()
+        )
 
     def configure_tp_shard(self, *, lm_head: nn.Module) -> None:
         if not self._opt_markov_w2_tp_shard:
@@ -900,6 +918,11 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         del hidden_states
         latent = self.get_prev_embeddings(prev_tokens)
+        if self._w2_subset_weight is not None:
+            weight_sub = self._w2_subset_weight
+            if self._opt_markov_w2_bf16:
+                return F.linear(latent.to(weight_sub.dtype), weight_sub), state
+            return F.linear(latent.float(), weight_sub), state
         shard = self._tp_shard
         if shard is None:
             return self.project_bias(latent), state
@@ -1247,6 +1270,10 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             self.lm_head: Optional[nn.Module] = None
         self._use_fp32_lm_head = envs.SGLANG_DSPARK_FP32_LM_HEAD.get()
         self._opt_markov_w2_tp_shard = envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.get()
+        self._draft_vocab_subset_path = (
+            envs.SGLANG_OPT_DSV41_DRAFT_VOCAB_SUBSET_PATH.get()
+        )
+        self._draft_vocab_sub_to_orig: Optional[torch.Tensor] = None
         if self.lm_head is not None:
             self.markov_head.configure_tp_shard(lm_head=self.lm_head)
 
@@ -1260,8 +1287,32 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         if not self.uses_own_vocab_modules:
             self.embed_tokens = embed_tokens
             self.lm_head = lm_head
-        prepare_dspark_mxfp8_lm_head(self.lm_head)
         self.markov_head.configure_tp_shard(lm_head=self.lm_head)
+        if self._draft_vocab_subset_path:
+            if int(self.lm_head.tp_size) != 1:
+                raise ValueError(
+                    "SGLANG_OPT_DSV41_DRAFT_VOCAB_SUBSET_PATH requires unsharded "
+                    f"draft lm_head (tp_size=1), got tp_size={self.lm_head.tp_size}."
+                )
+            sub_to_orig, orig_to_sub = load_draft_vocab_subset(
+                self._draft_vocab_subset_path,
+                vocab_size=int(self.lm_head.org_vocab_size),
+                device=self.lm_head.weight.device,
+            )
+            self._draft_vocab_sub_to_orig = sub_to_orig
+            prepare_dspark_mxfp8_lm_head_subset(self.lm_head, sub_to_orig)
+            self.markov_head.configure_vocab_subset(
+                sub_to_orig=sub_to_orig, orig_to_sub=orig_to_sub
+            )
+            if get_parallel().tp_rank == 0:
+                logger.info(
+                    "DSpark draft vocab subset enabled: Vs=%d / %d from %s.",
+                    int(sub_to_orig.numel()),
+                    int(self.lm_head.org_vocab_size),
+                    self._draft_vocab_subset_path,
+                )
+        else:
+            prepare_dspark_mxfp8_lm_head(self.lm_head)
 
     def project_target_hidden(self, main_hidden: torch.Tensor) -> torch.Tensor:
         stage0 = self.stages[0]
@@ -1417,6 +1468,11 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             )
         last = self.stages[-1]
         x = last.norm(x_post_hc)
+        if self._draft_vocab_sub_to_orig is not None:
+            if self._use_fp32_lm_head and self.lm_head.weight.is_floating_point():
+                sub_w = self.lm_head.weight.index_select(0, self._draft_vocab_sub_to_orig)
+                return F.linear(x.float(), sub_w.float())
+            return project_through_lm_head_subset(x, self.lm_head, out=out)
         weight = self.lm_head.weight
         if self._use_fp32_lm_head and weight.is_floating_point():
             local_logits = F.linear(x.float(), weight.float())

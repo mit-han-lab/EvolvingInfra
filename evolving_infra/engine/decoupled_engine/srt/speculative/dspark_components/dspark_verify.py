@@ -1342,12 +1342,22 @@ def _draft_probs(draft_block: DraftBlockResult, vocab: int, device) -> torch.Ten
         )
         draft_probs.scatter_(-1, draft_tokens.unsqueeze(-1), 1.0)
         return draft_probs
-    bs, gamma_rows, vocab = draft_block.corrected_logits.shape
-    draft_probs = SoftmaxTemp.execute(
-        logits=draft_block.corrected_logits.reshape(bs * gamma_rows, vocab),
+    bs, gamma_rows, d_vocab = draft_block.corrected_logits.shape
+    sub_probs = SoftmaxTemp.execute(
+        logits=draft_block.corrected_logits.reshape(bs * gamma_rows, d_vocab),
         temperatures=draft_block.temperatures,
         rows_per_request=gamma_rows,
-    ).view(bs, gamma_rows, vocab)
+    ).view(bs, gamma_rows, d_vocab)
+    if draft_block.draft_vocab_sub_to_orig is not None:
+        draft_probs = torch.zeros(
+            (bs, gamma_rows, vocab), dtype=sub_probs.dtype, device=device
+        )
+        idx = draft_block.draft_vocab_sub_to_orig.view(1, 1, -1).expand(
+            bs, gamma_rows, d_vocab
+        )
+        draft_probs.scatter_(-1, idx, sub_probs)
+    else:
+        draft_probs = sub_probs
     expect(_VERIFY_DRAFT_PROBS, draft_probs)
     return draft_probs
 
@@ -1508,6 +1518,11 @@ def accept_draft_tokens(
             target_thresholds=thresholds,
             draft_lse=(
                 None if draft_block.greedy_draft else draft_block.corrected_lse
+            ),
+            draft_vocab_orig_to_sub=(
+                None
+                if draft_block.greedy_draft
+                else draft_block.draft_vocab_orig_to_sub
             ),
         )
     else:

@@ -264,7 +264,10 @@ def maybe_build_draft_sampler(
         return _eager("gamma<=0")
     if draft_model.markov_head is None:
         return _eager("no markov head")
-    megakernel_sampler = megakernel_draft_sampler(draft_model)
+    if getattr(draft_model.markov_head, "vocab_subset_sub_to_orig", None) is not None:
+        megakernel_sampler = None
+    else:
+        megakernel_sampler = megakernel_draft_sampler(draft_model)
     if tp_rank == 0:
         logger.info(
             "DSpark draft proposal (%s) folded into the draft cuda graph%s.",
