@@ -168,6 +168,11 @@ def test_extreme_single_quarter_load_and_intra_node_shuffle_plans():
     _check_all_invariants(
         new_p2l, base, base_gpu, new_active, new_valid, layout, logical, gpus, r, active_width
     )
+    assert not torch.equal(new_p2l, p2l), "extreme single-quarter load should rewrite redundant rows"
+    base_active, base_valid = ar.build_active_map(p2l, counts_t, layout, logical, extra)
+    lb_static = ar._rank_load_balance(base_active, base_valid, counts_t.sum(0).float(), layout)
+    lb_new = ar._rank_load_balance(new_active, new_valid, counts_t.sum(0).float(), layout)
+    assert lb_new < lb_static * 0.85, f"expected big drop on 1-quarter skew: {lb_new:.4f} vs {lb_static:.4f}"
 
     # Verify every node's intra-node NodeShuffle plan moves weights strictly within the 4 GPUs
     # of that node, never exceeds the gpus * r mirror budget, and yields the exact new_p2l weights.
@@ -257,3 +262,21 @@ def test_set_redundant_rows_with_explicit_active_replicas_preserves_storage():
             k_ids = meta.logical_to_active_kernel_map[l_idx, e_idx, :nv].long()
             phys_ids = meta.active_slot_physical_ids[l_idx, k_ids].long()
             assert torch.equal(new_p2l[l_idx, phys_ids], torch.full((nv,), e_idx, dtype=new_p2l.dtype))
+
+
+@pytest.mark.parametrize("fill_value", [1.0, 0.0])
+def test_uniform_and_zero_load_preserves_invariants(fill_value):
+    layers, logical, gpus, r, nnodes = 3, 384, 4, 4, 6
+    ep, rows, slots, extra = nnodes * gpus, logical // gpus + r, 17, 24
+    active_width = 2 * nnodes
+    layout = ar.ActiveLayout(ep_size=ep, rows_per_rank=rows, slots_per_rank=slots, store=True)
+    p2l, base, base_gpu = _make_node_p2l(layers, logical, gpus, r, nnodes, seed=42)
+    counts_t = torch.full((4, layers, logical), fill_value, dtype=torch.float64)
+
+    new_p2l, new_active, new_valid = ar.build_active_map_with_redundant_rows(
+        p2l, counts_t, layout, logical, extra, gpus, r, active_width
+    )
+    _check_all_invariants(
+        new_p2l, base, base_gpu, new_active, new_valid, layout, logical, gpus, r, active_width
+    )
+    assert int(new_valid.sum()) == layers * (logical + extra)

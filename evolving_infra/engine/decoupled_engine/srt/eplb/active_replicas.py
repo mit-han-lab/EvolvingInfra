@@ -418,23 +418,30 @@ def _quarter_hall_feasible(
     slots_per_rank: int,
     num_redundant: int,
 ) -> bool:
-    """Whether placing one replica of quarter ``bg`` on rank ``r`` (quarter ``rq``)
-    keeps enough home + cross-quarter capacity for all remaining jobs."""
+    """Exact necessary & sufficient quarter-level feasibility after placing one
+    replica of base quarter ``bg`` on rank ``r`` (quarter ``rq``).
+
+    With maximal home matching (shortcutting any ``p -> q -> r`` transit),
+    every exporter quarter (``rem_q > free_q``) must ship ``rem_q - free_q``
+    jobs to importer quarters (``free_q > rem_q``), each of which can accept at
+    most ``min(xq_free_q, free_q - rem_q)`` cross-quarter jobs. Because
+    exporters and importers are disjoint, a valid assignment of all remaining
+    jobs exists iff ``sum_q max(0, rem_q - free_q) <= sum_q min(xq_q, max(0, free_q - rem_q))``.
+    """
     old_cap = min(slots_per_rank - occ_r, num_redundant - xq_r)
     new_cap = min(slots_per_rank - occ_r - 1, num_redundant - xq_r - (1 if rq != bg else 0))
     delta_xq = old_cap - new_cap
-    total_xq = int(xq_free_by_q.sum()) - delta_xq
-    total_need = 0
+    export_need = 0
+    import_cap = 0
     for q in range(len(rem_by_q)):
         rem_q = int(rem_by_q[q]) - (1 if q == bg else 0)
         free_q = int(free_by_q[q]) - (1 if q == rq else 0)
-        need_q = rem_q - free_q
-        if need_q > 0:
+        if rem_q > free_q:
+            export_need += rem_q - free_q
+        elif free_q > rem_q:
             xq_q = int(xq_free_by_q[q]) - (delta_xq if q == rq else 0)
-            if need_q > total_xq - xq_q:
-                return False
-            total_need += need_q
-    return total_need <= total_xq
+            import_cap += min(xq_q, free_q - rem_q)
+    return export_need <= import_cap
 
 
 def _assign_node_redundant_rows(
@@ -565,7 +572,12 @@ def build_active_map_with_redundant_rows(
                 if e_cur >= 0:
                     sticky[int(e_cur), r_idx] = True
 
-        order = np.argsort(-totals[l_idx], kind="stable")
+        # Place multi-replica experts before single-replica experts (each group
+        # descending by per-replica load) so ``holds[e, r]`` can never run out
+        # of distinct ranks at the tail, even on uniform or all-zero layers.
+        order = np.lexsort(
+            (-totals[l_idx], -(counts[l_idx] > 1).astype(np.int64))
+        )
         loads = np.zeros((ep_size, num_buckets), dtype=np.float64)
         peaks = np.zeros(num_buckets, dtype=np.float64)
         occ = np.zeros(ep_size, dtype=np.int64)
@@ -629,8 +641,12 @@ def build_active_map_with_redundant_rows(
                 else:
                     sticky_ties = ties & sticky[e_idx]
                     pool = sticky_ties if sticky_ties.any() else ties
-                rank_totals = np.where(pool, loads.sum(-1), np.inf)
-                pick = int(rank_totals.argmin())
+                pool_idx = np.flatnonzero(pool)
+                if len(pool_idx) == 1:
+                    pick = int(pool_idx[0])
+                else:
+                    lt = loads[pool_idx].sum(-1)
+                    pick = int(pool_idx[int(np.lexsort((occ[pool_idx], lt))[0])])
 
                 rq = int(gpu_of[pick])
                 old_cap = min(int(slots_per_rank - occ[pick]), int(num_redundant_per_rank - xq[pick]))
