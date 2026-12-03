@@ -2570,6 +2570,12 @@ class Envs:
     # experts at each rebalance, on top of one per logical expert. -1: one per
     # EP rank, so each rank runs (logical + EP size) / EP size experts.
     SGLANG_EPLB_ACTIVE_EXTRA_REPLICAS = EnvInt(-1)
+    # Opt-in: on multi-node node-scoped EP groups with --ep-redundant-experts-mode
+    # runtime (e.g., EP20/EP24 decode), rewrite each node's intra-node redundant
+    # rows over NVLink (zero cross-node weight moves, base rows untouched) so
+    # active-replica dispatch can place up to R cross-quarter experts per GPU
+    # and eliminate 4-quarter rank load imbalance (~1.42 -> ~1.05 max/mean).
+    SGLANG_OPT_DECODE_NODE_REDUNDANT_ROW_REWRITE = EnvBool(False)
 
     # ===================================================================
     # DeepGEMM

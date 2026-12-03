@@ -96,6 +96,22 @@ def rewrites_redundant_rows() -> bool:
     return num_redundant_rows_per_rank() > 0 and num_placement_units() == 1
 
 
+def rewrites_multi_node_redundant_rows() -> bool:
+    """Whether a multi-node active-dispatch engine rewrites each node's
+    intra-node redundant rows alongside switching its active replicas.
+
+    Opt-in via ``SGLANG_OPT_DECODE_NODE_REDUNDANT_ROW_REWRITE=1``: base rows
+    never move (100% node-scope weight placement and zero-move P/D role
+    switching preserved) and weight copies stay strictly intra-node over NVLink.
+    """
+    return (
+        envs.SGLANG_OPT_DECODE_NODE_REDUNDANT_ROW_REWRITE.get()
+        and get_exec().moe.ep_dispatch_algorithm == "active"
+        and num_redundant_rows_per_rank() > 0
+        and num_placement_units() > 1
+    )
+
+
 def _runtime_unit_map(
     base_unit: torch.Tensor, logical_count: Optional[torch.Tensor] = None
 ) -> torch.Tensor:
@@ -589,11 +605,20 @@ class ExpertLocationMetadata:
                 active_slot_physical_ids(slots, self.active_layout)
             )
 
-    def set_redundant_rows(self, physical_to_logical_map: torch.Tensor) -> None:
+    def set_redundant_rows(
+        self,
+        physical_to_logical_map: torch.Tensor,
+        *,
+        active_replicas: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    ) -> None:
         """Install a rewrite of the redundant rows (``--ep-redundant-experts-mode
         runtime``) in place, after the weights have moved: the same storage, so
         captured CUDA graphs dispatch to the new rows. Vectorized: no per-slot
-        synchronization, unlike building new metadata through ``init_by_mapping``."""
+        synchronization, unlike building new metadata through ``init_by_mapping``.
+
+        When ``active_replicas`` is given (multi-node active dispatch), install
+        that ``(active_map, num_valid)`` pair instead of activating every row.
+        """
         new_cpu = physical_to_logical_map.to(
             "cpu", self.physical_to_logical_map_cpu.dtype
         )
@@ -619,15 +644,22 @@ class ExpertLocationMetadata:
         )
         self.logical_to_all_physical_map_num_valid.copy_(num_valid, non_blocking=True)
         if self.logical_to_active_physical_map is not None:
-            active_map, num_valid = all_replicas_active_map(
-                new_cpu,
-                self.num_logical_experts,
-                width=self.logical_to_active_physical_map.shape[-1],
-            )
-            self.set_active_replicas(
-                active_map.to(self.logical_to_active_physical_map.device),
-                num_valid.to(self.logical_to_active_physical_map.device),
-            )
+            if active_replicas is not None:
+                active_map, active_num_valid = active_replicas
+                self.set_active_replicas(
+                    active_map.to(self.logical_to_active_physical_map.device),
+                    active_num_valid.to(self.logical_to_active_physical_map.device),
+                )
+            else:
+                active_map, num_valid = all_replicas_active_map(
+                    new_cpu,
+                    self.num_logical_experts,
+                    width=self.logical_to_active_physical_map.shape[-1],
+                )
+                self.set_active_replicas(
+                    active_map.to(self.logical_to_active_physical_map.device),
+                    num_valid.to(self.logical_to_active_physical_map.device),
+                )
 
     def update(
         self,

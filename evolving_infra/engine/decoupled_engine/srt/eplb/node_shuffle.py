@@ -186,6 +186,8 @@ class NodeShuffle:
         try:
             import torch.distributed._symmetric_memory as symm_mem
 
+            if hasattr(symm_mem, "enable_symm_mem_for_group"):
+                symm_mem.enable_symm_mem_for_group(group.group_name)
             self.mirrors = [
                 symm_mem.empty(
                     (mirror_rows, *w.shape[1:]), dtype=w.dtype, device=w.device

@@ -407,6 +407,299 @@ def build_active_map(
     )
 
 
+def _quarter_hall_feasible(
+    rem_by_q: np.ndarray,
+    free_by_q: np.ndarray,
+    xq_free_by_q: np.ndarray,
+    bg: int,
+    rq: int,
+    occ_r: int,
+    xq_r: int,
+    slots_per_rank: int,
+    num_redundant: int,
+) -> bool:
+    """Whether placing one replica of quarter ``bg`` on rank ``r`` (quarter ``rq``)
+    keeps enough home + cross-quarter capacity for all remaining jobs."""
+    old_cap = min(slots_per_rank - occ_r, num_redundant - xq_r)
+    new_cap = min(slots_per_rank - occ_r - 1, num_redundant - xq_r - (1 if rq != bg else 0))
+    delta_xq = old_cap - new_cap
+    total_xq = int(xq_free_by_q.sum()) - delta_xq
+    total_need = 0
+    for q in range(len(rem_by_q)):
+        rem_q = int(rem_by_q[q]) - (1 if q == bg else 0)
+        free_q = int(free_by_q[q]) - (1 if q == rq else 0)
+        need_q = rem_q - free_q
+        if need_q > 0:
+            xq_q = int(xq_free_by_q[q]) - (delta_xq if q == rq else 0)
+            if need_q > total_xq - xq_q:
+                return False
+            total_need += need_q
+    return total_need <= total_xq
+
+
+def _assign_node_redundant_rows(
+    wanted_xq: list[int],
+    current_row: np.ndarray,
+    order: np.ndarray,
+    base_gpu_layer: np.ndarray,
+    gpu: int,
+) -> np.ndarray:
+    """Assign a GPU's ``R`` redundant rows stickily around ``wanted_xq``.
+
+    Preserves existing slots for experts that remain wanted (zero copy), fills
+    newly wanted experts into vacated slots, and keeps valid non-duplicate
+    existing entries in any leftover slots so unnecessary copies are skipped.
+    """
+    num_redundant = len(current_row)
+    out = np.full(num_redundant, -1, dtype=np.int64)
+    remaining = list(wanted_xq)
+    for slot in range(num_redundant):
+        cur = int(current_row[slot])
+        if cur >= 0 and cur in remaining:
+            out[slot] = cur
+            remaining.remove(cur)
+    held = {int(x) for x in out if x >= 0}
+    for slot in range(num_redundant):
+        if out[slot] >= 0:
+            continue
+        if remaining:
+            expert = remaining.pop(0)
+        else:
+            cur = int(current_row[slot])
+            if cur >= 0 and int(base_gpu_layer[cur]) != gpu and cur not in held:
+                expert = cur
+            else:
+                expert = next(
+                    int(e)
+                    for e in order
+                    if int(base_gpu_layer[int(e)]) != gpu and int(e) not in held
+                )
+        out[slot] = expert
+        held.add(expert)
+    return out
+
+
+def build_active_map_with_redundant_rows(
+    physical_to_logical_map: torch.Tensor,
+    tokens_per_expert: torch.Tensor,
+    layout: ActiveLayout,
+    num_logical_experts: int,
+    num_extra_replicas: int,
+    num_gpus_per_node: int,
+    num_redundant_per_rank: int,
+    active_width: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Jointly plan each node's intra-node redundant rows and the EP group's
+    active replicas (``SGLANG_OPT_DECODE_NODE_REDUNDANT_ROW_REWRITE``).
+
+    Base rows (the first ``rows_per_rank - num_redundant_per_rank`` rows of
+    every GPU, identical across nodes) are never modified. Each rank may run up
+    to ``num_redundant_per_rank`` active experts whose base row lives on another
+    GPU of its own node; those experts are placed in the rank's redundant rows
+    and copied strictly intra-node via ``NodeShuffle``.
+
+    Returns ``(new_physical_to_logical_map, active_map, num_valid)`` on the
+    device of ``physical_to_logical_map``, with ``active_map`` padded to
+    ``active_width`` (matching the fixed in-place CUDA-graph buffer).
+    """
+    from decoupled_engine.srt.eplb import redundant_rows
+
+    device = physical_to_logical_map.device
+    p2l_dtype = physical_to_logical_map.dtype
+    p2l_cpu = physical_to_logical_map.detach().to("cpu", torch.int64).numpy()
+    num_layers, num_physical = p2l_cpu.shape
+    ep_size = layout.ep_size
+    rows_per_rank = layout.rows_per_rank
+    slots_per_rank = layout.slots_per_rank
+    if ep_size % num_gpus_per_node != 0:
+        raise ValueError(f"{ep_size=} is not a multiple of {num_gpus_per_node=}")
+    nnodes = ep_size // num_gpus_per_node
+    base_rows = rows_per_rank - num_redundant_per_rank
+    if num_redundant_per_rank <= 0 or base_rows <= 0:
+        raise ValueError(
+            f"Invalid redundant-row geometry: {rows_per_rank=}, {num_redundant_per_rank=}"
+        )
+
+    p2l_4d = p2l_cpu.reshape(num_layers, nnodes, num_gpus_per_node, rows_per_rank)
+    base = p2l_4d[:, :, :, :base_rows]
+    current_red = p2l_4d[:, :, :, base_rows:]
+    base_unit = base[:, 0]
+    for node_idx in range(1, nnodes):
+        if not np.array_equal(base[:, node_idx], base_unit):
+            raise ValueError(
+                "Multi-node redundant-row rewrite requires identical base rows on every node"
+            )
+    base_gpu = redundant_rows.base_gpu_of(base_unit, num_logical_experts)
+    base_local_slot = np.empty((num_layers, num_logical_experts), dtype=np.int64)
+    for l_idx in range(num_layers):
+        for g_idx in range(num_gpus_per_node):
+            base_local_slot[l_idx, base_unit[l_idx, g_idx]] = np.arange(base_rows)
+
+    tokens = bucket_steps(tokens_per_expert.detach()).to("cpu", torch.float64).numpy()
+    num_buckets = tokens.shape[0]
+    max_rep = min(ep_size, active_width)
+    effective_extra = min(
+        num_extra_replicas,
+        max(0, ep_size * slots_per_rank - num_logical_experts),
+        max(0, num_logical_experts * (max_rep - 1)),
+    )
+    counts = redundant_rows._replica_counts(
+        tokens, effective_extra, max_replicas=max_rep
+    )
+    vectors = (tokens / counts).transpose(1, 2, 0)  # [layers, logical, buckets]
+    totals = vectors.sum(-1)  # [layers, logical]
+    gpu_of = np.arange(ep_size) % num_gpus_per_node
+
+    new_p2l_4d = p2l_4d.copy()
+    active_out = np.full(
+        (num_layers, num_logical_experts, active_width), -1, dtype=np.int64
+    )
+    num_valid_out = np.zeros((num_layers, num_logical_experts), dtype=np.int64)
+
+    for l_idx in range(num_layers):
+        bg_layer = base_gpu[l_idx]
+        cur_red_2d = current_red[l_idx].reshape(ep_size, num_redundant_per_rank)
+        sticky = np.zeros((num_logical_experts, ep_size), dtype=bool)
+        for r_idx in range(ep_size):
+            for e_cur in cur_red_2d[r_idx]:
+                if e_cur >= 0:
+                    sticky[int(e_cur), r_idx] = True
+
+        order = np.argsort(-totals[l_idx], kind="stable")
+        loads = np.zeros((ep_size, num_buckets), dtype=np.float64)
+        peaks = np.zeros(num_buckets, dtype=np.float64)
+        occ = np.zeros(ep_size, dtype=np.int64)
+        xq = np.zeros(ep_size, dtype=np.int64)
+        holds = np.zeros((num_logical_experts, ep_size), dtype=bool)
+
+        rem_by_q = np.zeros(num_gpus_per_node, dtype=np.int64)
+        for e_idx in range(num_logical_experts):
+            rem_by_q[int(bg_layer[e_idx])] += int(counts[l_idx, e_idx])
+        free_by_q = np.full(num_gpus_per_node, nnodes * slots_per_rank, dtype=np.int64)
+        xq_free_by_q = np.full(
+            num_gpus_per_node,
+            nnodes * min(slots_per_rank, num_redundant_per_rank),
+            dtype=np.int64,
+        )
+
+        assigned_ranks: list[list[int]] = [[] for _ in range(num_logical_experts)]
+        rank_xq_experts: list[list[int]] = [[] for _ in range(ep_size)]
+        feasible_layer = True
+
+        for e_np in order:
+            e_idx = int(e_np)
+            c_e = int(counts[l_idx, e_idx])
+            bg = int(bg_layer[e_idx])
+            v = vectors[l_idx, e_idx]
+            is_xq = gpu_of != bg
+            for _ in range(c_e):
+                cand = (occ < slots_per_rank) & (~holds[e_idx]) & (
+                    (~is_xq) | (xq < num_redundant_per_rank)
+                )
+                if not cand.any():
+                    feasible_layer = False
+                    break
+                # Apply Hall feasibility filter on candidate ranks.
+                hall_ok = np.zeros(ep_size, dtype=bool)
+                for r_idx in np.flatnonzero(cand):
+                    r_int = int(r_idx)
+                    if _quarter_hall_feasible(
+                        rem_by_q,
+                        free_by_q,
+                        xq_free_by_q,
+                        bg,
+                        int(gpu_of[r_int]),
+                        int(occ[r_int]),
+                        int(xq[r_int]),
+                        slots_per_rank,
+                        num_redundant_per_rank,
+                    ):
+                        hall_ok[r_int] = True
+                elig = hall_ok if hall_ok.any() else cand
+
+                scores = np.maximum(loads + v[None, :], peaks[None, :]).sum(-1)
+                scores[~elig] = np.inf
+                best = float(scores.min())
+                ties = np.isfinite(scores) & (scores <= best * (1.0 + 1e-6))
+                # Tie-break: (1) home quarter (uses 0 redundant rows),
+                # (2) sticky redundant row (0 copy), (3) lowest total load.
+                home_ties = ties & (~is_xq)
+                if home_ties.any():
+                    pool = home_ties
+                else:
+                    sticky_ties = ties & sticky[e_idx]
+                    pool = sticky_ties if sticky_ties.any() else ties
+                rank_totals = np.where(pool, loads.sum(-1), np.inf)
+                pick = int(rank_totals.argmin())
+
+                rq = int(gpu_of[pick])
+                old_cap = min(int(slots_per_rank - occ[pick]), int(num_redundant_per_rank - xq[pick]))
+                occ[pick] += 1
+                holds[e_idx, pick] = True
+                if rq != bg:
+                    xq[pick] += 1
+                    rank_xq_experts[pick].append(e_idx)
+                new_cap = min(int(slots_per_rank - occ[pick]), int(num_redundant_per_rank - xq[pick]))
+                rem_by_q[bg] -= 1
+                free_by_q[rq] -= 1
+                xq_free_by_q[rq] -= old_cap - new_cap
+                loads[pick] += v
+                peaks = np.maximum(peaks, loads[pick])
+                assigned_ranks[e_idx].append(pick)
+            if not feasible_layer:
+                break
+
+        if not feasible_layer:
+            # Safe fallback: keep this layer's existing redundant rows and run
+            # standard constrained active_replicas placement.
+            fb_active, fb_valid = build_active_map(
+                physical_to_logical_map[l_idx : l_idx + 1],
+                tokens_per_expert[:, l_idx : l_idx + 1, :],
+                layout,
+                num_logical_experts,
+                num_extra_replicas=effective_extra,
+            )
+            fb_active_np = fb_active.to("cpu").numpy()[0]
+            w_copy = min(active_width, fb_active_np.shape[-1])
+            active_out[l_idx, :, :w_copy] = fb_active_np[:, :w_copy]
+            num_valid_out[l_idx] = (active_out[l_idx] >= 0).sum(-1)
+            continue
+
+        # Assign redundant rows per rank stickily and map active slots to physical ids.
+        xq_slot_lookup: list[dict[int, int]] = [dict() for _ in range(ep_size)]
+        for r_idx in range(ep_size):
+            n_idx = r_idx // num_gpus_per_node
+            g_idx = r_idx % num_gpus_per_node
+            new_red_row = _assign_node_redundant_rows(
+                rank_xq_experts[r_idx],
+                current_red[l_idx, n_idx, g_idx],
+                order,
+                bg_layer,
+                g_idx,
+            )
+            new_p2l_4d[l_idx, n_idx, g_idx, base_rows:] = new_red_row
+            for red_slot, e_val in enumerate(new_red_row.tolist()):
+                xq_slot_lookup[r_idx][e_val] = base_rows + red_slot
+
+        for e_idx in range(num_logical_experts):
+            ranks_e = assigned_ranks[e_idx]
+            bg = int(bg_layer[e_idx])
+            num_valid_out[l_idx, e_idx] = len(ranks_e)
+            for rep_idx, r_idx in enumerate(ranks_e):
+                if r_idx % num_gpus_per_node == bg:
+                    local_slot = int(base_local_slot[l_idx, e_idx])
+                else:
+                    local_slot = xq_slot_lookup[r_idx][e_idx]
+                active_out[l_idx, e_idx, rep_idx] = r_idx * rows_per_rank + local_slot
+
+    new_p2l = torch.from_numpy(new_p2l_4d.reshape(num_layers, num_physical)).to(
+        device=device, dtype=p2l_dtype
+    )
+    active_t = torch.from_numpy(active_out).to(device=device, dtype=torch.int32)
+    num_valid_t = torch.from_numpy(num_valid_out).to(device=device, dtype=torch.int32)
+    return new_p2l, active_t, num_valid_t
+
+
 def _rank_load_balance(
     active_map: torch.Tensor, num_valid: torch.Tensor, tokens: torch.Tensor, layout: ActiveLayout
 ) -> float:

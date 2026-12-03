@@ -17,6 +17,7 @@ from decoupled_engine.srt.eplb import redundant_rows
 from decoupled_engine.srt.eplb.active_replicas import (
     bucket_steps,
     build_active_map,
+    build_active_map_with_redundant_rows,
     describe_active_replicas,
     resolve_num_extra_experts,
 )
@@ -31,8 +32,10 @@ from decoupled_engine.srt.eplb.expert_location import (
     get_draft_expert_location_metadata,
     get_global_expert_location_metadata,
     num_extra_active_replicas,
+    num_placement_units,
     num_redundant_rows_per_rank,
     ranks_per_node,
+    rewrites_multi_node_redundant_rows,
     rewrites_redundant_rows,
 )
 from decoupled_engine.srt.eplb.expert_location_updater import ExpertLocationUpdater
@@ -185,6 +188,9 @@ class EPLBManager:
             if rewrites_redundant_rows():
                 self._rewrite_redundant_rows(logical_count)
                 msg = "[EPLBManager] rebalance end (redundant rows rewritten)"
+            elif rewrites_multi_node_redundant_rows():
+                self._rewrite_multi_node_redundant_rows_and_active(logical_count)
+                msg = "[EPLBManager] rebalance end (multi-node redundant rows + active replicas)"
             else:
                 self._switch_active_replicas(logical_count)
                 msg = "[EPLBManager] rebalance end (active replicas switched)"
@@ -251,20 +257,39 @@ class EPLBManager:
         """Set up the in-node shuffle of ``--ep-redundant-experts-mode runtime``
         once the weights are loaded and before the KV pool is sized, so the first
         rewrite allocates nothing. Every rank of the engine calls it."""
-        if not rewrites_redundant_rows() or self._node_shuffle is not None:
+        single_node = rewrites_redundant_rows()
+        multi_node = rewrites_multi_node_redundant_rows()
+        if (not single_node and not multi_node) or self._node_shuffle is not None:
             return
-        group = dist.group.WORLD
-        if dist.get_world_size(group) != get_parallel().ep_size or (
-            dist.get_rank(group) != get_parallel().moe_ep_rank
+        world = dist.group.WORLD
+        if dist.get_world_size(world) != get_parallel().ep_size or (
+            dist.get_rank(world) != get_parallel().moe_ep_rank
         ):
             raise ValueError(
-                "Runtime redundant rows rewrite one node's rows; the engine's ranks "
-                "must be its EP ranks of that node"
+                "Runtime redundant rows require WORLD ranks to match the engine's "
+                "EP ranks"
             )
+        if single_node:
+            shuffle_group = world
+        else:
+            gpus = ranks_per_node()
+            nnodes = num_placement_units()
+            if gpus < 2 or gpus * nnodes != get_parallel().ep_size:
+                raise ValueError(
+                    f"Multi-node redundant rows require ep_size={get_parallel().ep_size} "
+                    f"== nnodes({nnodes}) * ranks_per_node({gpus}) with ranks_per_node >= 2"
+                )
+            my_node = dist.get_rank(world) // gpus
+            shuffle_group = None
+            for node_idx in range(nnodes):
+                ranks = list(range(node_idx * gpus, (node_idx + 1) * gpus))
+                grp = dist.new_group(ranks=ranks)
+                if node_idx == my_node:
+                    shuffle_group = grp
         weights_of_layer = model.routed_experts_weights_of_layer
         self._node_shuffle = NodeShuffle(
             weights_of_layer[min(weights_of_layer)],
-            group=group,
+            group=shuffle_group,
             # A GPU exposes at most the R rows each GPU of the node rewrites.
             mirror_rows=ranks_per_node() * num_redundant_rows_per_rank(),
         )
@@ -336,6 +361,109 @@ class EPLBManager:
             num_extra_active_replicas(metadata.ep_size),
             label="active replicas",
         )
+
+    def _rewrite_multi_node_redundant_rows_and_active(
+        self, logical_count: torch.Tensor
+    ) -> None:
+        """Jointly rewrite each node's intra-node redundant rows over NVLink
+        and install the resulting EP-wide active replicas in place.
+
+        Base rows on every node never move (100% node-scope weight placement
+        and zero-move P/D switching preserved); each node shuffles only its own
+        R redundant rows per GPU in parallel over its intra-node group.
+        """
+        from decoupled_engine.srt.layers.moe.mega_moe import (
+            refresh_mega_moe_active_slots,
+        )
+
+        metadata = get_global_expert_location_metadata()
+        gpus = ranks_per_node()
+        num_redundant = num_redundant_rows_per_rank()
+        rows_per_rank = metadata.active_layout.rows_per_rank
+        origin_cpu = metadata.physical_to_logical_map_cpu.clone()
+        device = metadata.physical_to_logical_map.device
+        active_map = torch.empty_like(metadata.logical_to_active_physical_map)
+        num_valid = torch.empty_like(metadata.logical_to_active_physical_map_num_valid)
+        new_p2l_dev = torch.empty_like(metadata.physical_to_logical_map)
+
+        start = time.perf_counter()
+        if dist.get_rank() == 0:
+            counts = bucket_steps(logical_count)
+            planned_p2l, planned_active, planned_valid = (
+                build_active_map_with_redundant_rows(
+                    origin_cpu,
+                    counts,
+                    metadata.active_layout,
+                    metadata.num_logical_experts,
+                    num_extra_replicas=num_extra_active_replicas(metadata.ep_size),
+                    num_gpus_per_node=gpus,
+                    num_redundant_per_rank=num_redundant,
+                    active_width=active_map.shape[-1],
+                )
+            )
+            new_p2l_dev.copy_(planned_p2l.to(device=device, dtype=new_p2l_dev.dtype))
+            active_map.copy_(planned_active.to(device=active_map.device))
+            num_valid.copy_(planned_valid.to(device=num_valid.device))
+            previous = (
+                metadata.logical_to_active_physical_map.clone(),
+                metadata.logical_to_active_physical_map_num_valid.clone(),
+            )
+        dist.broadcast(new_p2l_dev, src=0)
+        dist.broadcast(active_map, src=0)
+        dist.broadcast(num_valid, src=0)
+        new_p2l_cpu = new_p2l_dev.to("cpu", origin_cpu.dtype)
+        plan_secs = time.perf_counter() - start
+
+        if self._node_shuffle is None:
+            logger.warning(
+                "[EPLBManager] multi-node redundant-row shuffle was not prepared at "
+                "startup; allocating its mirror now"
+            )
+            self.prepare_redundant_rows(self._get_model())
+        my_node = dist.get_rank() // gpus
+        node_slots = gpus * rows_per_rank
+        node_start = my_node * node_slots
+        node_end = node_start + node_slots
+        model = self._get_model()
+        rewritten = self._node_shuffle.shuffle(
+            origin_cpu[:, node_start:node_end],
+            new_p2l_cpu[:, node_start:node_end],
+            model.routed_experts_weights_of_layer,
+            sorted(model.routed_experts_weights_of_layer.keys()),
+        )
+        torch.get_device_module(device).synchronize()
+        shuffle_secs = time.perf_counter() - start - plan_secs
+
+        metadata.set_redundant_rows(
+            new_p2l_cpu, active_replicas=(active_map, num_valid)
+        )
+        if metadata.active_layout.store:
+            refresh_mega_moe_active_slots(metadata)
+        install_secs = time.perf_counter() - start - plan_secs - shuffle_secs
+
+        if dist.get_rank() == 0:
+            total_red_slots = (
+                origin_cpu.shape[0] * metadata.ep_size * num_redundant
+            )
+            changed = int((new_p2l_cpu != origin_cpu).sum())
+            logger.info(
+                "[EPLBManager] multi-node active+redundant: %d of %d redundant rows "
+                "changed; %s; plan %.3fs, shuffle %.3fs, install %.3fs",
+                changed,
+                total_red_slots,
+                describe_active_replicas(
+                    active_map,
+                    num_valid,
+                    counts,
+                    metadata.active_layout,
+                    previous=previous,
+                ),
+                plan_secs,
+                shuffle_secs,
+                install_secs,
+            )
+        elif rewritten:
+            logger.debug("[EPLBManager] %d rows rewritten on this rank", rewritten)
 
     def _switch_draft_active_replicas(self) -> None:
         """The draft MoE is a balancer group of its own, as DeepSeek's reference
