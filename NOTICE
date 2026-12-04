@@ -58,6 +58,24 @@ DeepInfer <path>@a679bb8"):
 - Opt-in DSpark in-place markov_w2 bias accumulation (srt/models/dspark.py,
   srt/speculative/dspark_components/dspark_draft.py), adapted from
   deepinfer/model_executor/models/mtp/dflash.py.
+- Opt-in online confidence-adaptive variable-length verification (MTP_VARLEN)
+  (srt/speculative/dspark_components/online_mtp_varlen.py,
+  srt/speculative/dspark_components/dspark_planner.py,
+  srt/speculative/dspark_components/dspark_worker_v2.py,
+  srt/model_executor/runner/decode_cuda_graph_runner.py), adapted from
+  csrc/engine/mtp_varlen.hpp, deepinfer/worker/cuda_graph_runner.py, and
+  deepinfer/worker/worker.py.
+- Opt-in DeepGEMM dense MXFP8 ``compiled_dims="nk"`` specialization
+  (srt/layers/deep_gemm_wrapper/entrypoint.py), adapted from
+  deepinfer/model_executor/layers/linear.py.
+- Opt-in single-pass TF32 mHC prenorm fallback
+  (kernels/ops/layernorm/mhc.py, srt/models/deepseek_v4_mhc.py), adapted from
+  deepinfer/model_executor/models/v4_modules/mhc_ops.py.
+- Opt-in 1D ragged paged MQA indexer grouping
+  (kernels/ops/attention/dsv4/index_logits.py,
+  srt/layers/attention/dsv4/metadata.py,
+  srt/layers/attention/deepseek_v4_backend.py), adapted from
+  deepinfer/model_executor/models/v4_modules/index_attn.py.
 
 docker/patches/mooncake-rdma-polling-only.patch modifies Mooncake
 (https://github.com/kvcache-ai/Mooncake, Apache License 2.0), which the runtime

@@ -1435,6 +1435,7 @@ class DeepseekV4AttnBackend(
         # The static target verify prep reads the runner's slots and own buffers only;
         # host lengths, online c128 MTP, trtllm, a request window and CP are unaudited.
         from decoupled_engine.srt.speculative.ragged_verify import (
+            online_mtp_varlen_enabled,
             rp_topt_zero_lag_enabled,
         )
 
@@ -1445,7 +1446,8 @@ class DeepseekV4AttnBackend(
             (self.online_c128_mtp.enabled(), "online c128 MTP"),
             (
                 read_ragged_verify_mode() is not RaggedVerifyMode.STATIC
-                and not rp_topt_zero_lag_enabled(),
+                and not rp_topt_zero_lag_enabled()
+                and not online_mtp_varlen_enabled(),
                 "ragged verify",
             ),
             (self.token_to_kv_pool.request_window is not None, "a request window"),
@@ -1565,6 +1567,7 @@ class DeepseekV4AttnBackend(
         compress_ratio: int = 4,
         use_prefill_cuda_graph: bool = False,
         rows_per_request: int = 1,
+        query_indices: Optional[torch.Tensor] = None,
     ):
         page_table = core_attn_metadata.page_table
         index_page_size = 0
@@ -1619,6 +1622,7 @@ class DeepseekV4AttnBackend(
             use_prefill_cuda_graph=use_prefill_cuda_graph,
             compress_ratio=compress_ratio,
             rows_per_request=rows_per_request,
+            query_indices=query_indices,
         )
 
     def init_forward_metadata_decode(
@@ -2345,20 +2349,30 @@ class DeepseekV4AttnBackend(
         assert extend_seq_lens is not None
 
         is_ragged = raw_metadata.verify_lens is not None
-        if is_ragged and raw_metadata.total_verify_tokens != bs * num_draft_tokens:
+        use_ragged_1d_indexer = bool(
+            is_ragged and envs.SGLANG_OPT_DSV41_INDEXER_RAGGED_1D.get()
+        )
+        req_slot_indices_repeated: Optional[torch.Tensor] = None
+        if is_ragged and (
+            use_ragged_1d_indexer
+            or raw_metadata.total_verify_tokens != bs * num_draft_tokens
+        ):
             seq_lens = seq_lens + extend_seq_lens
             num_q_tokens = raw_metadata.total_verify_tokens
             assert num_q_tokens > 0, "ragged verify raw metadata is stale/empty"
-            seq_lens_casual, req_pool_indices_repeated = (
-                self._expand_prefill_casually_vectorized(
-                    num_tokens=num_q_tokens,
-                    seq_lens=seq_lens,
-                    extend_seq_lens=extend_seq_lens,
-                    extend_start_loc=raw_metadata.extend_start_loc,
-                    req_pool_indices=req_pool_indices,
-                    padded_num_tokens=out_cache_loc.shape[0],
-                )
+            expand_result = ExpandPrefillCausally.execute(
+                req_pool_indices=req_pool_indices,
+                seq_lens=seq_lens,
+                extend_seq_lens=extend_seq_lens,
+                extend_start_loc=raw_metadata.extend_start_loc,
+                seq_lens_cpu=None,
+                extend_seq_lens_cpu=None,
+                num_tokens=num_q_tokens,
+                padded_num_tokens=out_cache_loc.shape[0],
             )
+            seq_lens_casual = expand_result.seq_lens_casual
+            req_pool_indices_repeated = expand_result.req_pool_indices_repeated
+            req_slot_indices_repeated = expand_result.req_slot_indices_repeated
         else:
             seq_lens = seq_lens + self.speculative_num_draft_tokens
             num_q_tokens = num_draft_tokens * bs
@@ -2406,10 +2420,19 @@ class DeepseekV4AttnBackend(
         low = core_attn_metadata.low_ratios
         # Compact uniform tiers (sum == bs * num_draft_tokens with each row <= num_draft_tokens)
         # have every slot at exact width num_draft_tokens, preserving dense indexer grouping.
+        # Under SGLANG_OPT_DSV41_INDEXER_RAGGED_1D, every ragged verify tier keeps
+        # rows_per_request=1 and groups consecutive rows by req_slot_indices_repeated.
         rows_per_request = (
-            num_draft_tokens
-            if (not is_ragged or num_q_tokens == bs * num_draft_tokens)
-            else 1
+            1
+            if use_ragged_1d_indexer
+            else (
+                num_draft_tokens
+                if (not is_ragged or num_q_tokens == bs * num_draft_tokens)
+                else 1
+            )
+        )
+        indexer_query_indices = (
+            req_slot_indices_repeated if use_ragged_1d_indexer else None
         )
         return DSV4Metadata(
             core_attn_metadata,
@@ -2420,6 +2443,7 @@ class DeepseekV4AttnBackend(
                     compress_ratio=1,
                     rows_per_request=rows_per_request,
                     use_prefill_cuda_graph=graph_backed,
+                    query_indices=indexer_query_indices,
                 )
                 if 1 in low
                 else None
@@ -2430,6 +2454,7 @@ class DeepseekV4AttnBackend(
                     compress_ratio=2,
                     rows_per_request=rows_per_request,
                     use_prefill_cuda_graph=graph_backed,
+                    query_indices=indexer_query_indices,
                 )
                 if 2 in low
                 else None

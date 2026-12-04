@@ -2740,6 +2740,60 @@ def hc_mix_stats_sinkhorn_deepgemm(
     return pre, post, comb
 
 
+def hc_mix_stats_sinkhorn_deepgemm_single_pass(
+    x_flat: torch.Tensor,
+    hc_fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    sinkhorn_iters: int,
+    rms_eps: float,
+    hc_eps: float,
+    hc_mult: int = 4,
+):
+    """Single-pass TF32 prenorm GEMM + fused reduce/Sinkhorn for non-fused mHC
+    fallback seams (SGLANG_OPT_DSV41_MHC_SINGLE_PASS_TF32).
+
+    Adapted from DeepInfer deepinfer/model_executor/models/v4_modules/mhc_ops.py@a679bb8:
+    matches the TF32 precision of deep_gemm.mega_mhc without a second residual GEMM.
+    """
+    from decoupled_engine.srt.layers.deep_gemm_wrapper.entrypoint import tf32_hc_prenorm_gemm
+
+    assert x_flat.dtype == torch.bfloat16 and x_flat.is_contiguous()
+    m, k = x_flat.shape
+    mix = (2 + hc_mult) * hc_mult
+    slices = _HC_MIX_COMPENSATED_SLICES
+    assert hc_fn.shape == (mix, k)
+    dev = x_flat.device
+    pre = torch.empty((m, hc_mult), dtype=torch.float32, device=dev)
+    post = torch.empty_like(pre)
+    comb = torch.empty((m, hc_mult, hc_mult), dtype=torch.float32, device=dev)
+    if m == 0:
+        return pre, post, comb
+
+    mix_buf = torch.empty((slices, m, mix), dtype=torch.float32, device=dev)
+    sq = torch.empty((slices, m), dtype=torch.float32, device=dev)
+    tf32_hc_prenorm_gemm(x_flat, hc_fn, mix_buf, sq, slices)
+    _hc_mix_reduce_sinkhorn_kernel[(m,)](
+        mix_buf,
+        sq,
+        hc_scale,
+        hc_base,
+        pre,
+        post,
+        comb,
+        m,
+        1.0 / k,
+        rms_eps,
+        MIX=mix,
+        HC=hc_mult,
+        NUM_SLICES=slices,
+        ITERS=sinkhorn_iters,
+        EPS=hc_eps,
+        num_warps=1,
+    )
+    return pre, post, comb
+
+
 def mhc_combine(
     x_flat: torch.Tensor, pre: torch.Tensor, hc: int, out_dtype: torch.dtype
 ) -> torch.Tensor:

@@ -100,6 +100,11 @@ class FullTopKIndexer:
                     table,
                     plan,
                     metadata.max_compressed_seq_len,
+                    indices=(
+                        metadata.query_indices[rows]
+                        if metadata.query_indices is not None
+                        else None
+                    ),
                 )
                 # TODO(dark): add bf16 topk
                 topk_transform_paged_from_metadata(
@@ -121,6 +126,7 @@ class FullTopKIndexer:
             table,
             metadata.deep_gemm_metadata,
             metadata.max_compressed_seq_len,
+            indices=metadata.query_indices,
         )
         # TODO(dark): add bf16 topk
         topk_transform_paged_from_metadata(

@@ -391,19 +391,34 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
                 cfg.eps,
             )
         elif parts is not None:
-            from decoupled_engine.kernels.ops.layernorm.mhc import (
-                hc_mix_stats_sinkhorn_deepgemm,
-            )
+            if envs.SGLANG_OPT_DSV41_MHC_SINGLE_PASS_TF32.get():
+                from decoupled_engine.kernels.ops.layernorm.mhc import (
+                    hc_mix_stats_sinkhorn_deepgemm_single_pass,
+                )
 
-            pre, post, comb = hc_mix_stats_sinkhorn_deepgemm(
-                x_flat,
-                parts,
-                hc.scale,
-                hc.base,
-                cfg.sinkhorn_iters,
-                cfg.rms_eps,
-                cfg.eps,
-            )
+                pre, post, comb = hc_mix_stats_sinkhorn_deepgemm_single_pass(
+                    x_flat,
+                    hc.fn,
+                    hc.scale,
+                    hc.base,
+                    cfg.sinkhorn_iters,
+                    cfg.rms_eps,
+                    cfg.eps,
+                )
+            else:
+                from decoupled_engine.kernels.ops.layernorm.mhc import (
+                    hc_mix_stats_sinkhorn_deepgemm,
+                )
+
+                pre, post, comb = hc_mix_stats_sinkhorn_deepgemm(
+                    x_flat,
+                    parts,
+                    hc.scale,
+                    hc.base,
+                    cfg.sinkhorn_iters,
+                    cfg.rms_eps,
+                    cfg.eps,
+                )
         else:
             pre, post, comb = hc_mix_stats_sinkhorn(
                 x_flat,

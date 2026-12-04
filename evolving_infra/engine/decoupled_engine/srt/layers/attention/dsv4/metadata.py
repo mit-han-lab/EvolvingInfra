@@ -186,6 +186,9 @@ class PagedIndexerMetadata:
     # Indexer source compression ratio: 4 for c4, 1 or 2 for the dsv41 sources.
     compress_ratio: int = 4
     rows_per_request: int = 1
+    # Optional [num_rows] int32 request/slot grouping tag for 1D ragged paged MQA
+    # logits (Adapted from DeepInfer v4_modules/index_attn.py@a679bb8).
+    query_indices: Optional[torch.Tensor] = None
     # A list when the dynamic-budget forward is row-chunked: one schedule per chunk.
     deep_gemm_metadata: Any = field(init=False, repr=False)
     topk_metadata: torch.Tensor = field(init=False, repr=False)
@@ -212,6 +215,7 @@ class PagedIndexerMetadata:
             use_jit_indexer = (
                 not self.force_deep_gemm_metadata
                 and self.rows_per_request == 1
+                and self.query_indices is None
                 and (
                     envs.SGLANG_OPT_USE_JIT_INDEXER_METADATA.get()
                     or self.compressed_seq_lens.numel() > _LARGE_INDEXER_QUERY_THRESHOLD
@@ -258,6 +262,11 @@ class PagedIndexerMetadata:
                         compressed_seq_lens[rows].view(-1, group),
                         self.compressed_page_size,
                         deep_gemm.get_num_sms(),
+                        **(
+                            {"indices": self.query_indices[rows]}
+                            if self.query_indices is not None
+                            else {}
+                        ),
                     )
                     for rows in iter_row_chunks(
                         num_rows=num_rows, rows_per_chunk=self.rows_per_chunk
@@ -268,6 +277,11 @@ class PagedIndexerMetadata:
                     compressed_seq_lens.view(-1, group),
                     self.compressed_page_size,
                     deep_gemm.get_num_sms(),
+                    **(
+                        {"indices": self.query_indices}
+                        if self.query_indices is not None
+                        else {}
+                    ),
                 )
 
             assert isinstance(self.deep_gemm_metadata, (torch.Tensor, list))
@@ -357,6 +371,13 @@ class PagedIndexerMetadata:
             copy_fields = ["page_table", "compressed_seq_lens", "deep_gemm_metadata"]
             assign_fields = ["nonpaged_plan"]
         copy_fields += ["topk_metadata"]
+        if self.query_indices is not None and other.query_indices is not None:
+            copy_fields += ["query_indices"]
+        else:
+            assert (self.query_indices is None) == (other.query_indices is None), (
+                "query_indices presence mismatch between capture and replay"
+            )
+            assign_fields += ["query_indices"]
         assign_fields += [
             "rows_per_chunk",
             "mqa_logits_budget_bytes",

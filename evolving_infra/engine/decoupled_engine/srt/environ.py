@@ -1707,6 +1707,13 @@ class Envs:
     # (scheduler_components/finish_release_queue.py). Needs the deferred
     # write submit (6h). 0: off.
     SGLANG_FINISH_RELEASE_TOKENS_PER_PASS = EnvInt(0)
+    # Opt-in (> 0, default 0 = off): cap finished requests released per post-launch
+    # flush in FinishReleaseQueue so a backlog or simultaneous overdue burst never
+    # dumps 10+ requests synchronously (10-34 ms stall across 24 lockstep DP ranks).
+    # Above the backlog bound, caps at max(2, max_per_pass) instead of infinity; on
+    # overdue_only flushes (rank behind GPU), caps at 1 request; honors remaining
+    # PostLaunchBudget deadline between consecutive releases. Keeps Shared L2 100% ON.
+    SGLANG_OPT_FINISH_RELEASE_MAX_PER_PASS = EnvInt(0)
     # Opt-in: defer symmetric P-leg RELEASED export KV releases
     # (_symmetric_free_exported) through FinishReleaseQueue (when
     # SGLANG_FINISH_RELEASE_TOKENS_PER_PASS > 0 and DeferredWriteSubmit is
@@ -3228,6 +3235,37 @@ class Envs:
     # DP-gathered global_num_reqs (zero extra DP collective, zero 2-step host confidence lag)
     # and schedules per-request verify lengths on GPU from current-step fresh confidence.
     SGLANG_OPT_DSV41_RP_TOPT_SPEC = EnvStr("")
+    # DSpark online confidence-adaptive variable-length verification (adapted from
+    # DeepInfer csrc/engine/mtp_varlen.hpp@a679bb8). Default off; requires
+    # SGLANG_RAGGED_VERIFY_MODE=compact. Uses startup-profiled verify CUDA graph
+    # latency curve + zero-sync online slope/sampler estimators + N-2 lagged
+    # ConfidenceRelay to pick best total_q = argmax(expected_accepted / step_ms)
+    # on CPU, then assigns per-request verify lengths on GPU from fresh confidence.
+    SGLANG_OPT_DSV41_MTP_VARLEN_ONLINE = EnvBool(False)
+    # Token interval for fine-grained verify CUDA graph buckets when
+    # SGLANG_OPT_DSV41_MTP_VARLEN_ONLINE=1 (0 = default 16 up to 768, 32 above).
+    SGLANG_OPT_DSV41_MTP_VARLEN_BUCKET_INTERVAL = EnvInt(0)
+    # Optional minimum verify-token ratio floor [0.0, 1.0] for online MTP_VARLEN
+    # (default 0.0 = unconstrained DeepInfer argmax).
+    SGLANG_OPT_DSV41_MTP_VARLEN_MIN_VERIFY_RATIO = EnvFloat(0.0)
+    # Pass compiled_dims="nk" to deep_gemm.fp8_fp4_gemm_nt in gemm_nt_mxfp8_f8f8bf16
+    # (adapted from DeepInfer deepinfer/model_executor/layers/linear.py@a679bb8).
+    # Static N,K enables 2-CTA / multicast MMA tactics (bit-exact). Default off.
+    SGLANG_OPT_DEEPGEMM_COMPILED_DIMS_NK = EnvBool(False)
+    # Extend DeepGEMM MXFP8 routing to all decode/verify row counts M <= 3072
+    # (including fine 8/16-token ragged verify buckets, M=480, and DSpark draft
+    # dense projections where DeepGEMM beats FlashInfer on Blackwell). Default off.
+    SGLANG_OPT_DSV41_DECODE_ALL_M_DEEPGEMM = EnvBool(False)
+    # Use single-pass deep_gemm.tf32_hc_prenorm_gemm on the 4 non-fused mHC
+    # fallback seams (Layer 0, Engram layers, Draft Stage 0), matching mega_mhc
+    # and DeepInfer v4_modules/mhc_ops.py@a679bb8 instead of 2-pass compensated
+    # TF32 high+low split. Default off.
+    SGLANG_OPT_DSV41_MHC_SINGLE_PASS_TF32 = EnvBool(False)
+    # Use 1D ragged query indices in deep_gemm.fp8_fp4_paged_mqa_logits (adapted
+    # from DeepInfer v4_modules/index_attn.py@a679bb8) so ragged/MTP_VARLEN
+    # verify batches keep full per-request query grouping instead of falling back
+    # to rows_per_request=1. Default off.
+    SGLANG_OPT_DSV41_INDEXER_RAGGED_1D = EnvBool(False)
     # DSpark target verify on CUDA: keep target verify next_token_logits in BF16 in the
     # shared graph logits buffer (written directly by lm_head torch.mm out=buffer),
     # eliminating the BF16->FP32 cast copy and halving HBM reads in top-k / rejection / argmax.

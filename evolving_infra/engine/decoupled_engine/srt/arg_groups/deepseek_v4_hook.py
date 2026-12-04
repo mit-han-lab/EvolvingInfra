@@ -439,6 +439,7 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
     if cfg.disaggregation_mode != "null" and cfg.speculative_algorithm is not None:
         from decoupled_engine.srt.speculative.ragged_verify import (
             RaggedVerifyMode,
+            online_mtp_varlen_enabled,
             read_ragged_verify_mode,
             rp_topt_zero_lag_enabled,
         )
@@ -451,7 +452,7 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
         )
         supported_ragged_decode = (
             cfg.disaggregation_mode in ("decode", "symmetric")
-            and rp_topt_zero_lag_enabled()
+            and (rp_topt_zero_lag_enabled() or online_mtp_varlen_enabled())
         )
         if (
             (

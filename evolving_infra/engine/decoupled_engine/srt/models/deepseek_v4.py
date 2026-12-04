@@ -1085,6 +1085,12 @@ _WQ_B_DEEPGEMM_ROWS = {
 def wq_b_deepgemm_rows(rows: int, width: int) -> bool:
     """Whether wq_b's GEMM with this many rows and output columns runs on DeepGEMM
     (SGLANG_OPT_DSV41_WQ_B_DEEPGEMM)."""
+    if (
+        envs.SGLANG_OPT_DSV41_DECODE_ALL_M_DEEPGEMM.get()
+        and width in (16384, 32768, 36864)
+        and 64 <= rows <= 3072
+    ):
+        return True
     allowed = _WQ_B_DEEPGEMM_ROWS.get(width)
     if allowed is None:
         return False

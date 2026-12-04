@@ -429,10 +429,22 @@ class DeferredWriteSubmit:
         """This flush's share of the finished requests' releases. The writes
         their checkpoints queue stay held for the next flush."""
         held, cc.defer_start_writing = cc.defer_start_writing, True
+        may_continue = (
+            (lambda: self.budget.allows("release", again=True))
+            if self.budget is not None
+            else None
+        )
         try:
             t0 = self._clock()
             with phase("finish.release"):
-                released = self.finish_releases.release(limit, overdue_only=overdue_only)
+                if getattr(self.finish_releases, "max_per_pass", 0) > 0:
+                    released = self.finish_releases.release(
+                        limit, overdue_only=overdue_only, may_continue=may_continue
+                    )
+                else:
+                    released = self.finish_releases.release(
+                        limit, overdue_only=overdue_only
+                    )
             if released:
                 self._ran("release", self._clock() - t0)
             STATS[(self.loop, "finish_releases")] += released

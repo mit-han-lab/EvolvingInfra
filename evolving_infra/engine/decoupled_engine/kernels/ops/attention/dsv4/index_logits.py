@@ -5,7 +5,7 @@ memory budget), the paged pool, or the published blocks of a sparse table."""
 from __future__ import annotations
 
 import functools
-from typing import Iterator, Tuple
+from typing import Iterator, Optional, Tuple
 
 import torch
 
@@ -124,13 +124,23 @@ def deep_gemm_fp4_paged_mqa_logits(
     page_table: torch.Tensor,
     deep_gemm_metadata,
     max_seq_len: int,
+    *,
+    indices: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """DeepGEMM paged fp4 logits; no hadamard, the reference does not apply one."""
+    """DeepGEMM paged fp4 logits; no hadamard, the reference does not apply one.
+
+    When ``indices`` (1D int32 request/slot grouping IDs) is provided, passes
+    it to ``fp8_fp4_paged_mqa_logits`` for grouped 1D ragged verify scoring
+    (Adapted from DeepInfer v4_modules/index_attn.py@a679bb8).
+    """
     from deep_gemm import fp8_fp4_paged_mqa_logits
 
     sl = seq_lens.to(torch.int32)
     if sl.dim() == 1:
         sl = sl.unsqueeze(-1)
+    kwargs = {"logits_dtype": index_logits_dtype()}
+    if indices is not None:
+        kwargs["indices"] = indices
     return fp8_fp4_paged_mqa_logits(
         q_fp4,
         k_cache,
@@ -140,7 +150,7 @@ def deep_gemm_fp4_paged_mqa_logits(
         deep_gemm_metadata,
         max_seq_len,
         False,
-        logits_dtype=index_logits_dtype(),
+        **kwargs,
     )
 
 

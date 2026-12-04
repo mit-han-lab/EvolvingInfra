@@ -777,12 +777,13 @@ def _handle_dspark(server_args: ServerArgs) -> None:
         ):
             from decoupled_engine.srt.speculative.ragged_verify import (
                 RaggedVerifyMode,
+                online_mtp_varlen_enabled,
                 read_ragged_verify_mode,
                 rp_topt_zero_lag_enabled,
             )
 
             allow_rp_topt_dp_megamoe = (
-                rp_topt_zero_lag_enabled()
+                (rp_topt_zero_lag_enabled() or online_mtp_varlen_enabled())
                 and cfg.moe_a2a_backend == "megamoe"
                 and not envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get()
             )

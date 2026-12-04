@@ -93,6 +93,9 @@ from decoupled_engine.srt.speculative.dspark_components.dspark_verify import (
     target_uses_fused_argmax,
     verify_logits_adjustments_are_noop,
 )
+from decoupled_engine.srt.speculative.dspark_components.online_mtp_varlen import (
+    OnlineRuntimeProbe,
+)
 from decoupled_engine.srt.speculative.spec_sampling_mask import (
     SpeculativeSamplingMaskCapture,
 )
@@ -174,6 +177,7 @@ class DSparkWorkerV2(BaseSpecWorker):
     num_folded_verify_ids_steps = 0
     num_relayed_in_graph_steps = 0
     _verify_inputs_ready = None
+    _online_runtime_probe = None
 
     def weight_update_runners(self) -> list[tuple[str, "ModelRunner"]]:
         return [("draft", self.draft_model_runner)] if self._hosts_draft else []
@@ -416,13 +420,20 @@ class DSparkWorkerV2(BaseSpecWorker):
             and target_is_dsv41
             and (
                 self._verify_planner.mode_value == "static"
-                or self._verify_planner.rp_topt_enabled
+                or self._verify_planner.dynamic_ragged_enabled
             )
             and self._draft_is_moe
             and get_parallel().attn_dp_enabled
             and get_parallel().attn_tp_size == 1
             and get_parallel().pp_size == 1
             and is_cuda()
+        )
+        self._online_runtime_probe = (
+            OnlineRuntimeProbe(self._verify_planner.online_mtp_planner)
+            if self._verify_planner.online_mtp_enabled
+            and self._verify_planner.online_mtp_planner is not None
+            and is_cuda()
+            else None
         )
         # ROCm (V4.1 target only): inside a HIP graph the accept-site TP broadcasts
         # need the group's pynccl communicator
@@ -663,7 +674,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
             if commit is not None:
                 commit.disarm()
-        if self._verify_planner.rp_topt_enabled and is_cuda():
+        if self._verify_planner.dynamic_ragged_enabled and is_cuda():
             self._prewarm_rp_topt_triton_kernels()
 
     def _prewarm_rp_topt_triton_kernels(self) -> None:
@@ -1044,7 +1055,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         if (
             batch.global_num_tokens is None
             or not self._verify_planner.is_compact_mode
-            or self._verify_planner.rp_topt_enabled
+            or self._verify_planner.dynamic_ragged_enabled
         ):
             return None
         global_bs = max(batch.global_num_tokens)
@@ -1172,6 +1183,9 @@ class DSparkWorkerV2(BaseSpecWorker):
         prefix_lens = batch.seq_lens
 
         self._observers.begin_step()
+        probe = self._online_runtime_probe
+        if probe is not None:
+            probe.drain_completed()
 
         target_model = self.target_worker.model_runner.model
         anchor_ids = (
@@ -1219,6 +1233,11 @@ class DSparkWorkerV2(BaseSpecWorker):
             self._begin_simulated_step_ahead(
                 bs=bs, simulate_bonus_sampling_info=simulate_bonus_sampling_info
             )
+        draft_start_evt = draft_end_evt = None
+        if probe is not None:
+            draft_start_evt = probe.make_event()
+            draft_end_evt = probe.make_event()
+            draft_start_evt.record()
         with self._draft_context(), self._observers.segment(InfoSegment.DRAFT):
             proposal = self._proposer.propose(
                 batch=batch,
@@ -1230,6 +1249,8 @@ class DSparkWorkerV2(BaseSpecWorker):
                 sampling_info=sampling_info,
                 anchor_prepared=anchor_ids is not None,
             )
+        if draft_end_evt is not None:
+            draft_end_evt.record()
         if self._verify_inputs_ready is not None:
             self._stage_target_verify_metadata(
                 batch=batch,
@@ -1334,6 +1355,11 @@ class DSparkWorkerV2(BaseSpecWorker):
                     ),
                 )
         prepare_mamba_track_for_verify(batch)
+        verify_start_evt = verify_end_evt = None
+        if probe is not None and run_compact and layout is not None:
+            verify_start_evt = probe.make_event()
+            verify_end_evt = probe.make_event()
+            verify_start_evt.record()
         with self._observers.segment(InfoSegment.TARGET_VERIFY):
             if run_compact:
                 target_verify, hidden_strided = self._verify_executor.run_compact(
@@ -1362,8 +1388,15 @@ class DSparkWorkerV2(BaseSpecWorker):
                     sampling_info=sampling_info,
                 )
                 hidden_strided = None
+        if verify_end_evt is not None:
+            verify_end_evt.record()
         logits_output = target_verify.logits_output
         can_run_cuda_graph = target_verify.can_run_cuda_graph
+        accept_start_evt = accept_end_evt = None
+        if probe is not None and verify_end_evt is not None and can_run_cuda_graph:
+            accept_start_evt = probe.make_event()
+            accept_end_evt = probe.make_event()
+            accept_start_evt.record()
         if batch.has_grammar:
             # run_compact scatters its rows back to (bs * chain_len), so the mask
             # lines up with the logits on both verify paths.
@@ -1418,7 +1451,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                         replayed_graph_bs=replayed_graph_bs,
                         draft_cache_loc=draft_cache_loc,
                     )
-            elif self._verify_planner.rp_topt_enabled and layout is not None:
+            elif self._verify_planner.dynamic_ragged_enabled and layout is not None:
                 capture_bs = (
                     getattr(target_runner, "capture_bs", None)
                     if target_runner is not None
@@ -1547,6 +1580,18 @@ class DSparkWorkerV2(BaseSpecWorker):
         finally:
             if overlap_started:
                 self._overlap_commit_kv.discard()
+        if accept_end_evt is not None and probe is not None and layout is not None:
+            accept_end_evt.record()
+            probe.record_step(
+                num_seqs=bs,
+                graph_size=layout.graph_num_tokens,
+                draft_start=draft_start_evt,
+                draft_end=draft_end_evt,
+                verify_start=verify_start_evt,
+                verify_end=verify_end_evt,
+                accept_start=accept_start_evt,
+                accept_end=accept_end_evt,
+            )
         logits_output.hidden_states = None
 
         self._observers.observe_verify_step(
@@ -1610,7 +1655,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             or not proposal_folded
             or (
                 self._verify_planner.mode_value != "static"
-                and not self._verify_planner.rp_topt_enabled
+                and not self._verify_planner.dynamic_ragged_enabled
             )
             or sampling_info is None
             or sampling_info.is_any_greedy

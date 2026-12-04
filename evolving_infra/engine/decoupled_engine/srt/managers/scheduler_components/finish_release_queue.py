@@ -52,12 +52,15 @@ class FinishReleaseQueue:
         allocator: Any,
         tokens_per_pass: int,
         release: Callable[..., None] = release_kv_cache,
+        max_per_pass: int = 0,
     ):
         self.tree_cache = tree_cache
         self.allocator = allocator
         self.tokens_per_pass = tokens_per_pass
         self.backlog_tokens = BACKLOG_PASSES * tokens_per_pass
         self._release = release
+        # SGLANG_OPT_FINISH_RELEASE_MAX_PER_PASS (0 = legacy unbounded over-backlog drain).
+        self.max_per_pass = max(0, int(max_per_pass))
         # Set by the loop whose flush releases (DeferredWriteSubmit.for_loop); until then defer() refuses.
         self.enabled = False
         # (request, checkpoint, prompt tokens, release() calls when it was queued)
@@ -84,7 +87,12 @@ class FinishReleaseQueue:
 
         if get_memory().enable_kv_session_retention:
             return None
-        return cls(tree, scheduler.token_to_kv_pool_allocator, tokens)
+        return cls(
+            tree,
+            scheduler.token_to_kv_pool_allocator,
+            tokens,
+            max_per_pass=envs.SGLANG_OPT_FINISH_RELEASE_MAX_PER_PASS.get(),
+        )
 
     def __len__(self) -> int:
         return len(self._queue)
@@ -99,12 +107,19 @@ class FinishReleaseQueue:
         self.pending_tokens += tokens
         return True
 
-    def release(self, limit: Optional[int] = None, *, overdue_only: bool = False) -> int:
+    def release(
+        self,
+        limit: Optional[int] = None,
+        *,
+        overdue_only: bool = False,
+        may_continue: Optional[Callable[[], bool]] = None,
+    ) -> int:
         """Release the oldest queued requests: the budget in prompt tokens (at least one request), or all of them
-        when the backlog is above its bound. ``limit``: only the first ``limit`` are eligible (a flush after an
-        early result releases what was queued before its launch, as on a rank that processes that result after
-        it). ``overdue_only`` (a flush without slack): only the requests passed over by ``max_hold`` such calls
-        already, unless the backlog is above its bound. Returns how many were released."""
+        when the backlog is above its bound (bounded when ``max_per_pass > 0``). ``limit``: only the first
+        ``limit`` are eligible (a flush after an early result releases what was queued before its launch, as on a
+        rank that processes that result after it). ``overdue_only`` (a flush without slack): only the requests
+        passed over by ``max_hold`` such calls already, unless the backlog is above its bound. ``may_continue``:
+        optional budget/slack probe checked before releasing a 2nd+ request. Returns how many were released."""
         self.flushes += 1
         queue = self._queue
         eligible = len(queue) if limit is None else min(limit, len(queue))
@@ -116,13 +131,35 @@ class FinishReleaseQueue:
             eligible = overdue
         if eligible == 0:
             return 0
-        budget = math.inf if over_backlog else self.tokens_per_pass
+        if self.max_per_pass > 0:
+            if over_backlog:
+                # Drain backlog smoothly (at most max(2, max_per_pass) reqs/pass)
+                # instead of dumping 10+ reqs synchronously and stalling 24 ranks.
+                eligible = min(eligible, max(2, self.max_per_pass))
+                budget = math.inf
+            elif overdue_only:
+                # Rank is already behind GPU: release at most 1 overdue req/pass.
+                eligible = min(eligible, 1)
+                budget = self.tokens_per_pass
+            else:
+                eligible = min(eligible, self.max_per_pass)
+                budget = self.tokens_per_pass
+        else:
+            budget = math.inf if over_backlog else self.tokens_per_pass
         released = spent = 0
         self.allocator.free_group_begin()
         try:
             while released < eligible:
                 req, checkpoint, tokens, _ = queue[0]
                 if released and spent + tokens > budget:
+                    break
+                if (
+                    released
+                    and self.max_per_pass > 0
+                    and not over_backlog
+                    and may_continue is not None
+                    and not may_continue()
+                ):
                     break
                 queue.popleft()
                 self.pending_tokens -= tokens

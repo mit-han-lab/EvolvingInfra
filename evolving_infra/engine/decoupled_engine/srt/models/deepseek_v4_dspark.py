@@ -373,6 +373,19 @@ class DSparkAttention(MqaAttentionBase):
                 weight_scale=self._fused_wqkv_scale_swizzled,
                 input_scale=x_quant[1],
             )
+        if (
+            envs.SGLANG_OPT_DSV41_DECODE_ALL_M_DEEPGEMM.get()
+            and self._fused_wqkv_scale_deepgemm is not None
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.is_contiguous()
+            and 64 <= hidden_states.shape[0] <= 3072
+        ):
+            return deepgemm_w8a8_mxfp8_linear_with_fallback(
+                hidden_states,
+                self._fused_wqkv_weight,
+                self._fused_wqkv_scale_deepgemm,
+                input_scale=None,
+            )
         return self.wq_a.quant_method.w8a8_mxfp8_linear(
             input=hidden_states,
             weight=self._fused_wqkv_weight,

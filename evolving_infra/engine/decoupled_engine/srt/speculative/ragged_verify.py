@@ -107,6 +107,14 @@ def rp_topt_zero_lag_enabled() -> bool:
     )
 
 
+def online_mtp_varlen_enabled() -> bool:
+    return (
+        bool(envs.SGLANG_OPT_DSV41_MTP_VARLEN_ONLINE.get())
+        and read_ragged_verify_mode() is RaggedVerifyMode.COMPACT
+        and not rp_topt_zero_lag_enabled()
+    )
+
+
 def round_up_grid(total: int, grid: Sequence[int]) -> int:
     if not grid:
         raise ValueError("round_up_grid requires a non-empty grid")
