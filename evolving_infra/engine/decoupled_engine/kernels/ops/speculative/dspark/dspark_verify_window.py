@@ -46,6 +46,7 @@ class BuildRaggedVerifyWindow:
         device: str,
         verify_num_draft_tokens: int,
         model_runner,
+        verify_cache_loc_2d: torch.Tensor | None = None,
     ) -> RaggedVerifyWindow:
         return build_ragged_verify_window(
             batch=batch,
@@ -56,6 +57,7 @@ class BuildRaggedVerifyWindow:
             device=device,
             verify_num_draft_tokens=verify_num_draft_tokens,
             model_runner=model_runner,
+            verify_cache_loc_2d=verify_cache_loc_2d,
         )
 
     @classmethod
@@ -70,6 +72,7 @@ class BuildRaggedVerifyWindow:
         device: str,
         verify_num_draft_tokens: int,
         model_runner,
+        verify_cache_loc_2d: torch.Tensor | None = None,
     ) -> RaggedVerifyWindow:
         return build_ragged_verify_window_triton(
             batch=batch,
@@ -80,6 +83,7 @@ class BuildRaggedVerifyWindow:
             device=device,
             verify_num_draft_tokens=verify_num_draft_tokens,
             model_runner=model_runner,
+            verify_cache_loc_2d=verify_cache_loc_2d,
         )
 
 
@@ -93,6 +97,7 @@ def build_ragged_verify_window(
     device: str,
     verify_num_draft_tokens: int,
     model_runner,
+    verify_cache_loc_2d: torch.Tensor | None = None,
 ) -> RaggedVerifyWindow:
     prefix_lens = batch.seq_lens
     verify_lens = layout.verify_lens.to(device=device, dtype=torch.int32)
@@ -107,21 +112,30 @@ def build_ragged_verify_window(
         prefix_lens.to(torch.int64)[safe_req] + within,
         torch.zeros_like(within),
     )
-    real_cache_loc = assign_extend_cache_locs_func(
-        req_pool_indices=batch.req_pool_indices,
-        req_to_token=model_runner.req_to_token_pool.req_to_token,
-        start_offset=prefix_lens,
-        end_offset=prefix_lens + verify_lens.to(prefix_lens.dtype),
-        batch_size=bs,
-        draft_token_num=verify_num_draft_tokens,
-        device=device,
-    )
-    verify_cache_loc = torch.nn.functional.pad(
-        real_cache_loc, (0, padded_total - real_cache_loc.shape[0])
-    )
-    verify_cache_loc = torch.where(
-        valid, verify_cache_loc, torch.zeros_like(verify_cache_loc)
-    )
+    if (
+        verify_cache_loc_2d is not None
+        and verify_cache_loc_2d.shape[0] >= bs
+        and verify_cache_loc_2d.shape[1] >= verify_num_draft_tokens
+    ):
+        safe_col = within.clamp(max=verify_num_draft_tokens - 1)
+        gathered = verify_cache_loc_2d[safe_req, safe_col]
+        verify_cache_loc = torch.where(valid, gathered, torch.zeros_like(gathered))
+    else:
+        real_cache_loc = assign_extend_cache_locs_func(
+            req_pool_indices=batch.req_pool_indices,
+            req_to_token=model_runner.req_to_token_pool.req_to_token,
+            start_offset=prefix_lens,
+            end_offset=prefix_lens + verify_lens.to(prefix_lens.dtype),
+            batch_size=bs,
+            draft_token_num=verify_num_draft_tokens,
+            device=device,
+        )
+        verify_cache_loc = torch.nn.functional.pad(
+            real_cache_loc, (0, padded_total - real_cache_loc.shape[0])
+        )
+        verify_cache_loc = torch.where(
+            valid, verify_cache_loc, torch.zeros_like(verify_cache_loc)
+        )
 
     verify_ids = compact_verify_ids(
         draft_block_ids=draft_block_ids,
@@ -138,6 +152,77 @@ def build_ragged_verify_window(
             valid, safe_req.to(torch.int64) * verify_num_draft_tokens + within, -1
         ),
     )
+
+
+@triton.jit
+def _fused_build_ragged_verify_window_kernel(
+    qo_indptr_ptr,
+    prefix_ptr,
+    cache_2d_ptr,
+    draft_block_ids_ptr,
+    draft_tokens_ptr,
+    pos_out_ptr,
+    cache_out_ptr,
+    ids_out_ptr,
+    widx_out_ptr,
+    bs,
+    verify_num_draft_tokens,
+    cache_row_stride,
+    draft_block_stride,
+    draft_tok_stride,
+    n,
+    BLOCK: tl.constexpr,
+    NBITS: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    row = offs.to(tl.int64)
+    real_total = tl.load(qo_indptr_ptr + bs).to(tl.int64)
+    lo = tl.zeros([BLOCK], dtype=tl.int32)
+    hi = tl.full([BLOCK], bs, dtype=tl.int32)
+    for _ in range(NBITS):
+        mid = (lo + hi) // 2
+        active = lo < hi
+        val = tl.load(qo_indptr_ptr + 1 + tl.minimum(mid, bs - 1), mask=mask, other=0).to(tl.int64)
+        go_right = val <= row
+        lo = tl.where(active & go_right, mid + 1, lo)
+        hi = tl.where(active & (~go_right), mid, hi)
+    req = lo
+    valid = row < real_total
+    safe_req = tl.minimum(req, bs - 1).to(tl.int64)
+    start = tl.load(qo_indptr_ptr + safe_req, mask=mask, other=0).to(tl.int64)
+    within = tl.where(valid, row - start, 0)
+
+    prefix = tl.load(prefix_ptr + safe_req, mask=mask & valid, other=0).to(tl.int64)
+    pos = tl.where(valid, prefix + within, 0)
+
+    safe_col = tl.minimum(within, verify_num_draft_tokens - 1)
+    cl = tl.load(
+        cache_2d_ptr + safe_req * cache_row_stride + safe_col,
+        mask=mask & valid,
+        other=0,
+    )
+    cl = tl.where(valid, cl, 0)
+
+    anchor = tl.load(
+        draft_block_ids_ptr + safe_req * draft_block_stride,
+        mask=mask & valid,
+        other=0,
+    ).to(tl.int64)
+    wcol = tl.minimum(tl.maximum(within - 1, 0), verify_num_draft_tokens - 2)
+    draft = tl.load(
+        draft_tokens_ptr + safe_req * draft_tok_stride + wcol,
+        mask=mask & valid,
+        other=0,
+    ).to(tl.int64)
+    vid = tl.where(valid, tl.where(within == 0, anchor, draft), 0)
+    widx = tl.where(valid, safe_req * verify_num_draft_tokens + within, -1)
+
+    tl.store(pos_out_ptr + offs, pos, mask=mask)
+    tl.store(cache_out_ptr + offs, cl, mask=mask)
+    tl.store(ids_out_ptr + offs, vid, mask=mask)
+    tl.store(widx_out_ptr + offs, widx, mask=mask)
 
 
 @triton.jit
@@ -179,11 +264,58 @@ def build_ragged_verify_window_triton(
     device: str,
     verify_num_draft_tokens: int,
     model_runner,
+    verify_cache_loc_2d: torch.Tensor | None = None,
 ) -> RaggedVerifyWindow:
     prefix_lens = batch.seq_lens
-    verify_lens = layout.verify_lens.to(device=device, dtype=torch.int32)
     padded_total = layout.graph_num_tokens
+    if (
+        verify_cache_loc_2d is not None
+        and verify_cache_loc_2d.is_cuda
+        and layout.qo_indptr_device is not None
+        and layout.qo_indptr_device.is_cuda
+        and layout.qo_indptr_device.shape[0] >= bs + 1
+        and verify_cache_loc_2d.shape[0] >= bs
+        and verify_cache_loc_2d.shape[1] >= verify_num_draft_tokens
+        and bs <= 1 << (_SEARCH_NBITS - 1)
+    ):
+        qo_indptr = layout.qo_indptr_device.contiguous()
+        prefix_i64 = prefix_lens.to(device=device, dtype=torch.int64).contiguous()
+        cache_2d = verify_cache_loc_2d.contiguous()
+        db_ids = draft_block_ids.to(device=device, dtype=torch.int64).contiguous()
+        d_toks = draft_tokens.to(device=device, dtype=torch.int64).contiguous()
+        positions = torch.empty(padded_total, dtype=torch.int64, device=device)
+        verify_cache_loc = torch.empty(padded_total, dtype=cache_2d.dtype, device=device)
+        verify_ids = torch.empty(padded_total, dtype=torch.int64, device=device)
+        window_index = torch.empty(padded_total, dtype=torch.int64, device=device)
+        BLOCK = 256
+        grid = (triton.cdiv(padded_total, BLOCK),)
+        _fused_build_ragged_verify_window_kernel[grid](
+            qo_indptr,
+            prefix_i64,
+            cache_2d,
+            db_ids,
+            d_toks,
+            positions,
+            verify_cache_loc,
+            verify_ids,
+            window_index,
+            bs,
+            verify_num_draft_tokens,
+            cache_2d.stride(0),
+            db_ids.stride(0),
+            d_toks.stride(0),
+            padded_total,
+            BLOCK=BLOCK,
+            NBITS=_SEARCH_NBITS,
+        )
+        return RaggedVerifyWindow(
+            positions=positions,
+            verify_cache_loc=verify_cache_loc,
+            verify_ids=verify_ids,
+            window_index=window_index,
+        )
 
+    verify_lens = layout.verify_lens.to(device=device, dtype=torch.int32)
     req_id, within, valid = compact_row_index_triton(
         verify_lens=verify_lens, padded_total=padded_total, device=device
     )

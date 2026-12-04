@@ -1123,6 +1123,21 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 self._staged_uniform_tiers.add(graph_size_key)
                 return
             self._staged_uniform_tiers.discard(graph_size_key)
+            if envs.SGLANG_OPT_DSV41_MTP_VARLEN_GLUE_ALL_TIERS.get() and live.cap is None:
+                from decoupled_engine.kernels.ops.speculative.ragged_verify_kernels import (
+                    stage_ragged_layout_into,
+                )
+
+                stage_ragged_layout_into(
+                    verify_lens=live.verify_lens,
+                    bs=live.bs,
+                    padded_bs=cap_layout.bs,
+                    graph_num_tokens=graph_size_key,
+                    out_verify_lens=cap_layout.verify_lens,
+                    out_qo_indptr=cap_layout.qo_indptr_device,
+                    out_extend_start_loc=cap_layout.extend_start_loc,
+                )
+                return
             if (
                 live.bs != cap_layout.bs
                 or live.total_verify_tokens != graph_size_key
@@ -2112,12 +2127,14 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # tensors only) is captured per key; guards keep every python-visible
         # branch inside the backends constant for that key.
         # For zero-lag rp_topt compact verify, only glue small tiers (bs <= 4,
-        # warmed in B=4 warmup); mid/large tiers run eager metadata prep overlapped
-        # behind the 15-26 ms GPU step, avoiding 200-850 ms lazy capture stalls.
+        # warmed in B=4 warmup) unless SGLANG_OPT_DSV41_MTP_VARLEN_GLUE_ALL_TIERS
+        # is explicitly enabled (which glues all dynamic ragged tiers once per
+        # tier to eliminate ~5 ms/step eager Python metadata prep).
         rp_topt_large_tier = (
             self._target_metadata_glue
             and self.ragged_verify_mode
             and self._dynamic_ragged_verify
+            and not envs.SGLANG_OPT_DSV41_MTP_VARLEN_GLUE_ALL_TIERS.get()
             and num_tokens > 4 * self.captured_req_width
         )
         glue_route = (

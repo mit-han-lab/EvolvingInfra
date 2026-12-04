@@ -256,3 +256,156 @@ def test_online_runtime_probe_deduplicates_aliased_events():
     # Pool must contain exactly 5 unique events (not 6 with duplicated verify_end).
     assert len(probe._pool) == 5
     assert len({id(e) for e in probe._pool}) == 5
+
+
+def test_mtp_varlen_glue_all_tiers_flag_default_off():
+    from decoupled_engine.srt.environ import envs
+
+    assert envs.SGLANG_OPT_DSV41_MTP_VARLEN_GLUE_ALL_TIERS.default is False
+
+
+def test_online_mtp_update_runtime_guards_small_buckets_and_outliers():
+    planner = OnlineMtpVarlenPlanner(gamma=5)
+    planner.set_decode_perf_curve([(6, 6.5), (64, 9.0), (384, 14.0)])
+    # Tiny warmup buckets (graph_size < 64) must not poison forward slope.
+    for _ in range(15):
+        planner.update_runtime(num_seqs=1, graph_size=6, forward_ms=7.1, sampler_ms=0.8)
+    assert planner.current_slope_ms() == 0.0
+    # Extreme EPLB / GC pause outliers must be filtered out.
+    for _ in range(15):
+        planner.update_runtime(num_seqs=64, graph_size=384, forward_ms=850.0, sampler_ms=120.0)
+    assert planner.current_slope_ms() == 0.0
+    assert planner.current_sampler_ms(64) == pytest.approx(0.8, abs=1e-6)
+    # Normal large-bucket observations update slope cleanly.
+    for _ in range(12):
+        planner.update_runtime(num_seqs=64, graph_size=384, forward_ms=15.92, sampler_ms=1.9)
+    assert planner.current_slope_ms() == pytest.approx((15.92 - 14.0) / 384.0, abs=1e-5)
+    assert planner.current_sampler_ms(64) == pytest.approx(1.9, abs=1e-6)
+
+
+def test_stage_ragged_layout_into_matches_reference():
+    from decoupled_engine.kernels.ops.speculative.ragged_verify_kernels import (
+        build_qo_indptr,
+        pad_verify_lens_to_bucket,
+        stage_ragged_layout_into,
+    )
+
+    devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+    for dev in devices:
+        for bs, padded_bs, graph_num_tokens, vls in [
+            (4, 16, 48, [6, 3, 5, 2]),
+            (4, 4, 24, [6, 6, 6, 6]),
+            (5, 8, 28, [6, 5, 4, 3, 2]),
+            (1, 6, 12, [4]),
+        ]:
+            vl = torch.tensor(vls, dtype=torch.int32, device=dev)
+            ref_vl = pad_verify_lens_to_bucket(
+                verify_lens=vl,
+                graph_num_tokens=graph_num_tokens,
+                bs=bs,
+                padded_bs=padded_bs,
+            )
+            ref_ind = build_qo_indptr(verify_lens=ref_vl)
+            out_vl = torch.empty(padded_bs, dtype=torch.int32, device=dev)
+            out_qo = torch.empty(padded_bs + 1, dtype=torch.int32, device=dev)
+            out_start = torch.empty(padded_bs, dtype=torch.int32, device=dev)
+            stage_ragged_layout_into(
+                verify_lens=vl,
+                bs=bs,
+                padded_bs=padded_bs,
+                graph_num_tokens=graph_num_tokens,
+                out_verify_lens=out_vl,
+                out_qo_indptr=out_qo,
+                out_extend_start_loc=out_start,
+            )
+            assert torch.equal(out_vl, ref_vl)
+            assert torch.equal(out_qo, ref_ind.qo_indptr)
+            assert torch.equal(out_start, ref_ind.extend_start_loc)
+
+
+def test_build_ragged_verify_window_fused_cache_2d_matches_legacy():
+    from types import SimpleNamespace
+
+    from decoupled_engine.kernels.ops.speculative.dspark.dspark_verify_window import (
+        BuildRaggedVerifyWindow,
+    )
+    from decoupled_engine.srt.speculative.ragged_verify import RaggedVerifyLayout
+
+    devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+    for dev in devices:
+        bs, stride, graph_num_tokens = 6, 6, 32
+        gamma = stride - 1
+        req_to_token = torch.arange(10 * 64, dtype=torch.int32, device=dev).view(10, 64)
+        req_pool_indices = torch.tensor([7, 2, 9, 0, 4, 5], dtype=torch.int32, device=dev)
+        seq_lens = torch.tensor([10, 20, 5, 31, 12, 8], dtype=torch.int32, device=dev)
+        vls_list = [6, 4, 2, 5, 1, 6]
+        vls = torch.tensor(vls_list, dtype=torch.int32, device=dev)
+        layout = RaggedVerifyLayout.from_verify_lens_device(
+            verify_lens=vls, graph_num_tokens=graph_num_tokens
+        )
+        draft_block_ids = (
+            torch.arange(bs * gamma, dtype=torch.int64, device=dev).view(bs, gamma) + 100
+        )
+        draft_tokens = (
+            torch.arange(bs * gamma, dtype=torch.int64, device=dev).view(bs, gamma) + 500
+        )
+        cache_loc_2d = torch.empty((bs, stride), dtype=torch.int32, device=dev)
+        for r in range(bs):
+            for c in range(stride):
+                cache_loc_2d[r, c] = req_to_token[
+                    int(req_pool_indices[r]), int(seq_lens[r]) + c
+                ]
+        batch = SimpleNamespace(seq_lens=seq_lens, req_pool_indices=req_pool_indices)
+        runner = SimpleNamespace(
+            req_to_token_pool=SimpleNamespace(req_to_token=req_to_token)
+        )
+        fused = BuildRaggedVerifyWindow.execute(
+            batch=batch,
+            layout=layout,
+            draft_block_ids=draft_block_ids,
+            draft_tokens=draft_tokens,
+            bs=bs,
+            device=dev,
+            verify_num_draft_tokens=stride,
+            model_runner=runner,
+            verify_cache_loc_2d=cache_loc_2d,
+        )
+
+        # Analytical ground truth (works on both CPU and CUDA).
+        exp_pos, exp_cl, exp_ids, exp_widx = [], [], [], []
+        for r, vl in enumerate(vls_list):
+            p0 = int(seq_lens[r])
+            for w in range(vl):
+                exp_pos.append(p0 + w)
+                exp_cl.append(int(cache_loc_2d[r, w]))
+                exp_ids.append(
+                    int(draft_block_ids[r, 0]) if w == 0 else int(draft_tokens[r, w - 1])
+                )
+                exp_widx.append(r * stride + w)
+        while len(exp_pos) < graph_num_tokens:
+            exp_pos.append(0)
+            exp_cl.append(0)
+            exp_ids.append(0)
+            exp_widx.append(-1)
+        assert fused.positions.tolist() == exp_pos
+        assert fused.verify_cache_loc.tolist() == exp_cl
+        assert fused.verify_ids.tolist() == exp_ids
+        assert fused.window_index.tolist() == exp_widx
+
+        # On CUDA, also verify bit-exact match against the legacy Triton path.
+        if dev == "cuda":
+            ref = BuildRaggedVerifyWindow.execute(
+                batch=batch,
+                layout=layout,
+                draft_block_ids=draft_block_ids,
+                draft_tokens=draft_tokens,
+                bs=bs,
+                device=dev,
+                verify_num_draft_tokens=stride,
+                model_runner=runner,
+                verify_cache_loc_2d=None,
+            )
+            assert torch.equal(fused.positions, ref.positions)
+            assert torch.equal(fused.verify_cache_loc, ref.verify_cache_loc)
+            assert torch.equal(fused.verify_ids, ref.verify_ids)
+            assert torch.equal(fused.window_index, ref.window_index)

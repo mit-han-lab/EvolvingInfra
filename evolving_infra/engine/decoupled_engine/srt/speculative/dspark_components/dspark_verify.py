@@ -627,6 +627,11 @@ class TargetVerifyExecutor:
                 device=device,
                 verify_num_draft_tokens=stride,
                 model_runner=self.model_runner,
+                verify_cache_loc_2d=(
+                    verify_window.verify_cache_loc_2d
+                    if envs.SGLANG_OPT_DSV41_MTP_VARLEN_GLUE_ALL_TIERS.get()
+                    else None
+                ),
             )
             if self.verify_epilogue is not None:
                 self.verify_epilogue.begin_step(layout.verify_lens, armed=inject_gate)

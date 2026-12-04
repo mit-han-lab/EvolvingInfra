@@ -284,13 +284,19 @@ class OnlineMtpVarlenPlanner:
         if idx >= len(self._curve_sizes):
             idx = len(self._curve_sizes) - 1
         baseline_ms = self._curve_ms[idx]
-        self._forward_time_slope.update(graph_size, (forward_ms - baseline_ms) / float(graph_size))
-        est = self._sampler_time_by_num_seqs.get(num_seqs)
-        if est is None:
-            est = SamplerRuntimeEstimator()
-            self._sampler_time_by_num_seqs[num_seqs] = est
-        est.update(sampler_ms)
-        self._sampler_time_fallback.update(sampler_ms)
+        # Skip tiny-bucket jitter (dividing 0.2ms jitter by graph_size=6 creates
+        # bogus 0.033ms/tok slopes) and extreme EPLB/GC pause outliers.
+        if graph_size >= 64 and forward_ms <= 2.5 * baseline_ms + 15.0:
+            self._forward_time_slope.update(
+                graph_size, (forward_ms - baseline_ms) / float(graph_size)
+            )
+        if 0.0 <= sampler_ms <= 15.0:
+            est = self._sampler_time_by_num_seqs.get(num_seqs)
+            if est is None:
+                est = SamplerRuntimeEstimator()
+                self._sampler_time_by_num_seqs[num_seqs] = est
+            est.update(sampler_ms)
+            self._sampler_time_fallback.update(sampler_ms)
         self.runtime_updates += 1
 
     def current_slope_ms(self) -> float:

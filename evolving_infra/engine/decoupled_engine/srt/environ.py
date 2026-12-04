@@ -3248,6 +3248,11 @@ class Envs:
     # Optional minimum verify-token ratio floor [0.0, 1.0] for online MTP_VARLEN
     # (default 0.0 = unconstrained DeepInfer argmax).
     SGLANG_OPT_DSV41_MTP_VARLEN_MIN_VERIFY_RATIO = EnvFloat(0.0)
+    # Opt-in: allow TARGET_VERIFY_METADATA_GLUE CUDA graph capture/replay across
+    # all dynamic ragged verify token tiers (removing the bs<=4 tier cap) and use
+    # fused single-launch ragged layout staging + verify-window construction.
+    # Eliminates ~5 ms/step eager Python metadata prep on mid/large ragged tiers.
+    SGLANG_OPT_DSV41_MTP_VARLEN_GLUE_ALL_TIERS = EnvBool(False)
     # Finer static speculative decode CUDA graph batch-size spacing above bs=64
     # (0 = legacy default step 8 for 72..256; 2 or 4 = finer step across 64..160
     # to eliminate 48-token verify padding jumps at high decode batch sizes while
