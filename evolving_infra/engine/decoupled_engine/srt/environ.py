@@ -3253,6 +3253,21 @@ class Envs:
     # fused single-launch ragged layout staging + verify-window construction.
     # Eliminates ~5 ms/step eager Python metadata prep on mid/large ragged tiers.
     SGLANG_OPT_DSV41_MTP_VARLEN_GLUE_ALL_TIERS = EnvBool(False)
+    # Opt-in: size per-bucket ragged verify capture slots tightly (~ceil(num_tokens / 3.0))
+    # for online MTP_VARLEN instead of padding every bucket >= max_bs to max_bs dummy
+    # requests (which inflates attention/indexer/mamba metadata work 2-3x inside the
+    # verify CUDA graph and distorts startup perf-curve profiling). Default off.
+    SGLANG_OPT_DSV41_MTP_VARLEN_TIGHT_SLOTS = EnvBool(False)
+    # Opt-in: exchange each rank's last online MTP_VARLEN graph_num_tokens asynchronously
+    # via the existing DP sync row (zero extra collective) so non-busiest DP ranks fill
+    # up to min(bs * (gamma + 1), dp_max_graph_tokens) instead of clipping draft tokens
+    # while sitting idle at lockstep MegaMoE barriers. Also guards ForwardRuntimeEstimator
+    # against MegaMoE barrier wait pollution on non-busiest ranks. Default off.
+    SGLANG_OPT_DSV41_MTP_VARLEN_DP_GLOBAL_FILL = EnvBool(False)
+    # Opt-in: apply GB300-profiled bit-exact FP8xFP4 MegaMoE tile overrides for decode
+    # token counts (<=400 -> bm=128/sbm=32, 401..768 -> bm=192/sbm=32; leaves prefill
+    # >768 and explicit DG_MEGA_MOE_TILES untouched). Default off.
+    SGLANG_OPT_DEEPGEMM_MEGA_MOE_DECODE_TILES = EnvBool(False)
     # Finer static speculative decode CUDA graph batch-size spacing above bs=64
     # (0 = legacy default step 8 for 72..256; 2 or 4 = finer step across 64..160
     # to eliminate 48-token verify padding jumps at high decode batch sizes while

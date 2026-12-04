@@ -1272,6 +1272,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             req_pool_indices=batch.req_pool_indices,
         )
 
+        dp_tier_tokens = self._dp_verify_tier_num_tokens(batch)
         layout = self._verify_planner.schedule_layout(
             req_pool_indices=batch.req_pool_indices,
             prefix_lens=prefix_lens,
@@ -1279,7 +1280,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             confidence=confidence,
             budget=verify_token_budget,
             global_num_reqs=global_num_reqs,
-            dp_tier_num_tokens=self._dp_verify_tier_num_tokens(batch),
+            dp_tier_num_tokens=dp_tier_tokens,
         )
         run_compact = self._verify_planner.should_run_compact(layout=layout)
 
@@ -1589,6 +1590,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 verify_end=verify_end_evt,
                 accept_start=accept_start_evt,
                 accept_end=accept_end_evt,
+                dp_max_graph_tokens=int(dp_tier_tokens or 0),
             )
         logits_output.hidden_states = None
 

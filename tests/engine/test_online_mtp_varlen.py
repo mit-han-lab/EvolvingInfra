@@ -409,3 +409,149 @@ def test_build_ragged_verify_window_fused_cache_2d_matches_legacy():
             assert torch.equal(fused.verify_cache_loc, ref.verify_cache_loc)
             assert torch.equal(fused.verify_ids, ref.verify_ids)
             assert torch.equal(fused.window_index, ref.window_index)
+
+
+def test_w3_flags_default_off():
+    from decoupled_engine.srt.environ import envs
+
+    assert envs.SGLANG_OPT_DSV41_MTP_VARLEN_TIGHT_SLOTS.default is False
+    assert envs.SGLANG_OPT_DSV41_MTP_VARLEN_DP_GLOBAL_FILL.default is False
+    assert envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_DECODE_TILES.default is False
+
+
+def test_tight_ragged_capture_slots_monotone_and_bounded():
+    from decoupled_engine.srt.speculative.dspark_components.online_mtp_varlen import (
+        build_online_mtp_varlen_token_buckets,
+        tight_ragged_capture_slots,
+    )
+
+    max_bs = 192
+    req_width = 6
+    buckets = build_online_mtp_varlen_token_buckets(
+        capture_bs=[1, 2, 4, 8, 16, 32, 64, 96, 128, 192],
+        max_bs=max_bs,
+        req_width=req_width,
+        interval=16,
+    )
+    slots = [
+        tight_ragged_capture_slots(t, max_bs=max_bs, req_width=req_width)
+        for t in buckets
+    ]
+    # Strictly monotone non-decreasing, bounded by [1, min(t, max_bs)],
+    # and dramatically smaller than max_bs on mid decode tiers (e.g. 336 -> 112).
+    assert slots == sorted(slots)
+    assert all(1 <= s <= min(t, max_bs) for t, s in zip(buckets, slots))
+    assert slots[-1] == max_bs
+    assert tight_ragged_capture_slots(336, max_bs=256, req_width=6) == 112
+    assert tight_ragged_capture_slots(384, max_bs=256, req_width=6) == 128
+
+
+def test_online_mtp_select_budget_respects_tight_bucket_slots():
+    from decoupled_engine.srt.speculative.dspark_components.online_mtp_varlen import (
+        tight_ragged_capture_slots,
+    )
+
+    buckets = [64, 128, 192, 224, 256, 320, 384, 448, 512]
+    # Steep cost curve that would prefer 128 tokens if slots weren't enforced.
+    curve = [(b, 5.0 + 0.05 * b) for b in buckets]
+    bucket_slots = {b: tight_ragged_capture_slots(b, max_bs=256, req_width=6) for b in buckets}
+    planner = OnlineMtpVarlenPlanner(gamma=5)
+    planner.set_decode_perf_curve(curve)
+
+    # bs=72 with very low survival -> unconstrained wants 128 (43 slots < 72),
+    # tight-slot constraint must pick >= 224 (75 slots >= 72).
+    low_surv = torch.full((72, 5), 0.05, dtype=torch.float32)
+    dec = planner.select_budget(lagged_survival=low_surv, bucket_slots=bucket_slots)
+    assert dec is not None
+    assert dec.graph_num_tokens >= 224
+    assert bucket_slots[dec.graph_num_tokens] >= 72
+
+
+def test_online_mtp_update_runtime_skips_dp_straggler_wait():
+    planner = OnlineMtpVarlenPlanner(gamma=5)
+    planner.set_decode_perf_curve([(64, 9.0), (336, 13.0), (432, 15.5)])
+    # Non-busiest rank (graph=336) waited for peer max=432 (forward_ms=17.5);
+    # must NOT pollute forward slope!
+    for _ in range(15):
+        planner.update_runtime(
+            num_seqs=72,
+            graph_size=336,
+            forward_ms=17.5,
+            sampler_ms=1.8,
+            dp_max_graph_tokens=432,
+        )
+    assert planner.current_slope_ms() == 0.0
+    assert planner.current_sampler_ms(72) == pytest.approx(1.8, abs=1e-6)
+    # Busiest rank (graph=432 == dp_max=432) updates slope cleanly.
+    for _ in range(12):
+        planner.update_runtime(
+            num_seqs=84,
+            graph_size=432,
+            forward_ms=16.58,
+            sampler_ms=2.0,
+            dp_max_graph_tokens=432,
+        )
+    assert planner.current_slope_ms() == pytest.approx((16.58 - 15.5) / 432.0, abs=1e-5)
+
+
+def test_mega_moe_decode_tile_override_and_context(monkeypatch):
+    import os
+
+    from decoupled_engine.srt.layers.moe.mega_moe import (
+        _DECODE_FP8FP4_TILES_MID,
+        _DECODE_FP8FP4_TILES_SMALL,
+        _MEGA_MOE_TILES_ENV,
+        _mega_moe_decode_tile_override,
+        _megamoe_tiles,
+    )
+
+    monkeypatch.delenv(_MEGA_MOE_TILES_ENV, raising=False)
+    monkeypatch.setenv("SGLANG_OPT_DEEPGEMM_MEGA_MOE_DECODE_TILES", "0")
+    assert _mega_moe_decode_tile_override("fp8xfp4", 384) is None
+
+    monkeypatch.setenv("SGLANG_OPT_DEEPGEMM_MEGA_MOE_DECODE_TILES", "1")
+    assert _mega_moe_decode_tile_override("fp8xfp4", 128) == _DECODE_FP8FP4_TILES_SMALL
+    assert _mega_moe_decode_tile_override("fp8xfp4", 400) == _DECODE_FP8FP4_TILES_SMALL
+    assert _mega_moe_decode_tile_override("fp8xfp4", 401) == _DECODE_FP8FP4_TILES_MID
+    assert _mega_moe_decode_tile_override("fp8xfp4", 768) == _DECODE_FP8FP4_TILES_MID
+    assert _mega_moe_decode_tile_override("fp8xfp4", 769) is None
+    assert _mega_moe_decode_tile_override("bf16xbf16", 384) is None
+
+    # User-supplied DG_MEGA_MOE_TILES always wins.
+    monkeypatch.setenv(_MEGA_MOE_TILES_ENV, "2,240,24,128,2")
+    assert _mega_moe_decode_tile_override("fp8xfp4", 384) is None
+    monkeypatch.delenv(_MEGA_MOE_TILES_ENV, raising=False)
+
+    # Context manager sets and cleanly restores env var.
+    assert _MEGA_MOE_TILES_ENV not in os.environ
+    with _megamoe_tiles(_DECODE_FP8FP4_TILES_SMALL):
+        assert os.environ[_MEGA_MOE_TILES_ENV] == _DECODE_FP8FP4_TILES_SMALL
+    assert _MEGA_MOE_TILES_ENV not in os.environ
+
+
+def test_mlp_sync_batch_info_spec_verify_graph_tokens_col():
+    from decoupled_engine.srt.managers.scheduler_components.dp_attn import (
+        MLPSyncBatchInfo,
+    )
+
+    info = MLPSyncBatchInfo(
+        num_dp_ranks=2,
+        tp_size=1,
+        cp_size=1,
+        num_tokens=72,
+        num_tokens_for_logprob=72,
+        can_run_decode_cuda_graph=True,
+        can_run_draft_cuda_graph=True,
+        can_run_prefill_cuda_graph=False,
+        is_extend_in_batch=False,
+        local_can_run_tbo=False,
+        local_forward_mode=2,
+        spec_verify_graph_tokens=384,
+    )
+    local_t = info._get_local_tensor(device="cpu")
+    fallback_t = info._get_fallback_tensor(device="cpu")
+    assert local_t.numel() == fallback_t.numel() == 13
+    assert int(local_t[12]) == 384
+    assert int(fallback_t[12]) == 0
+    info.finalize_local()
+    assert info.global_spec_verify_graph_tokens == [384]

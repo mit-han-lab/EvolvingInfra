@@ -165,6 +165,9 @@ class MLPSyncBatchInfo:
     attention_pairs: int = 0
     # This rank holds work its next prefill admission could schedule.
     prefill_work: bool = True
+    # Last chosen online MTP_VARLEN verify graph_num_tokens for async DP-global fill
+    # (0 when disabled or idle; piggybacked on existing DP sync row with zero extra collective).
+    spec_verify_graph_tokens: int = 0
 
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
@@ -174,6 +177,7 @@ class MLPSyncBatchInfo:
     global_num_tokens: list[int] = None
     global_num_tokens_for_logprob: list[int] = None
     global_attention_pairs: list[int] = None
+    global_spec_verify_graph_tokens: list[int] = None
     tbo_split_seq_index: torch.Tensor = None
     global_forward_mode: int = None
     dp_cooperation_info: Optional[DPCooperationInfo] = None
@@ -193,6 +197,7 @@ class MLPSyncBatchInfo:
                 int(self.is_health_check),
                 self.attention_pairs,
                 int(self.prefill_work),
+                int(self.spec_verify_graph_tokens),
             ],
             device=device,
             dtype=dtype,
@@ -213,6 +218,7 @@ class MLPSyncBatchInfo:
                 0,  # is_health_check
                 0,  # attention_pairs
                 0,  # prefill_work
+                0,  # spec_verify_graph_tokens
             ],
             device=device,
             dtype=dtype,
@@ -224,6 +230,7 @@ class MLPSyncBatchInfo:
         self.global_num_tokens = [self.num_tokens]
         self.global_num_tokens_for_logprob = [self.num_tokens_for_logprob]
         self.global_attention_pairs = [self.attention_pairs]
+        self.global_spec_verify_graph_tokens = [int(self.spec_verify_graph_tokens)]
         self.any_health_check = self.is_health_check
         self.any_prefill_work = self.prefill_work
         if _ENABLE_METRICS_DP_ATTENTION:
@@ -315,6 +322,7 @@ class MLPSyncBatchInfo:
         self.any_health_check = bool(tp0_info_cpu[:, 9].max())
         self.global_attention_pairs = tp0_info_cpu[:, 10].tolist()
         self.any_prefill_work = bool(tp0_info_cpu[:, 11].max())
+        self.global_spec_verify_graph_tokens = tp0_info_cpu[:, 12].tolist()
         self.sync_wait_seconds = time.perf_counter() - sync_start
         if _ENABLE_METRICS_DP_ATTENTION:
             self.dp_cooperation_info = DPCooperationInfo.create(
@@ -371,6 +379,14 @@ def _update_gather_batch(
     batch.dp_prefill_cuda_graph_max_prefix_len = (
         mlp_sync_info.prefill_cuda_graph_max_prefix_len
     )
+    if (
+        not skip_global_metadata
+        and mlp_sync_info.global_spec_verify_graph_tokens is not None
+        and any(t > 0 for t in mlp_sync_info.global_spec_verify_graph_tokens)
+    ):
+        batch.global_spec_verify_tier_num_tokens = (
+            mlp_sync_info.global_spec_verify_graph_tokens
+        )
 
 
 def should_skip_scheduler_all_gather(num_dp_ranks: int) -> bool:
@@ -621,6 +637,11 @@ def sync_ahead_row(
         ),
         attention_pairs=_local_attention_pairs(vote_batch),
         prefill_work=prefill_work,
+        spec_verify_graph_tokens=(
+            int(getattr(model_runner, "last_online_verify_graph_tokens", 0) or 0)
+            if bound > 0
+            else 0
+        ),
     )
     return info._get_local_tensor(device="cpu")
 
@@ -758,6 +779,15 @@ def prepare_mlp_sync_batch_raw(
         # metrics flag cannot make ranks disagree on what the tensor holds.
         attention_pairs=_local_attention_pairs(local_batch),
         prefill_work=prefill_work,
+        spec_verify_graph_tokens=(
+            int(getattr(model_runner, "last_online_verify_graph_tokens", 0) or 0)
+            if (
+                num_tokens > 0
+                and local_batch is not None
+                and local_batch.forward_mode.is_decode()
+            )
+            else 0
+        ),
     )
 
     if num_dp_ranks == 1:

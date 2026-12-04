@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, NamedTuple, Optional
 
@@ -53,6 +54,46 @@ logger = logging.getLogger(__name__)
 
 _MEGA_MOE_SYMM_BUFFER: dict = {}
 _is_hip = is_hip()
+
+# DeepGEMM reads DG_MEGA_MOE_TILES on every get_block_m_for_mega_moe / mega_moe launch.
+# Format: "cluster_size,block_m,store_block_m,block_k,num_epilogue_warpgroups".
+# GB300 bit-exact microbench (fp8xfp4, 3 experts/rank) showed DeepGEMM's default
+# heuristic jumps prematurely to block_m=240 above M~280; keeping block_m=128 (<=400)
+# and block_m=192 (401..768) with store_block_m=32 saves 0.08-0.19 ms/step across 40L
+# while leaving prefill (>768) on DeepGEMM's optimal default.
+_MEGA_MOE_TILES_ENV = "DG_MEGA_MOE_TILES"
+_DECODE_FP8FP4_TILES_SMALL = "2,128,32,128,2"
+_DECODE_FP8FP4_TILES_MID = "2,192,32,128,2"
+
+
+def _mega_moe_decode_tile_override(mma_type: str, num_tokens: int) -> Optional[str]:
+    """Return GB300-tuned FP8xFP4 decode tile override, or None for DeepGEMM default."""
+    if not envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_DECODE_TILES.get():
+        return None
+    if mma_type != "fp8xfp4" or os.environ.get(_MEGA_MOE_TILES_ENV):
+        # User-provided DG_MEGA_MOE_TILES always wins; non-fp8xfp4 keeps default.
+        return None
+    if num_tokens <= 0 or num_tokens > 768:
+        return None
+    if num_tokens <= 400:
+        return _DECODE_FP8FP4_TILES_SMALL
+    return _DECODE_FP8FP4_TILES_MID
+
+
+@contextmanager
+def _megamoe_tiles(tiles: Optional[str]):
+    if tiles is None:
+        yield
+        return
+    prev = os.environ.get(_MEGA_MOE_TILES_ENV)
+    os.environ[_MEGA_MOE_TILES_ENV] = tiles
+    try:
+        yield
+    finally:
+        if prev is None:
+            os.environ.pop(_MEGA_MOE_TILES_ENV, None)
+        else:
+            os.environ[_MEGA_MOE_TILES_ENV] = prev
 
 
 def _use_amd_flydsl_mega_moe() -> bool:
@@ -493,14 +534,16 @@ def mega_moe_input_target(
     routed_sf = buf.x_sf[:num_tokens]
     if not routed_sf.is_contiguous():
         return None
-    shared_block_m = deep_gemm.get_block_m_for_mega_moe(
-        num_ranks=buf.group.size(),
-        num_experts=buf.num_experts,
-        num_max_tokens_per_rank=buf.num_max_tokens_per_rank,
-        num_tokens=num_tokens,
-        num_topk=buf.num_topk,
-        mma_type=buf.mma_type,
-    )
+    tile_override = _mega_moe_decode_tile_override(buf.mma_type, max(num_tokens, 1))
+    with _megamoe_tiles(tile_override):
+        shared_block_m = deep_gemm.get_block_m_for_mega_moe(
+            num_ranks=buf.group.size(),
+            num_experts=buf.num_experts,
+            num_max_tokens_per_rank=buf.num_max_tokens_per_rank,
+            num_tokens=num_tokens,
+            num_topk=buf.num_topk,
+            mma_type=buf.mma_type,
+        )
     return MegaMoeInput(
         buf,
         num_tokens,
@@ -729,6 +772,7 @@ def run_mega_routed_experts(
         topk_weights_in = topk_weights_in * routed_scaling_factor
 
     mega_kwargs = {"recipe": (1, 1, 32)}
+    tile_override = _mega_moe_decode_tile_override(buf.mma_type, max(num_tokens, 1))
     if mma_type == "nvfp4xnvfp4":
         # Per-token outer scales go to buf.x_scales; the kernel folds them with
         # the per-expert alphas in the L1 / L2 epilogues.
@@ -773,16 +817,17 @@ def run_mega_routed_experts(
     else:
         shared_block_m = 0
         if shared_l1_weights is not None:
-            shared_block_m = deep_gemm.get_block_m_for_mega_moe(
-                num_ranks=buf.group.size(),
-                num_experts=buf.num_experts,
-                # DeepGEMM rounds the requested capacity up for its buffer.
-                num_max_tokens_per_rank=buf.num_max_tokens_per_rank,
-                # Match the non-null output allocation passed to DeepGEMM.
-                num_tokens=max(num_tokens, 1),
-                num_topk=buf.num_topk,
-                mma_type=buf.mma_type,
-            )
+            with _megamoe_tiles(tile_override):
+                shared_block_m = deep_gemm.get_block_m_for_mega_moe(
+                    num_ranks=buf.group.size(),
+                    num_experts=buf.num_experts,
+                    # DeepGEMM rounds the requested capacity up for its buffer.
+                    num_max_tokens_per_rank=buf.num_max_tokens_per_rank,
+                    # Match the non-null output allocation passed to DeepGEMM.
+                    num_tokens=max(num_tokens, 1),
+                    num_topk=buf.num_topk,
+                    mma_type=buf.mma_type,
+                )
         if not (
             routing_in_buffer
             and _mega_moe_input_in_buffer(hidden_states, buf, num_tokens)
@@ -819,7 +864,9 @@ def run_mega_routed_experts(
         dtype=torch.bfloat16,
         device=hidden_states.device,
     )
-    with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
+    with _configure_mega_moe_deep_gemm_num_sms(deep_gemm), _megamoe_tiles(
+        tile_override
+    ):
         deep_gemm.fp8_fp4_mega_moe(
             y,
             l1_weights,

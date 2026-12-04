@@ -351,12 +351,16 @@ class DSparkVerifyPlanner:
         if self._budget_planner is None:
             return
         if draft_input is None:
+            if self._online_mtp is not None and envs.SGLANG_OPT_DSV41_MTP_VARLEN_DP_GLOBAL_FILL.get():
+                self.model_runner.last_online_verify_graph_tokens = 0
             local_tier_num_tokens = 0 if batch.batch_size() == 0 else -1
             self._maybe_gather_dp_verify_tier(
                 batch=batch, local_tier_num_tokens=local_tier_num_tokens
             )
             return
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
+            if self._online_mtp is not None and envs.SGLANG_OPT_DSV41_MTP_VARLEN_DP_GLOBAL_FILL.get():
+                self.model_runner.last_online_verify_graph_tokens = 0
             self._budget_planner.note_non_decode_step()
             self._maybe_gather_dp_verify_tier(batch=batch, local_tier_num_tokens=0)
             return
@@ -482,13 +486,20 @@ class DSparkVerifyPlanner:
                     budget=forced_budget
                 )
                 return forced_budget
+            runner = getattr(self.model_runner, "decode_cuda_graph_runner", None)
+            bucket_slots = getattr(runner, "ragged_verify_capture_slots", None)
             decision = self._online_mtp.select_budget(
                 lagged_survival=survival,
                 max_verify_len=self.gamma,
                 survival_eps=self._schedule_cfg.survival_eps,
+                bucket_slots=bucket_slots,
             )
             if decision is None:
                 return None
+            if envs.SGLANG_OPT_DSV41_MTP_VARLEN_DP_GLOBAL_FILL.get():
+                self.model_runner.last_online_verify_graph_tokens = int(
+                    decision.graph_num_tokens
+                )
             self._budget_planner.last_decision = VerifyBudgetDecision(
                 budget=decision.budget,
                 predicted_step_seconds=decision.predicted_step_ms * 1e-3,
@@ -596,7 +607,30 @@ class DSparkVerifyPlanner:
                 target_tokens = min(full_tokens, max_grid)
             else:
                 target_tokens = max(bs, min(bs + int(budget), full_tokens, max_grid))
+            if (
+                envs.SGLANG_OPT_DSV41_MTP_VARLEN_DP_GLOBAL_FILL.get()
+                and dp_tier_num_tokens is not None
+                and dp_tier_num_tokens > 0
+            ):
+                # Fill up to the peer max graph tier for free (already paid for at
+                # lockstep MegaMoE barriers) without exceeding this rank's drafted block.
+                target_tokens = min(
+                    full_tokens,
+                    max(target_tokens, int(dp_tier_num_tokens)),
+                    max_grid,
+                )
             graph_num_tokens = round_up_grid(target_tokens, capture_num_tokens)
+            runner = getattr(self.model_runner, "decode_cuda_graph_runner", None)
+            bucket_slots = getattr(runner, "ragged_verify_capture_slots", None)
+            if bucket_slots and bucket_slots.get(graph_num_tokens, graph_num_tokens) < bs:
+                fitted = None
+                for g in capture_num_tokens:
+                    if g >= graph_num_tokens and bucket_slots.get(g, g) >= bs:
+                        fitted = g
+                        break
+                if fitted is None:
+                    return None
+                graph_num_tokens = fitted
             local_budget = max(0, min(graph_num_tokens - bs, bs * self.gamma))
             if local_budget == bs * self.gamma:
                 cache_key = ("online_mtp_full", bs, graph_num_tokens)

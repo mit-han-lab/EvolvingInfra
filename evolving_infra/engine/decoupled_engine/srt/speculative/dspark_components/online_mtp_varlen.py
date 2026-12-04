@@ -30,6 +30,7 @@ Combines three components:
 from __future__ import annotations
 
 import bisect
+import math
 from collections import deque
 from typing import Deque, Dict, List, Optional, Sequence, Tuple
 
@@ -133,6 +134,30 @@ class ForwardRuntimeEstimator:
         if not self._graph_medians:
             return 0.0
         return self._median_sorted(self._graph_medians)
+
+
+def tight_ragged_capture_slots(
+    num_tokens: int,
+    *,
+    max_bs: int,
+    req_width: int,
+    min_avg_len: float = 3.0,
+) -> int:
+    """Monotone tight per-bucket capture slot count for online MTP_VARLEN.
+
+    Avoids padding every bucket >= max_bs to max_bs dummy requests (which bloats
+    attention/indexer/mamba work 2-3x inside the verify CUDA graph). Always
+    monotone non-decreasing in ``num_tokens`` and guarantees ``slots >= bs``
+    for every batch with average verify length >= ``min_avg_len`` (default 3.0).
+    """
+    t = int(num_tokens)
+    cap = int(max_bs)
+    if t <= 0 or cap <= 0:
+        return 0
+    w = max(1, int(req_width))
+    min_pack = (t + w - 1) // w
+    tight = int(math.ceil(t / max(1.0, float(min_avg_len))))
+    return min(max(tight, min_pack), t, cap)
 
 
 def build_online_mtp_varlen_token_buckets(
@@ -277,6 +302,7 @@ class OnlineMtpVarlenPlanner:
         graph_size: int,
         forward_ms: float,
         sampler_ms: float,
+        dp_max_graph_tokens: int = 0,
     ) -> None:
         if not self._curve_sizes or graph_size <= 0 or num_seqs <= 0:
             return
@@ -285,8 +311,17 @@ class OnlineMtpVarlenPlanner:
             idx = len(self._curve_sizes) - 1
         baseline_ms = self._curve_ms[idx]
         # Skip tiny-bucket jitter (dividing 0.2ms jitter by graph_size=6 creates
-        # bogus 0.033ms/tok slopes) and extreme EPLB/GC pause outliers.
-        if graph_size >= 64 and forward_ms <= 2.5 * baseline_ms + 15.0:
+        # bogus 0.033ms/tok slopes), extreme EPLB/GC pause outliers, and
+        # non-busiest DP ranks whose forward_ms includes MegaMoE barrier wait
+        # for a strictly larger peer bucket.
+        is_dp_straggler_waiting = (
+            dp_max_graph_tokens > 0 and graph_size < dp_max_graph_tokens
+        )
+        if (
+            not is_dp_straggler_waiting
+            and graph_size >= 64
+            and forward_ms <= 2.5 * baseline_ms + 15.0
+        ):
             self._forward_time_slope.update(
                 graph_size, (forward_ms - baseline_ms) / float(graph_size)
             )
@@ -315,6 +350,7 @@ class OnlineMtpVarlenPlanner:
         lagged_survival: torch.Tensor,
         max_verify_len: Optional[int] = None,
         survival_eps: float = 1e-6,
+        bucket_slots: Optional[Dict[int, int]] = None,
     ) -> Optional[OnlineMtpDecision]:
         """Select optimal verify budget from N-2 lagged survival probabilities
         ``[num_seqs, gamma]`` (CPU float tensor, fresh rows filled with 1.0)."""
@@ -360,6 +396,19 @@ class OnlineMtpVarlenPlanner:
             )
             valid_mask = valid_mask & (total_qs >= min_total_q)
 
+        if bucket_slots:
+            # Constrain to captured buckets whose request slot count >= num_seqs.
+            slot_floor_bucket = None
+            for g in self._curve_sizes:
+                if bucket_slots.get(g, g) >= num_seqs:
+                    slot_floor_bucket = g
+                    break
+            if slot_floor_bucket is None:
+                return None
+            valid_mask = valid_mask & (
+                sizes_t[bucket_idx.clamp(max=n_buckets - 1)] >= slot_floor_bucket
+            )
+
         slope_ms = self.current_slope_ms()
         sampler_ms = self.current_sampler_ms(num_seqs)
         clamped_idx = bucket_idx.clamp(max=n_buckets - 1)
@@ -379,6 +428,13 @@ class OnlineMtpVarlenPlanner:
             best_throughput = float(tput[best_i])
         else:
             fallback_idx = min(bisect.bisect_left(self._curve_sizes, num_seqs), n_buckets - 1)
+            if bucket_slots:
+                while (
+                    fallback_idx < n_buckets - 1
+                    and bucket_slots.get(self._curve_sizes[fallback_idx], self._curve_sizes[fallback_idx])
+                    < num_seqs
+                ):
+                    fallback_idx += 1
             best_bucket = self._curve_sizes[fallback_idx]
             best_time_ms = self._curve_ms[fallback_idx] + slope_ms * best_bucket + sampler_ms
             best_throughput = 0.0
@@ -404,6 +460,7 @@ class _PendingStepTiming(msgspec.Struct):
     verify_end: object
     accept_start: object
     accept_end: object
+    dp_max_graph_tokens: int = 0
 
 
 class OnlineRuntimeProbe:
@@ -456,6 +513,7 @@ class OnlineRuntimeProbe:
                         graph_size=head.graph_size,
                         forward_ms=verify_ms,
                         sampler_ms=draft_ms + accept_ms,
+                        dp_max_graph_tokens=head.dp_max_graph_tokens,
                     )
                     drained += 1
             except RuntimeError:
@@ -475,6 +533,7 @@ class OnlineRuntimeProbe:
         verify_end: torch.cuda.Event,
         accept_start: torch.cuda.Event,
         accept_end: torch.cuda.Event,
+        dp_max_graph_tokens: int = 0,
     ) -> None:
         if len(self._pending) >= self._max_pending:
             self._release_slot(self._pending.popleft())
@@ -488,6 +547,7 @@ class OnlineRuntimeProbe:
                 verify_end=verify_end,
                 accept_start=accept_start,
                 accept_end=accept_end,
+                dp_max_graph_tokens=int(dp_max_graph_tokens or 0),
             )
         )
 

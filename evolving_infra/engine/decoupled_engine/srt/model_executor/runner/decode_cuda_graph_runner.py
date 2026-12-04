@@ -418,6 +418,14 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if self.ragged_verify_mode
             else None
         )
+        self.ragged_verify_capture_slots: Optional[dict[int, int]] = (
+            {
+                t: self._ragged_capture_slots(t)
+                for t in self.capture_num_tokens
+            }
+            if self.ragged_verify_mode and self.capture_num_tokens
+            else None
+        )
         self.ragged_verify_perf_curve: Optional[list[tuple[int, float]]] = None
         self._ragged_graph_size = 0
         # Per-tier capture layouts; their verify_lens / qo_indptr tensors are
@@ -1041,6 +1049,19 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             return num_tokens // self.captured_req_width
         if self._rp_topt_slots_by_tokens is not None and num_tokens in self._rp_topt_slots_by_tokens:
             return self._rp_topt_slots_by_tokens[num_tokens]
+        if (
+            self._online_mtp_varlen
+            and envs.SGLANG_OPT_DSV41_MTP_VARLEN_TIGHT_SLOTS.get()
+        ):
+            from decoupled_engine.srt.speculative.dspark_components.online_mtp_varlen import (
+                tight_ragged_capture_slots,
+            )
+
+            return tight_ragged_capture_slots(
+                num_tokens,
+                max_bs=self.max_bs,
+                req_width=self.captured_req_width,
+            )
         return min(num_tokens, self.max_bs)
 
     @property
