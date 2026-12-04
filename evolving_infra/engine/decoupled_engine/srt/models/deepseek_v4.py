@@ -1090,7 +1090,7 @@ def wq_b_deepgemm_rows(rows: int, width: int) -> bool:
         return False
     if rows in allowed:
         return True
-    if envs.SGLANG_OPT_DSV41_HIGH_M_DEEPGEMM.get() and 768 < rows <= 2048:
+    if envs.SGLANG_OPT_DSV41_HIGH_M_DEEPGEMM.get() and 768 < rows <= 3072:
         return True
     return False
 

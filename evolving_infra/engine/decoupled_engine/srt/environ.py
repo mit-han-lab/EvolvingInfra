@@ -3113,6 +3113,12 @@ class Envs:
     # fork/join stream events, hiding host-NUMA engram_gather_peer behind
     # preceding decoder layers).
     SGLANG_OPT_DSV41_DECODE_ENGRAM_PREFETCH = EnvBool(False)
+    # Opt-in: cap the CTA count of engram_gather_peer (persistent grid over
+    # tokens, 0 = off / 1 CTA per token). With EngramPrefetch on high-batch
+    # decode (e.g. 1344-2016 verify tokens), launching T CTAs fills all SMs and
+    # stalls Layer 0 on the main stream (~1 ms/step); capping to e.g. 16 CTAs
+    # leaves >85% of SMs free so Layer 0-14 overlap the host-NUMA gather cleanly.
+    SGLANG_OPT_DSV41_ENGRAM_PERSISTENT_SMS = EnvInt(0)
 
     # Kernels and indexer
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)
@@ -3276,10 +3282,11 @@ class Envs:
     # projections (Engram.wkv and DSpark main_proj) through DeepGEMM when
     # num_tokens <= 768 instead of FlashInfer (prefill > 768 stays on FlashInfer).
     SGLANG_OPT_DSV41_DENSE_DEEPGEMM = EnvBool(False)
-    # DeepSeek-V4.1 Blackwell high-batch decode/verify (bs > 128, M in 769..2048):
+    # DeepSeek-V4.1 Blackwell high-batch decode/verify (bs > 128, M in 769..3072):
     # keep wq_b (32768/36864), DSpark main_proj, and Engram.wkv on DeepGEMM
-    # instead of falling off at M=768 onto FlashInfer CuTe-DSL (prefill > 2048
-    # still stays on FlashInfer). Default off.
+    # instead of falling off at M=768 onto FlashInfer CuTe-DSL (prefill > 3072
+    # still stays on FlashInfer), and extend fused mHC/wo_b MXFP8 producers up
+    # to M=4096 (for high-batch EP16/EP20 decode up to bs=384, g=6). Default off.
     SGLANG_OPT_DSV41_HIGH_M_DEEPGEMM = EnvBool(False)
     # DeepSeek-V4.1 decode CUDA graph hygiene: avoid empty alt_stream fork/join
     # around MegaMoE when shared experts are fused (86 dead graph edges/step) and

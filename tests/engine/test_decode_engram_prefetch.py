@@ -112,3 +112,31 @@ def test_decode_engram_prefetch_captures_in_full_cuda_graph():
     torch.cuda.synchronize()
     assert torch.equal(out_bufs[0][0], tables[0][new_ids[:, 0]])
     assert torch.equal(out_bufs[0][1], tables[1][new_ids[:, 1]])
+
+
+def test_engram_persistent_sms_default_off(monkeypatch):
+    monkeypatch.delenv("SGLANG_OPT_DSV41_ENGRAM_PERSISTENT_SMS", raising=False)
+    assert envs.SGLANG_OPT_DSV41_ENGRAM_PERSISTENT_SMS.get() == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_engram_gather_peer_persistent_bit_exact():
+    from decoupled_engine.kernels.ops.embeddings.engram_gather import engram_gather_peer
+
+    device = torch.device("cuda")
+    n_rows, dim, blk, n_cols, t = 4096, 128, 32, 8, 517
+    w_tbl = torch.randint(0, 127, (n_rows, dim), dtype=torch.uint8, device=device).view(
+        torch.float8_e4m3fn
+    )
+    s_tbl = torch.randint(120, 130, (n_rows, dim // blk), dtype=torch.uint8, device=device)
+    starts = torch.tensor([0, 1024, 2048, 3072], dtype=torch.int64, device=device)
+    w_bias = torch.tensor([w_tbl.data_ptr()] * 4, dtype=torch.int64, device=device)
+    s_bias = torch.tensor([s_tbl.data_ptr()] * 4, dtype=torch.int64, device=device)
+    ids = torch.randint(0, n_rows, (t, n_cols), dtype=torch.int64, device=device)
+
+    out_orig = torch.empty((t, n_cols, dim), dtype=torch.bfloat16, device=device)
+    out_pers = torch.empty((t, n_cols, dim), dtype=torch.bfloat16, device=device)
+    engram_gather_peer(ids, out_orig, w_bias, s_bias, starts, dim, blk, max_ctas=0)
+    engram_gather_peer(ids, out_pers, w_bias, s_bias, starts, dim, blk, max_ctas=16)
+    torch.cuda.synchronize()
+    assert torch.equal(out_orig, out_pers)

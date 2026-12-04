@@ -88,8 +88,29 @@ def test_wq_b_deepgemm_rows_high_m_extension(monkeypatch):
         assert wq_b_deepgemm_rows(1280, width) is True
         assert wq_b_deepgemm_rows(1536, width) is True
         assert wq_b_deepgemm_rows(2048, width) is True
+        assert wq_b_deepgemm_rows(2688, width) is True
+        assert wq_b_deepgemm_rows(3072, width) is True
         # Prefill row counts remain on FlashInfer.
-        assert wq_b_deepgemm_rows(2049, width) is False
+        assert wq_b_deepgemm_rows(3073, width) is False
         assert wq_b_deepgemm_rows(8192, width) is False
     # Non-wq_b widths remain False.
     assert wq_b_deepgemm_rows(1024, 16384) is False
+
+
+def test_fused_mxfp8_rows_high_m_extension(monkeypatch):
+    from decoupled_engine.srt.models import deepseek_v4_mhc as mhc
+
+    fake_fwd = SimpleNamespace(sp_active=False, is_extend_in_batch=False)
+    monkeypatch.setattr(mhc, "get_forward", lambda: fake_fwd)
+    monkeypatch.setattr(mhc, "is_in_prefill_graph_scope", lambda: False)
+
+    monkeypatch.setenv("SGLANG_OPT_DSV41_HIGH_M_DEEPGEMM", "0")
+    assert mhc.fused_mxfp8_rows(2048) is True
+    assert mhc.fused_mxfp8_rows(2049) is False
+    assert mhc.fused_mxfp8_rows(2688) is False
+
+    monkeypatch.setenv("SGLANG_OPT_DSV41_HIGH_M_DEEPGEMM", "1")
+    assert mhc.fused_mxfp8_rows(2048) is True
+    assert mhc.fused_mxfp8_rows(2688) is True
+    assert mhc.fused_mxfp8_rows(4096) is True
+    assert mhc.fused_mxfp8_rows(4097) is False

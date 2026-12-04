@@ -55,6 +55,7 @@ _is_xpu = is_xpu()
 # The fused all-reduce epilogues have world-size-templated kernels for TP2 and TP4.
 _FUSED_MHC_TP_SIZES = (2, 4)
 FUSED_MXFP8_PRODUCER_MAX_ROWS = 2048
+HIGH_M_FUSED_MXFP8_PRODUCER_MAX_ROWS = 4096
 
 
 def fused_mxfp8_rows(rows: int) -> bool:
@@ -65,7 +66,12 @@ def fused_mxfp8_rows(rows: int) -> bool:
         return False
     if fwd.is_extend_in_batch or is_in_prefill_graph_scope():
         return True
-    return rows <= FUSED_MXFP8_PRODUCER_MAX_ROWS
+    max_rows = (
+        HIGH_M_FUSED_MXFP8_PRODUCER_MAX_ROWS
+        if envs.SGLANG_OPT_DSV41_HIGH_M_DEEPGEMM.get()
+        else FUSED_MXFP8_PRODUCER_MAX_ROWS
+    )
+    return rows <= max_rows
 
 
 def empty_deepgemm_mxfp8_scales(rows: int, cols: int, device) -> torch.Tensor:

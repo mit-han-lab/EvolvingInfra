@@ -1027,6 +1027,7 @@ class _PeerShards:
         flat = indices.reshape(-1, indices.shape[-1])
         if flat.stride(-1) != 1:
             flat = flat.contiguous()
+        max_ctas = envs.SGLANG_OPT_DSV41_ENGRAM_PERSISTENT_SMS.get()
         if self.host and flat.numel() >= _SORTED_HOST_ROWS:
             # Random rows of a host table far beyond the GPU's translation reach
             # miss on nearly every row; read in address order, neighbouring blocks
@@ -1041,6 +1042,7 @@ class _PeerShards:
                 self.starts,
                 self.dim,
                 FP8_BLOCK_SIZE,
+                max_ctas=max_ctas,
             )
             out.view(-1, self.dim).index_copy_(0, order, rows)
             return out
@@ -1052,6 +1054,7 @@ class _PeerShards:
             self.starts,
             self.dim,
             FP8_BLOCK_SIZE,
+            max_ctas=max_ctas,
         )
         return out
 
@@ -1456,7 +1459,7 @@ class Engram(nn.Module):
         if envs.SGLANG_OPT_DSV41_DENSE_DEEPGEMM.get():
             self.wkv.deepgemm_mxfp8_input = True
             self.wkv.deepgemm_mxfp8_max_rows = (
-                2048 if envs.SGLANG_OPT_DSV41_HIGH_M_DEEPGEMM.get() else 768
+                3072 if envs.SGLANG_OPT_DSV41_HIGH_M_DEEPGEMM.get() else 768
             )
         self.q_weight = nn.Parameter(torch.ones(hc_mult, dim), requires_grad=False)
         self.k_weight = nn.Parameter(torch.ones(hc_mult, dim), requires_grad=False)

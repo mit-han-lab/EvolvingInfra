@@ -1045,7 +1045,7 @@ class DSparkV4StageMixin:
             if envs.SGLANG_OPT_DSV41_DENSE_DEEPGEMM.get():
                 self.main_proj.deepgemm_mxfp8_input = True
                 self.main_proj.deepgemm_mxfp8_max_rows = (
-                    2048 if envs.SGLANG_OPT_DSV41_HIGH_M_DEEPGEMM.get() else 768
+                    3072 if envs.SGLANG_OPT_DSV41_HIGH_M_DEEPGEMM.get() else 768
                 )
             self.main_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
