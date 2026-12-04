@@ -245,6 +245,8 @@ class OnlineMtpVarlenPlanner:
         self.min_verify_ratio = max(0.0, min(1.0, float(min_verify_ratio)))
         self._curve_sizes: List[int] = []
         self._curve_ms: List[float] = []
+        self._curve_sizes_t: Optional[torch.Tensor] = None
+        self._curve_ms_t: Optional[torch.Tensor] = None
         self._forward_time_slope = ForwardRuntimeEstimator()
         self._sampler_time_by_num_seqs: Dict[int, SamplerRuntimeEstimator] = {}
         self._sampler_time_fallback = SamplerRuntimeEstimator()
@@ -261,6 +263,12 @@ class OnlineMtpVarlenPlanner:
         pts = sorted(pts_map.items())
         self._curve_sizes = [g for g, _ in pts]
         self._curve_ms = [ms for _, ms in pts]
+        if self._curve_sizes:
+            self._curve_sizes_t = torch.tensor(self._curve_sizes, dtype=torch.int64)
+            self._curve_ms_t = torch.tensor(self._curve_ms, dtype=torch.float64)
+        else:
+            self._curve_sizes_t = None
+            self._curve_ms_t = None
 
     def update_runtime(
         self,
@@ -315,17 +323,28 @@ class OnlineMtpVarlenPlanner:
         if num_seqs > max_bucket:
             return None
 
-        # Flatten and sort candidate survival probs descending on CPU.
-        flat = lagged_survival[:, :cols].reshape(-1).to(torch.float32)
+        # Flatten, filter, sort descending, and evaluate all candidate total_q
+        # values in vectorized PyTorch (avoids Python .tolist() + O(bs*gamma) loop).
+        flat = lagged_survival[:, :cols].reshape(-1).to(torch.float64)
         if survival_eps > 0.0:
             flat = torch.where(flat >= survival_eps, flat, torch.zeros_like(flat))
-        sorted_probs = torch.sort(flat, descending=True).values.tolist()
+        sorted_probs = torch.sort(flat, descending=True).values
+        max_extra = min(int(sorted_probs.numel()), max_bucket - num_seqs)
+        if max_extra > 0:
+            prefix = torch.cumsum(sorted_probs[:max_extra], dim=0)
+            expected = torch.empty(max_extra + 1, dtype=torch.float64)
+            expected[0] = float(num_seqs)
+            expected[1:] = float(num_seqs) + prefix
+        else:
+            expected = torch.tensor([float(num_seqs)], dtype=torch.float64)
 
-        slope_ms = self.current_slope_ms()
-        sampler_ms = self.current_sampler_ms(num_seqs)
-        sizes = self._curve_sizes
-        times = self._curve_ms
-        n_buckets = len(sizes)
+        total_qs = torch.arange(num_seqs, num_seqs + max_extra + 1, dtype=torch.int64)
+        sizes_t = self._curve_sizes_t
+        times_t = self._curve_ms_t
+        assert sizes_t is not None and times_t is not None
+        bucket_idx = torch.bucketize(total_qs, sizes_t, right=False)
+        n_buckets = len(self._curve_sizes)
+        valid_mask = bucket_idx < n_buckets
 
         min_total_q = num_seqs
         if self.min_verify_ratio > 0.0:
@@ -333,42 +352,30 @@ class OnlineMtpVarlenPlanner:
                 num_seqs,
                 min(max_possible, int(round(max_possible * self.min_verify_ratio))),
             )
+            valid_mask = valid_mask & (total_qs >= min_total_q)
 
-        best_throughput = -1.0
-        best_total_q = num_seqs
-        best_bucket = sizes[min(bisect.bisect_left(sizes, num_seqs), n_buckets - 1)]
-        best_time_ms = times[min(bisect.bisect_left(sizes, num_seqs), n_buckets - 1)] + slope_ms * best_bucket + sampler_ms
+        slope_ms = self.current_slope_ms()
+        sampler_ms = self.current_sampler_ms(num_seqs)
+        clamped_idx = bucket_idx.clamp(max=n_buckets - 1)
+        g_sizes = sizes_t[clamped_idx].to(torch.float64)
+        t_ms = times_t[clamped_idx] + slope_ms * g_sizes + sampler_ms
+        valid_mask = valid_mask & (t_ms > 0.0)
 
-        cur_expected = float(num_seqs)
-        cur_bsz = num_seqs
-        cur_idx = bisect.bisect_left(sizes, cur_bsz)
-
-        def _consider(total_q: int, expected: float) -> None:
-            nonlocal cur_idx, best_throughput, best_total_q, best_bucket, best_time_ms
-            if total_q < min_total_q:
-                return
-            while cur_idx < n_buckets and total_q > sizes[cur_idx]:
-                cur_idx += 1
-            if cur_idx >= n_buckets:
-                return
-            g_size = sizes[cur_idx]
-            t_ms = times[cur_idx] + slope_ms * g_size + sampler_ms
-            if t_ms <= 0.0:
-                return
-            tput = expected / t_ms
-            if tput > best_throughput:
-                best_throughput = tput
-                best_total_q = total_q
-                best_bucket = g_size
-                best_time_ms = t_ms
-
-        _consider(cur_bsz, cur_expected)
-        for p in sorted_probs:
-            cur_expected += p
-            cur_bsz += 1
-            if cur_bsz > max_bucket:
-                break
-            _consider(cur_bsz, cur_expected)
+        if bool(torch.any(valid_mask)):
+            tput = torch.where(
+                valid_mask,
+                expected / t_ms.clamp(min=1e-12),
+                torch.full_like(expected, -1.0),
+            )
+            best_i = int(torch.argmax(tput))
+            best_bucket = int(sizes_t[int(clamped_idx[best_i])])
+            best_time_ms = float(t_ms[best_i])
+            best_throughput = float(tput[best_i])
+        else:
+            fallback_idx = min(bisect.bisect_left(self._curve_sizes, num_seqs), n_buckets - 1)
+            best_bucket = self._curve_sizes[fallback_idx]
+            best_time_ms = self._curve_ms[fallback_idx] + slope_ms * best_bucket + sampler_ms
+            best_throughput = 0.0
 
         # Fill the entire chosen CUDA graph bucket (already paid for in time_ms,
         # capped at bs * (gamma + 1) so no request exceeds its drafted block).
@@ -413,6 +420,7 @@ class OnlineRuntimeProbe:
         return torch.cuda.Event(enable_timing=True)
 
     def _release_slot(self, slot: _PendingStepTiming) -> None:
+        seen: set[int] = set()
         for evt in (
             slot.draft_start,
             slot.draft_end,
@@ -421,7 +429,8 @@ class OnlineRuntimeProbe:
             slot.accept_start,
             slot.accept_end,
         ):
-            if evt is not None and len(self._pool) < self._max_pending * 8:
+            if evt is not None and id(evt) not in seen and len(self._pool) < self._max_pending * 8:
+                seen.add(id(evt))
                 self._pool.append(evt)
 
     def drain_completed(self) -> int:

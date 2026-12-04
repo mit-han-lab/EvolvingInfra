@@ -29,6 +29,34 @@ def test_wave1_decode_flags_default_off():
     assert envs.SGLANG_OPT_DSV41_MHC_SINGLE_PASS_TF32.default is False
     assert envs.SGLANG_OPT_DSV41_INDEXER_RAGGED_1D.default is False
     assert envs.SGLANG_OPT_FINISH_RELEASE_MAX_PER_PASS.default == 0
+    assert envs.SGLANG_OPT_DSV41_FINE_DECODE_BS_STEP.default == 0
+
+
+def test_fine_decode_bs_step_buckets(monkeypatch):
+    from decoupled_engine.srt.arg_groups.cuda_graph_hook import (
+        generate_decode_cuda_graph_batch_sizes,
+    )
+
+    fake_args = SimpleNamespace(
+        disable_cuda_graph_padding=False,
+        speculative_algorithm="DSPARK",
+    )
+    monkeypatch.setenv("SGLANG_OPT_DSV41_FINE_DECODE_BS_STEP", "0")
+    default_bs = generate_decode_cuda_graph_batch_sizes(fake_args, max_bs=256)
+    assert 64 in default_bs and 72 in default_bs
+    assert 66 not in default_bs and 68 not in default_bs
+
+    monkeypatch.setenv("SGLANG_OPT_DSV41_FINE_DECODE_BS_STEP", "4")
+    step4_bs = generate_decode_cuda_graph_batch_sizes(fake_args, max_bs=256)
+    assert 68 in step4_bs and 72 in step4_bs and 100 in step4_bs and 160 in step4_bs
+    assert 66 not in step4_bs and 168 in step4_bs and step4_bs[-1] == 256
+    assert step4_bs == sorted(set(step4_bs))
+
+    monkeypatch.setenv("SGLANG_OPT_DSV41_FINE_DECODE_BS_STEP", "2")
+    step2_bs = generate_decode_cuda_graph_batch_sizes(fake_args, max_bs=256)
+    assert 66 in step2_bs and 68 in step2_bs and 94 in step2_bs and 160 in step2_bs
+    assert 168 in step2_bs and step2_bs[-1] == 256
+    assert step2_bs == sorted(set(step2_bs))
 
 
 def test_deepgemm_compiled_dims_nk_forwarding(monkeypatch):

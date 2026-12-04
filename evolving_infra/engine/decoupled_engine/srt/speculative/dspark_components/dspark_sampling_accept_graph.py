@@ -454,7 +454,15 @@ class DsparkSamplingAcceptGraph:
             target_logits_buf.shape[0] < need_rows
             or target_hidden_buf.shape[0] < need_rows
         ):
-            return None
+            if (
+                graph_bs > bs
+                and target_logits_buf.shape[0] >= bs * stride
+                and target_hidden_buf.shape[0] >= bs * stride
+            ):
+                graph_bs = bs
+                need_rows = bs * stride
+            else:
+                return None
 
         need_top_k = bool(
             sampling_info is not None and sampling_info.need_top_k_sampling

@@ -598,7 +598,7 @@ class DSparkVerifyPlanner:
                 target_tokens = max(bs, min(bs + int(budget), full_tokens, max_grid))
             graph_num_tokens = round_up_grid(target_tokens, capture_num_tokens)
             local_budget = max(0, min(graph_num_tokens - bs, bs * self.gamma))
-            if local_budget == bs * self.gamma and graph_num_tokens == full_tokens:
+            if local_budget == bs * self.gamma:
                 cache_key = ("online_mtp_full", bs, graph_num_tokens)
                 cached = self._uniform_layout_cache.get(cache_key)
                 if cached is None:

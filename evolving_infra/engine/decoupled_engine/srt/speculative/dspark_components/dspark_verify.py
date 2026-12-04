@@ -581,6 +581,8 @@ class TargetVerifyExecutor:
         verify_window: VerifyWindow,
         inject_gate: bool = False,
         verify_ids_2d: Optional[torch.Tensor] = None,
+        verify_start_evt=None,
+        verify_end_evt=None,
     ) -> tuple[TargetVerifyResult, torch.Tensor]:
         stride = self.verify_num_draft_tokens
         if layout.is_uniform_full and verify_ids_2d is not None:
@@ -605,12 +607,16 @@ class TargetVerifyExecutor:
             ):
                 batch.seq_lens_cpu = seq_lens_cpu_backup + stride
                 batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
+            if verify_start_evt is not None:
+                verify_start_evt.record()
             target_verify = self._forward_prepared_verify(
                 batch=batch,
                 verify_input=verify_input,
                 seq_lens_cpu_backup=seq_lens_cpu_backup,
                 seq_lens_sum_backup=seq_lens_sum_backup,
             )
+            if verify_end_evt is not None:
+                verify_end_evt.record()
         else:
             ragged_window = BuildRaggedVerifyWindow.execute(
                 batch=batch,
@@ -624,6 +630,8 @@ class TargetVerifyExecutor:
             )
             if self.verify_epilogue is not None:
                 self.verify_epilogue.begin_step(layout.verify_lens, armed=inject_gate)
+            if verify_start_evt is not None:
+                verify_start_evt.record()
             target_verify = self._run_ragged(
                 batch=batch,
                 layout=layout,
@@ -631,6 +639,8 @@ class TargetVerifyExecutor:
                 sampling_info=sampling_info,
                 kv_loc_plan=verify_window.kv_loc_plan,
             )
+            if verify_end_evt is not None:
+                verify_end_evt.record()
         logits_output = target_verify.logits_output
 
         self._last_compact_logits_buf = None

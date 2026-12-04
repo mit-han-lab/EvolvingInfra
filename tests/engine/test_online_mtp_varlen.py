@@ -19,6 +19,7 @@ from decoupled_engine.srt.speculative.dspark_components.dspark_planner import ( 
 from decoupled_engine.srt.speculative.dspark_components.online_mtp_varlen import (  # noqa: E402
     ForwardRuntimeEstimator,
     OnlineMtpVarlenPlanner,
+    OnlineRuntimeProbe,
     SamplerRuntimeEstimator,
     build_online_mtp_varlen_token_buckets,
     interpolate_decode_perf_curve,
@@ -220,3 +221,38 @@ def test_proc4_causal_independence_of_schedule_verify_lens():
             )
             # verify_len >= j + 2 means anchor (pos 0) + draft positions 0..j are verified.
             assert bool(base_lens[r] >= j + 2) == bool(pert_lens[r] >= j + 2)
+
+
+def test_online_runtime_probe_deduplicates_aliased_events():
+    class FakeEvent:
+        def __init__(self, t_ms: float) -> None:
+            self.t_ms = t_ms
+
+        def query(self) -> bool:
+            return True
+
+        def elapsed_time(self, other: "FakeEvent") -> float:
+            return other.t_ms - self.t_ms
+
+    planner = OnlineMtpVarlenPlanner(gamma=5)
+    planner.set_decode_perf_curve([(64, 8.0), (128, 9.0)])
+    probe = OnlineRuntimeProbe(planner)
+    e_ds, e_de = FakeEvent(0.0), FakeEvent(1.0)
+    e_vs, e_ve = FakeEvent(1.5), FakeEvent(10.5)
+    e_ae = FakeEvent(11.2)
+    # accept_start intentionally aliases verify_end to include post-verify scatter in sampler_ms.
+    probe.record_step(
+        num_seqs=16,
+        graph_size=64,
+        draft_start=e_ds,
+        draft_end=e_de,
+        verify_start=e_vs,
+        verify_end=e_ve,
+        accept_start=e_ve,
+        accept_end=e_ae,
+    )
+    assert probe.drain_completed() == 1
+    assert planner.runtime_updates == 1
+    # Pool must contain exactly 5 unique events (not 6 with duplicated verify_end).
+    assert len(probe._pool) == 5
+    assert len({id(e) for e in probe._pool}) == 5

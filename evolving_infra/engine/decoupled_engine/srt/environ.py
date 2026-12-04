@@ -3248,6 +3248,11 @@ class Envs:
     # Optional minimum verify-token ratio floor [0.0, 1.0] for online MTP_VARLEN
     # (default 0.0 = unconstrained DeepInfer argmax).
     SGLANG_OPT_DSV41_MTP_VARLEN_MIN_VERIFY_RATIO = EnvFloat(0.0)
+    # Finer static speculative decode CUDA graph batch-size spacing above bs=64
+    # (0 = legacy default step 8 for 72..256; 2 or 4 = finer step across 64..160
+    # to eliminate 48-token verify padding jumps at high decode batch sizes while
+    # preserving all static glue/fold graphs with zero compact-verify overhead).
+    SGLANG_OPT_DSV41_FINE_DECODE_BS_STEP = EnvInt(0)
     # Pass compiled_dims="nk" to deep_gemm.fp8_fp4_gemm_nt in gemm_nt_mxfp8_f8f8bf16
     # (adapted from DeepInfer deepinfer/model_executor/layers/linear.py@a679bb8).
     # Static N,K enables 2-CTA / multicast MMA tactics (bit-exact). Default off.

@@ -1359,7 +1359,6 @@ class DSparkWorkerV2(BaseSpecWorker):
         if probe is not None and run_compact and layout is not None:
             verify_start_evt = probe.make_event()
             verify_end_evt = probe.make_event()
-            verify_start_evt.record()
         with self._observers.segment(InfoSegment.TARGET_VERIFY):
             if run_compact:
                 target_verify, hidden_strided = self._verify_executor.run_compact(
@@ -1373,6 +1372,8 @@ class DSparkWorkerV2(BaseSpecWorker):
                     verify_window=verify_window,
                     inject_gate=fold_eligible,
                     verify_ids_2d=verify_ids_2d,
+                    verify_start_evt=verify_start_evt,
+                    verify_end_evt=verify_end_evt,
                 )
             else:
                 if (
@@ -1388,15 +1389,12 @@ class DSparkWorkerV2(BaseSpecWorker):
                     sampling_info=sampling_info,
                 )
                 hidden_strided = None
-        if verify_end_evt is not None:
-            verify_end_evt.record()
         logits_output = target_verify.logits_output
         can_run_cuda_graph = target_verify.can_run_cuda_graph
         accept_start_evt = accept_end_evt = None
         if probe is not None and verify_end_evt is not None and can_run_cuda_graph:
-            accept_start_evt = probe.make_event()
+            accept_start_evt = verify_end_evt
             accept_end_evt = probe.make_event()
-            accept_start_evt.record()
         if batch.has_grammar:
             # run_compact scatters its rows back to (bs * chain_len), so the mask
             # lines up with the logits on both verify paths.
