@@ -672,6 +672,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         if has_dist:
             torch.distributed.barrier(group=tp_group.cpu_group)
 
+        tp_rank = get_parallel().tp_rank
+        vocab_size = max(
+            1, int(getattr(self.model_runner.model_config, "vocab_size", 32768) or 32768)
+        )
         with self.model_context(), self.backend.replay_session():
             for num_tokens in anchors_tokens:
                 bs = self._ragged_capture_slots(num_tokens)
@@ -686,6 +690,19 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 )
                 if not self.backend.can_run(forward_batch, key):
                     continue
+                # Populate diverse deterministic token IDs & positions so the MoE
+                # router balances tokens across all experts (all-zero input_ids
+                # collapses every token onto the same 8 experts and inflates the
+                # profiled slope 3-4x).
+                tok_idx = torch.arange(num_tokens, device=self.device, dtype=torch.int64)
+                self.buffers.input_ids[:num_tokens].copy_(
+                    ((tok_idx * 997 + 17 + tp_rank * 37) % vocab_size).to(
+                        self.buffers.input_ids.dtype
+                    )
+                )
+                self.buffers.positions[:num_tokens].copy_(
+                    (tok_idx % 64).to(self.buffers.positions.dtype)
+                )
                 with forward_context(
                     ForwardContext(attn_backend=attn_backend),
                     forward_batch=forward_batch,
@@ -702,6 +719,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     end_evt.synchronize()
                     avg_ms = float(start_evt.elapsed_time(end_evt)) / float(timed_iters)
                     measured.append((num_tokens, avg_ms))
+        self.buffers.input_ids.zero_()
+        self.buffers.positions.zero_()
 
         if not measured:
             return

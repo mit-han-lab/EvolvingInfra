@@ -136,6 +136,8 @@ class DSparkVerifyPlanner:
 
         self._ragged_verify_mode = read_ragged_verify_mode()
         self._schedule_cfg = DSparkScheduleConfig(gamma=self.gamma)
+        self._tp_rank = int(tp_rank)
+        self._online_mtp_decisions = 0
         self._budget_planner: Optional[HostConfidenceBudgetPlanner] = None
         self._rp_topt: Optional[RpToptSchedule] = None
         self._online_mtp: Optional[OnlineMtpVarlenPlanner] = None
@@ -492,6 +494,26 @@ class DSparkVerifyPlanner:
                 predicted_step_seconds=decision.predicted_step_ms * 1e-3,
                 predicted_theta=decision.predicted_throughput_tok_per_ms * 1e3,
             )
+            self._online_mtp_decisions += 1
+            if self._tp_rank == 0 and (
+                self._online_mtp_decisions <= 5
+                or self._online_mtp_decisions % 500 == 0
+            ):
+                bs = int(survival.shape[0])
+                logger.info(
+                    "Online MTP_VARLEN step=%d: bs=%d -> graph_tokens=%d "
+                    "(budget=%d/%d, pred_ms=%.2f, slope=%.4fms/tok, "
+                    "sampler=%.2fms, updates=%d)",
+                    self._online_mtp_decisions,
+                    bs,
+                    decision.graph_num_tokens,
+                    decision.budget,
+                    bs * self.gamma,
+                    decision.predicted_step_ms,
+                    self._online_mtp.current_slope_ms(),
+                    self._online_mtp.current_sampler_ms(bs),
+                    self._online_mtp.runtime_updates,
+                )
             return int(decision.budget)
         return int(
             self._budget_planner.compute_budget(

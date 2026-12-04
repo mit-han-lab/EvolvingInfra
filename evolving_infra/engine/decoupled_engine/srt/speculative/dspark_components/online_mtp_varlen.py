@@ -192,24 +192,17 @@ def interpolate_decode_perf_curve(
     all_buckets: Sequence[int],
 ) -> List[Tuple[int, float]]:
     """Linearly interpolate startup-profiled anchor ``(graph_size, ms)`` pairs
-    onto every captured verify bucket, enforcing monotone non-decreasing times."""
+    onto every captured verify bucket, preserving genuinely faster tile-aligned
+    buckets (e.g. multiples of 128/256) without artificial upward clamping."""
     if not anchors or not all_buckets:
         return []
-    pts = sorted((int(g), max(1e-4, float(ms))) for g, ms in anchors)
-    # Enforce monotone non-decreasing on anchors first.
-    mono_pts: List[Tuple[int, float]] = []
-    running_max = 0.0
-    for g, ms in pts:
-        running_max = max(running_max, ms)
-        if mono_pts and mono_pts[-1][0] == g:
-            mono_pts[-1] = (g, running_max)
-        else:
-            mono_pts.append((g, running_max))
-
-    xs = [p[0] for p in mono_pts]
-    ys = [p[1] for p in mono_pts]
+    pts_map: Dict[int, float] = {}
+    for g, ms in anchors:
+        pts_map[int(g)] = max(1e-4, float(ms))
+    pts = sorted(pts_map.items())
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
     out: List[Tuple[int, float]] = []
-    prev_ms = 0.0
     for b in sorted(set(int(x) for x in all_buckets if x > 0)):
         if b <= xs[0]:
             ms = ys[0]
@@ -223,9 +216,7 @@ def interpolate_decode_perf_curve(
                 lo = hi - 1
                 frac = (b - xs[lo]) / float(xs[hi] - xs[lo])
                 ms = ys[lo] + frac * (ys[hi] - ys[lo])
-        ms = max(prev_ms, ms)
-        prev_ms = ms
-        out.append((b, ms))
+        out.append((b, max(1e-4, ms)))
     return out
 
 
@@ -264,20 +255,12 @@ class OnlineMtpVarlenPlanner:
         return bool(self._curve_sizes)
 
     def set_decode_perf_curve(self, curve: Sequence[Tuple[int, float]]) -> None:
-        pts = sorted((int(g), max(1e-4, float(ms))) for g, ms in curve)
-        sizes: List[int] = []
-        times: List[float] = []
-        prev = 0.0
-        for g, ms in pts:
-            ms = max(prev, ms)
-            prev = ms
-            if sizes and sizes[-1] == g:
-                times[-1] = ms
-            else:
-                sizes.append(g)
-                times.append(ms)
-        self._curve_sizes = sizes
-        self._curve_ms = times
+        pts_map: Dict[int, float] = {}
+        for g, ms in curve:
+            pts_map[int(g)] = max(1e-4, float(ms))
+        pts = sorted(pts_map.items())
+        self._curve_sizes = [g for g, _ in pts]
+        self._curve_ms = [ms for _, ms in pts]
 
     def update_runtime(
         self,

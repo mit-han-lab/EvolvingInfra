@@ -114,17 +114,15 @@ def test_build_online_mtp_varlen_token_buckets():
     assert buckets_256[-1] == 256 * 6
 
 
-def test_interpolate_decode_perf_curve_monotone():
-    anchors = [(6, 7.0), (192, 9.5), (384, 9.4), (768, 13.0)]  # noisy dip at 384
+def test_interpolate_decode_perf_curve_preserves_fast_aligned_buckets():
+    anchors = [(6, 7.0), (192, 9.5), (384, 9.4), (768, 13.0)]  # faster aligned bucket at 384
     all_buckets = [6, 96, 192, 288, 384, 576, 768]
     curve = interpolate_decode_perf_curve(anchors=anchors, all_buckets=all_buckets)
     sizes = [g for g, _ in curve]
-    times = [t for _, t in curve]
     assert sizes == all_buckets
-    # Monotone non-decreasing despite noisy dip at 384.
-    assert all(a <= b for a, b in zip(times, times[1:]))
-    assert dict(curve)[384] == pytest.approx(9.5)
-    assert dict(curve)[576] == pytest.approx(11.25)
+    # Fast tile-aligned bucket at 384 is preserved rather than artificially clamped upward.
+    assert dict(curve)[384] == pytest.approx(9.4)
+    assert dict(curve)[576] == pytest.approx(11.2)
 
 
 def test_online_mtp_varlen_high_conf_vs_low_conf_and_slope_adaptation():
