@@ -1594,11 +1594,13 @@ class DeepseekV4AttnBackend(
 
                 extend_seq_lens_2d, extend_start_loc_2d, stride_2d = ragged_2d_spec
                 slots_2d = int(extend_seq_lens_2d.shape[0])
-                req_to_compact, compact_to_2d, lens_2d = build_ragged_2d_maps(
-                    extend_seq_lens=extend_seq_lens_2d,
-                    extend_start_loc=extend_start_loc_2d,
-                    compact_seq_lens=c_seq_lens,
-                    stride=stride_2d,
+                req_to_compact, compact_to_2d, lens_2d_mqa, lens_2d_mask = (
+                    build_ragged_2d_maps(
+                        extend_seq_lens=extend_seq_lens_2d,
+                        extend_start_loc=extend_start_loc_2d,
+                        compact_seq_lens=c_seq_lens,
+                        stride=stride_2d,
+                    )
                 )
                 num_tok = int(c_seq_lens.shape[0])
                 req_full_pt = page_table.index_select(
@@ -1624,7 +1626,8 @@ class DeepseekV4AttnBackend(
                     stride=stride_2d,
                     req_to_compact=req_to_compact,
                     compact_to_2d=compact_to_2d,
-                    lens_2d=lens_2d,
+                    lens_2d_mqa=lens_2d_mqa,
+                    lens_2d_mask=lens_2d_mask,
                     page_table_req=page_table_req,
                     page_table_flat=page_table_flat,
                 )

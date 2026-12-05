@@ -234,6 +234,7 @@ class TargetVerifyExecutor:
             out=out,
             stride=stride,
             fill_value=0.0,
+            extend_start_loc=layout.extend_start_loc.to(device=compact.device),
         )
 
     def accept_and_finalize(

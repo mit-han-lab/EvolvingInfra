@@ -184,7 +184,8 @@ class Ragged2DIndexerPlan:
     stride: int
     req_to_compact: torch.Tensor  # [slots * stride] int32, -1 on pad
     compact_to_2d: torch.Tensor  # [num_tokens] int64
-    lens_2d: torch.Tensor  # [slots, stride] int32, 0 on pad
+    lens_2d_mqa: torch.Tensor  # [slots, stride] int32, monotone trailing fill; 0 on empty slot
+    lens_2d_mask: torch.Tensor  # [slots, stride] int32, 0 on every padded column
     page_table_req: torch.Tensor  # [slots, num_index_pages] int32
     page_table_flat: torch.Tensor  # [slots * stride, num_index_pages] int32
 
@@ -195,7 +196,8 @@ class Ragged2DIndexerPlan:
         )
         self.req_to_compact.copy_(other.req_to_compact)
         self.compact_to_2d.copy_(other.compact_to_2d)
-        self.lens_2d.copy_(other.lens_2d)
+        self.lens_2d_mqa.copy_(other.lens_2d_mqa)
+        self.lens_2d_mask.copy_(other.lens_2d_mask)
         self.page_table_req.copy_(other.page_table_req)
         self.page_table_flat.copy_(other.page_table_flat)
 
@@ -245,7 +247,7 @@ class PagedIndexerMetadata:
             self.mqa_logits_budget_bytes = None
             self.rows_per_chunk = None
             self.deep_gemm_metadata = get_paged_mqa_logits_metadata(
-                self.ragged_2d_plan.lens_2d,
+                self.ragged_2d_plan.lens_2d_mqa,
                 self.compressed_page_size,
                 deep_gemm.get_num_sms(),
             )
@@ -332,7 +334,7 @@ class PagedIndexerMetadata:
 
             if self.ragged_2d_plan is not None:
                 self.topk_metadata = plan_topk_v2(
-                    self.ragged_2d_plan.lens_2d.reshape(-1)
+                    self.ragged_2d_plan.lens_2d_mask.reshape(-1)
                 )
             else:
                 self.topk_metadata = plan_topk_v2(self.compressed_seq_lens)

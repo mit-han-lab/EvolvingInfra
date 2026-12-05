@@ -582,30 +582,43 @@ def test_build_ragged_2d_maps_and_scatter_exact():
         num_tokens = 15
         compact_lens = torch.arange(101, 101 + num_tokens, dtype=torch.int32, device=dev)
 
-        req_to_compact, compact_to_2d, lens_2d = build_ragged_2d_maps(
-            extend_seq_lens=vlens,
-            extend_start_loc=starts,
-            compact_seq_lens=compact_lens,
-            stride=stride,
+        req_to_compact, compact_to_2d, lens_2d_mqa, lens_2d_mask = (
+            build_ragged_2d_maps(
+                extend_seq_lens=vlens,
+                extend_start_loc=starts,
+                compact_seq_lens=compact_lens,
+                stride=stride,
+            )
         )
         assert req_to_compact.shape == (slots * stride,)
         assert compact_to_2d.shape == (num_tokens,)
-        assert lens_2d.shape == (slots, stride)
+        assert lens_2d_mqa.shape == (slots, stride)
+        assert lens_2d_mask.shape == (slots, stride)
 
-        # Every live compact row maps bijectively into its (b, j) slot and pad slots have lens==0.
+        # Every live compact row maps bijectively into its (b, j) slot;
+        # lens_2d_mask is 0 on all pad columns; lens_2d_mqa pads trailing cols of
+        # active partial requests with their last valid length (monotone for
+        # DeepGEMM get_paged_mqa_logits_metadata) while empty pad slots stay 0.
         for b in range(slots):
             v = int(vlens[b])
             st = int(starts[b])
+            expected_last = int(compact_lens[st + min(v, stride) - 1]) if v > 0 else 0
             for j in range(stride):
                 idx2d = b * stride + j
                 if j < v:
                     t = st + j
                     assert int(req_to_compact[idx2d]) == t
                     assert int(compact_to_2d[t]) == idx2d
-                    assert int(lens_2d[b, j]) == int(compact_lens[t])
+                    assert int(lens_2d_mask[b, j]) == int(compact_lens[t])
+                    assert int(lens_2d_mqa[b, j]) == int(compact_lens[t])
                 else:
                     assert int(req_to_compact[idx2d]) == -1
-                    assert int(lens_2d[b, j]) == 0
+                    assert int(lens_2d_mask[b, j]) == 0
+                    assert int(lens_2d_mqa[b, j]) == expected_last
+            # Every active row must be monotone non-decreasing across stride.
+            row_mqa = lens_2d_mqa[b].tolist()
+            assert row_mqa == sorted(row_mqa)
+            assert row_mqa[-1] == expected_last
 
         # Scatter queries/scales/weights and verify exact round-trip gather.
         q_fp4 = torch.randint(-120, 120, (num_tokens, 1, heads, hdim), dtype=torch.int8, device=dev)
@@ -646,7 +659,8 @@ def test_ragged_2d_indexer_plan_copy_inplace():
             stride=6,
             req_to_compact=torch.full((24,), val, dtype=torch.int32),
             compact_to_2d=torch.full((12,), val, dtype=torch.int64),
-            lens_2d=torch.full((4, 6), val, dtype=torch.int32),
+            lens_2d_mqa=torch.full((4, 6), val, dtype=torch.int32),
+            lens_2d_mask=torch.full((4, 6), val, dtype=torch.int32),
             page_table_req=torch.full((4, 8), val, dtype=torch.int32),
             page_table_flat=torch.full((24, 8), val, dtype=torch.int32),
         )
@@ -656,7 +670,8 @@ def test_ragged_2d_indexer_plan_copy_inplace():
     dst_ptrs = (
         dst.req_to_compact.data_ptr(),
         dst.compact_to_2d.data_ptr(),
-        dst.lens_2d.data_ptr(),
+        dst.lens_2d_mqa.data_ptr(),
+        dst.lens_2d_mask.data_ptr(),
         dst.page_table_req.data_ptr(),
         dst.page_table_flat.data_ptr(),
     )
@@ -664,11 +679,13 @@ def test_ragged_2d_indexer_plan_copy_inplace():
     assert (
         dst.req_to_compact.data_ptr(),
         dst.compact_to_2d.data_ptr(),
-        dst.lens_2d.data_ptr(),
+        dst.lens_2d_mqa.data_ptr(),
+        dst.lens_2d_mask.data_ptr(),
         dst.page_table_req.data_ptr(),
         dst.page_table_flat.data_ptr(),
     ) == dst_ptrs
-    assert torch.all(dst.lens_2d == 7)
+    assert torch.all(dst.lens_2d_mqa == 7)
+    assert torch.all(dst.lens_2d_mask == 7)
     assert torch.all(dst.page_table_flat == 7)
 
 
@@ -702,3 +719,32 @@ def test_tight_ragged_capture_slots_min_avg_len_3_5():
     assert tight_ragged_capture_slots(480, max_bs=160, req_width=6, min_avg_len=3.0) == 160
     assert tight_ragged_capture_slots(480, max_bs=160, req_width=6, min_avg_len=3.5) == 138
     assert tight_ragged_capture_slots(560, max_bs=160, req_width=6, min_avg_len=3.5) == 160
+
+
+def test_scatter_compact_to_strided_extend_start_loc_parity():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for Triton scatter_compact_to_strided_into")
+    from decoupled_engine.kernels.ops.speculative.dspark.dspark_verify_window import (
+        scatter_compact_to_strided_into,
+    )
+
+    device = "cuda"
+    vlens = torch.tensor([6, 2, 5, 1, 4], dtype=torch.int32, device=device)
+    starts = torch.cumsum(vlens, dim=0, dtype=torch.int32) - vlens
+    total_q = int(vlens.sum().item())
+    stride, dim = 6, 128
+    compact = torch.randn((total_q, dim), dtype=torch.bfloat16, device=device)
+    out_ref = torch.empty((vlens.numel() * stride, dim), dtype=torch.bfloat16, device=device)
+    out_fast = torch.empty_like(out_ref)
+    scatter_compact_to_strided_into(
+        compact=compact, verify_lens=vlens, out=out_ref, stride=stride, fill_value=0.0
+    )
+    scatter_compact_to_strided_into(
+        compact=compact,
+        verify_lens=vlens,
+        out=out_fast,
+        stride=stride,
+        fill_value=0.0,
+        extend_start_loc=starts,
+    )
+    assert torch.equal(out_ref, out_fast)

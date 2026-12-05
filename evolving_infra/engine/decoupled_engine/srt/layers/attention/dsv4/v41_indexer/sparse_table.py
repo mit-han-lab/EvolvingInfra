@@ -374,12 +374,12 @@ class SparseTableBackend:
             (q_fp4_2d, q_sf_2d),
             data.k_cache,
             weights_2d,
-            plan.lens_2d,
+            plan.lens_2d_mqa,
             plan.page_table_req,
             metadata.deep_gemm_metadata,
             metadata.max_compressed_seq_len,
         )
-        lens_2d_flat = plan.lens_2d.reshape(-1)
+        lens_2d_flat = plan.lens_2d_mask.reshape(-1)
         main_stream = torch.cuda.current_stream()
         self.alt_stream.wait_stream(main_stream)
         logits_2d.record_stream(self.alt_stream)

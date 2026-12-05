@@ -1,6 +1,8 @@
 # Adapted from SGLang python/sglang/kernels/ops/speculative/dspark/dspark_verify_window.py (commit 297e54fd10), modified for evolving-infra.
 from __future__ import annotations
 
+from typing import Optional
+
 import msgspec
 import torch
 import triton
@@ -610,8 +612,8 @@ def _scatter_compact_to_strided_kernel(
     dblk = tl.program_id(1)
     i = o // stride
     w = o % stride
-    vl_i = tl.load(verify_lens_ptr + i)
-    start_i = tl.load(start_ptr + i)
+    vl_i = tl.load(verify_lens_ptr + i).to(tl.int64)
+    start_i = tl.load(start_ptr + i).to(tl.int64)
     d = dblk * BLOCK_D + tl.arange(0, BLOCK_D)
     dmask = d < dim
     in_range = w < vl_i
@@ -628,12 +630,17 @@ def scatter_compact_to_strided_into(
     out: torch.Tensor,
     stride: int,
     fill_value: float,
+    extend_start_loc: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     dim = compact.shape[1]
     fill_value = float(fill_value) if out.dtype.is_floating_point else int(fill_value)
     compact = compact.contiguous()
-    verify_lens = verify_lens.to(dtype=torch.int64).contiguous()
-    start = (torch.cumsum(verify_lens, dim=0) - verify_lens).contiguous()
+    if extend_start_loc is not None:
+        verify_lens = verify_lens.contiguous()
+        start = extend_start_loc.contiguous()
+    else:
+        verify_lens = verify_lens.to(dtype=torch.int64).contiguous()
+        start = (torch.cumsum(verify_lens, dim=0) - verify_lens).contiguous()
     n_out = out.shape[0]
     BLOCK_D = 1024
     grid = (n_out, triton.cdiv(dim, BLOCK_D))
@@ -668,6 +675,7 @@ def scatter_compact_to_strided_triton(
         out=out,
         stride=stride,
         fill_value=fill_value,
+        extend_start_loc=layout.extend_start_loc.to(device=device),
     )
 
 
