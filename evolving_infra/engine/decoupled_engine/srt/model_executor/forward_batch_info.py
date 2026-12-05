@@ -979,6 +979,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         spec_mrope_positions: Optional[torch.Tensor] = None,
         kv_loc_plan: Optional[KVLocPlan] = None,
         write_cols: Optional[Cols] = None,
+        precomputed_write_ids: Optional[torch.Tensor] = None,
     ):
         # init_new must not mutate the input ScheduleBatch; per-forward
         # overrides go through explicit keyword arguments.
@@ -1152,7 +1153,12 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         translator = model_runner.kv_index_translator
         if kv_loc_plan is None:
             kv_loc_plan = translator.own_plan(ret)
-        kv_loc_plan.bind(ret, translator, cols=write_cols)
+        kv_loc_plan.bind(
+            ret,
+            translator,
+            cols=write_cols,
+            precomputed_write_ids=precomputed_write_ids,
+        )
 
         if envs.SGLANG_KV_CANARY_ENABLE_TOKEN_ORACLE.get():
             hashed = _hash_rids_to_tensor(

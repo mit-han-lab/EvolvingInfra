@@ -3274,6 +3274,26 @@ class Envs:
     # while sitting idle at lockstep MegaMoE barriers. Also guards ForwardRuntimeEstimator
     # against MegaMoE barrier wait pollution on non-busiest ranks. Default off.
     SGLANG_OPT_DSV41_MTP_VARLEN_DP_GLOBAL_FILL = EnvBool(False)
+    # Opt-in: use low-quantile (p15 over 32-step window) estimators for non-negative
+    # sampler_ms (draft+accept) and context_offset in OnlineMtpVarlenPlanner so EP24
+    # MegaMoE L0 barrier-spin noise does not inflate sampler_ms and oversize buckets.
+    # Default off.
+    SGLANG_OPT_DSV41_MTP_VARLEN_MIN_ESTIMATOR = EnvBool(False)
+    # Opt-in: fuse ragged verify top-k length scheduling + qo_indptr into a single
+    # Triton launch with persistent scratch buffers, reuse scratch buffers in
+    # build_ragged_verify_window_triton, skip redundant kv_loc_plan._cols recomputation
+    # on non-translated FULL pools, and batch sampling-accept ragged buffer staging.
+    # 100% bit-exact, cuts CPU D->V launch gap. Default off.
+    SGLANG_OPT_DSV41_FAST_RAGGED_VERIFY_PREP = EnvBool(False)
+    # Opt-in: NumPy C-vectorized build_page_read_plan (releases Python GIL, pre-skips
+    # zero-stride entries) and zero-copy MooncakeReadEngine.batch_read descriptor checks
+    # to prevent background pull-importer GIL contention across lockstep EP decode ranks.
+    # Default off.
+    SGLANG_OPT_FAST_PULL_READ_PLAN = EnvBool(False)
+    # Opt-in: single-pass flag tracking, cached per-request cached_tokens_details, and
+    # finish-only spec_accept_sequence_digest in SchedulerOutputStreamer to cut per-step
+    # main-thread decode streaming CPU overhead. Default off.
+    SGLANG_OPT_FAST_OUTPUT_STREAMER = EnvBool(False)
     # Opt-in: apply GB300-profiled bit-exact FP8xFP4 MegaMoE tile overrides for decode
     # token counts (<=400 -> bm=128/sbm=32, 401..768 -> bm=192/sbm=32; leaves prefill
     # >768 and explicit DG_MEGA_MOE_TILES untouched). Default off.

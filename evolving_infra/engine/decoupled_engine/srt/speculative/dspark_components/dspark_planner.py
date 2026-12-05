@@ -169,6 +169,7 @@ class DSparkVerifyPlanner:
                 gamma=self.gamma,
                 min_verify_ratio=envs.SGLANG_OPT_DSV41_MTP_VARLEN_MIN_VERIFY_RATIO.get(),
                 use_const_residual=envs.SGLANG_OPT_DSV41_MTP_VARLEN_CONST_RESIDUAL.get(),
+                use_min_estimator=envs.SGLANG_OPT_DSV41_MTP_VARLEN_MIN_ESTIMATOR.get(),
             )
             self._is_verify_all = False
             relay_lag_steps = (
@@ -580,6 +581,28 @@ class DSparkVerifyPlanner:
                     )
                     self._uniform_layout_cache[cache_key] = cached
                 return cached
+            if (
+                envs.SGLANG_OPT_DSV41_FAST_RAGGED_VERIFY_PREP.get()
+                and confidence.is_cuda
+                and not self._tp_sync.enabled(SpecTpSyncSite.DSPARK_PLAN)
+            ):
+                from decoupled_engine.kernels.ops.speculative.dspark.dspark_schedule import (
+                    schedule_verify_lens_and_qo_triton,
+                )
+
+                fused = schedule_verify_lens_and_qo_triton(
+                    confidence=confidence,
+                    budget=local_budget,
+                    cfg=self._schedule_cfg,
+                )
+                if fused is not None:
+                    verify_lens, qo_indptr = fused
+                    return RaggedVerifyLayout(
+                        verify_lens=verify_lens,
+                        graph_num_tokens=graph_num_tokens,
+                        extend_start_loc=qo_indptr[:-1],
+                        qo_indptr_device=qo_indptr,
+                    )
             verify_lens = ScheduleVerifyLensTopk.execute(
                 confidence=confidence,
                 budget=local_budget,
@@ -653,6 +676,28 @@ class DSparkVerifyPlanner:
                     )
                     self._uniform_layout_cache[cache_key] = cached
                 return cached
+            if (
+                envs.SGLANG_OPT_DSV41_FAST_RAGGED_VERIFY_PREP.get()
+                and confidence.is_cuda
+                and not self._tp_sync.enabled(SpecTpSyncSite.DSPARK_PLAN)
+            ):
+                from decoupled_engine.kernels.ops.speculative.dspark.dspark_schedule import (
+                    schedule_verify_lens_and_qo_triton,
+                )
+
+                fused = schedule_verify_lens_and_qo_triton(
+                    confidence=confidence,
+                    budget=local_budget,
+                    cfg=self._schedule_cfg,
+                )
+                if fused is not None:
+                    verify_lens, qo_indptr = fused
+                    return RaggedVerifyLayout(
+                        verify_lens=verify_lens,
+                        graph_num_tokens=graph_num_tokens,
+                        extend_start_loc=qo_indptr[:-1],
+                        qo_indptr_device=qo_indptr,
+                    )
             verify_lens = ScheduleVerifyLensTopk.execute(
                 confidence=confidence,
                 budget=local_budget,

@@ -170,18 +170,42 @@ class SchedulerOutputStreamer:
         skip_req: Optional[Req] = None,
         is_idle_batch: bool = False,
     ):
-        return_hidden_states = any(
-            req.return_hidden_states for req in reqs if req is not skip_req
-        )
-        return_routed_experts = any(
-            req.return_routed_experts for req in reqs if req is not skip_req
-        )
-        return_indexer_topk = any(
-            req.return_indexer_topk for req in reqs if req is not skip_req
-        )
-        return_sampling_mask = any(
-            req.return_sampling_mask for req in reqs if req is not skip_req
-        )
+        fast_mode = envs.SGLANG_OPT_FAST_OUTPUT_STREAMER.get()
+        if fast_mode:
+            return_hidden_states = False
+            return_routed_experts = False
+            return_indexer_topk = False
+            return_sampling_mask = False
+            for req in reqs:
+                if req is skip_req:
+                    continue
+                if not return_hidden_states and req.return_hidden_states:
+                    return_hidden_states = True
+                if not return_routed_experts and req.return_routed_experts:
+                    return_routed_experts = True
+                if not return_indexer_topk and req.return_indexer_topk:
+                    return_indexer_topk = True
+                if not return_sampling_mask and req.return_sampling_mask:
+                    return_sampling_mask = True
+            hicache_storage_on = self.enable_hicache_storage()
+            storage_backend_type = (
+                self._get_storage_backend_type() if hicache_storage_on else None
+            )
+        else:
+            return_hidden_states = any(
+                req.return_hidden_states for req in reqs if req is not skip_req
+            )
+            return_routed_experts = any(
+                req.return_routed_experts for req in reqs if req is not skip_req
+            )
+            return_indexer_topk = any(
+                req.return_indexer_topk for req in reqs if req is not skip_req
+            )
+            return_sampling_mask = any(
+                req.return_sampling_mask for req in reqs if req is not skip_req
+            )
+            hicache_storage_on = False
+            storage_backend_type = None
 
         acc = _GenerationStreamAccumulator(
             return_logprob=return_logprob,
@@ -202,7 +226,17 @@ class SchedulerOutputStreamer:
             ),
             rust_server_mode=self.rust_server is not None,
             current_weight_version=get_serving().weight_version,
+            fast_mode=fast_mode,
+            hicache_storage_on=hicache_storage_on,
+            storage_backend_type=storage_backend_type,
         )
+        log_time_stats = (
+            get_parallel().attn_tp_rank == 0
+            and get_observability().enable_request_time_stats_logging
+            if fast_mode
+            else None
+        )
+        sched_tracer = self.sched_tracer
         for req in reqs:
             if req is skip_req:
                 continue
@@ -212,8 +246,15 @@ class SchedulerOutputStreamer:
                 continue
 
             acc.accept(req=req)
-            self._maybe_log_time_stats(req=req)
-            self._maybe_trace_request(req=req)
+            if fast_mode:
+                if req.finished():
+                    if log_time_stats:
+                        req.log_time_stats()
+                    if sched_tracer is not None:
+                        sched_tracer.on_request_finish(req=req)
+            else:
+                self._maybe_log_time_stats(req=req)
+                self._maybe_trace_request(req=req)
 
         if (
             self.has_additional_customized_info
@@ -429,8 +470,18 @@ class _GenerationStreamAccumulator:
     # Rust server mode: by row, the decode latency of a finished non-streaming
     # request, whose first token the Rust frontend does not see.
     decode_latencies: dict = field(default_factory=dict)
+    fast_mode: bool = False
+    hicache_storage_on: bool = False
+    storage_backend_type: Optional[str] = None
+    _spec_enabled: bool = False
+    _has_vision_flops: bool = False
+    _has_image_pairs: bool = False
+    _has_beam: bool = False
+    _has_weight_versions: bool = False
+    _has_late_d: bool = False
 
     def __post_init__(self) -> None:
+        self._spec_enabled = not self.spec_algorithm.is_none()
         if self.return_hidden_states:
             self.output_hidden_states = []
         if self.return_routed_experts:
@@ -461,10 +512,37 @@ class _GenerationStreamAccumulator:
         # Only the leader is ever streamed, and only at group finish.
         return req.is_beam_leader and req.finished()
 
+    def _fast_cached_tokens_details(self, req: Req) -> Optional[CachedTokensDetails]:
+        dev = req.cached_tokens_device
+        host = req.cached_tokens_host
+        stor = req.cached_tokens_storage
+        tot = req.cached_tokens
+        hicache = self.hicache_storage_on
+        cache_key = (dev, host, stor, tot, hicache)
+        prev = getattr(req, "_cached_tokens_details_cache", None)
+        if prev is not None and prev[0] == cache_key:
+            return prev[1]
+        if dev > 0 or host > 0 or stor > 0:
+            details: CachedTokensDetails = {"device": dev, "host": host}
+            if stor > 0 or hicache:
+                details["storage"] = stor
+            if hicache:
+                details["storage_backend"] = self.storage_backend_type
+        elif tot > 0:
+            details = {"device": tot, "host": 0}
+        else:
+            details = None
+        try:
+            req._cached_tokens_details_cache = (cache_key, details)
+        except AttributeError:
+            pass
+        return details
+
     def accept(self, *, req: Req) -> None:
         if req.beam_group is not None and not self._beam_admits(req=req):
             return
-        if req.finished():
+        is_finished = req.finished()
+        if is_finished:
             assert not req.finished_output
             req.finished_output = True
             if req.finished_len is None:
@@ -488,7 +566,7 @@ class _GenerationStreamAccumulator:
                     or (req.send_token_offset == 0 and num_unsent > 0)
                 )
 
-                if should_output:
+                if should_output and req.sampling_params.stop_strs:
                     # check_match_stop_str_prefix if  tail_str's suffix match stop_str prefix
                     should_output &= not req.check_match_stop_str_prefix()
             else:
@@ -499,6 +577,7 @@ class _GenerationStreamAccumulator:
         if not should_output:
             return
 
+        fast = self.fast_mode
         send_token_offset = req.send_token_offset
         send_output_token_logprobs_offset = req.send_output_token_logprobs_offset
         self.rids.append(req.rid)
@@ -508,18 +587,21 @@ class _GenerationStreamAccumulator:
         )
         # Exclude the tokens after stop condition
         output_ids_ = req.output_ids_through_stop
+        output_len = len(output_ids_)
         self.output_ids.append(output_ids_[send_token_offset:])
-        req.send_token_offset = len(output_ids_)
+        req.send_token_offset = output_len
         self.prompt_tokens.append(len(req.origin_input_ids))
         # A verified token block can extend past the stop position. Report
         # reasoning usage only within the same prefix as completion usage.
-        self.reasoning_tokens.append(min(req.reasoning_tokens, len(output_ids_)))
+        self.reasoning_tokens.append(min(req.reasoning_tokens, output_len))
         self.cached_tokens.append(req.cached_tokens)
         # Index-aligned with the batch items so mixed batches resolve per-item
         # on the tokenizer side; None for non-beam items and aborted groups.
         beam_output = (
             pack_beam_search_output(req) if req.beam_group is not None else None
         )
+        if beam_output is not None:
+            self._has_beam = True
         self.beam_search_output.append(beam_output)
 
         if not self.rust_server_mode:
@@ -536,23 +618,32 @@ class _GenerationStreamAccumulator:
             self.decode_ids_list.append(decode_ids[req.send_decode_id_offset :])
             req.send_decode_id_offset = len(decode_ids)
             self.read_offsets.append(read_offset)
-            self.skip_special_tokens.append(req.sampling_params.skip_special_tokens)
-            self.spaces_between_special_tokens.append(
-                req.sampling_params.spaces_between_special_tokens
-            )
-            self.no_stop_trim.append(req.sampling_params.no_stop_trim)
+            sp = req.sampling_params
+            self.skip_special_tokens.append(sp.skip_special_tokens)
+            self.spaces_between_special_tokens.append(sp.spaces_between_special_tokens)
+            self.no_stop_trim.append(sp.no_stop_trim)
             self.completion_tokens.append(
                 beam_completion_tokens(beam_output)
                 if beam_output is not None
-                else len(output_ids_)
+                else output_len
             )
 
             # Collect detailed cache breakdown if available
-            self.cached_tokens_details.append(self.get_cached_tokens_details(req))
+            self.cached_tokens_details.append(
+                self._fast_cached_tokens_details(req)
+                if fast
+                else self.get_cached_tokens_details(req)
+            )
 
         # Cumulative vision work performed by this worker.
-        self.vision_matmul_flops.append(getattr(req, "vision_matmul_flops", 0))
-        self.image_attention_pairs.append(getattr(req, "image_attention_pairs", 0))
+        vmf = getattr(req, "vision_matmul_flops", 0)
+        if vmf:
+            self._has_vision_flops = True
+        self.vision_matmul_flops.append(vmf)
+        iap = getattr(req, "image_attention_pairs", 0)
+        if iap:
+            self._has_image_pairs = True
+        self.image_attention_pairs.append(iap)
         # Multimodal prompt token counts. In disagg decode mode the prefill node
         # already computed these and transferred them via the metadata buffer
         # (req.mm_*), so prefer the pre-stored values; otherwise compute them
@@ -563,14 +654,15 @@ class _GenerationStreamAccumulator:
         self.video_tokens.append(video_t)
 
         self.retraction_counts.append(req.retraction_count)
-        if req.finished():
-            self.weight_versions.append(
-                compute_weight_version_spans(
-                    req.weight_version_events,
-                    current_version=self.current_weight_version,
-                    num_output_tokens=len(output_ids_),
-                )
+        if is_finished:
+            wv = compute_weight_version_spans(
+                req.weight_version_events,
+                current_version=self.current_weight_version,
+                num_output_tokens=output_len,
             )
+            if wv:
+                self._has_weight_versions = True
+            self.weight_versions.append(wv)
             if self.rust_server_mode and not req.stream:
                 latency = _scheduler_decode_latency(req.time_stats)
                 if latency is not None:
@@ -578,11 +670,14 @@ class _GenerationStreamAccumulator:
         else:
             self.weight_versions.append(None)
         # Late D (LC-7); stand-in requests may lack the field.
-        self.late_d_outcomes.append(getattr(req, "late_d_outcome", None))
+        ldo = getattr(req, "late_d_outcome", None)
+        if ldo:
+            self._has_late_d = True
+        self.late_d_outcomes.append(ldo)
 
         self.time_stats.append(req.time_stats)
 
-        if not self.spec_algorithm.is_none():
+        if self._spec_enabled:
             self.spec_verify_ct.append(req.spec_verify_ct)
             self.spec_num_correct_drafts.append(req.spec_num_correct_drafts)
             if self.enable_eagle_strict_replay:
@@ -590,7 +685,9 @@ class _GenerationStreamAccumulator:
             self.spec_num_block_accept_tokens.append(req.spec_num_block_accept_tokens)
             self.spec_num_cap_tokens.append(req.spec_num_cap_tokens)
             self.spec_correct_drafts_histogram.append(req.spec_correct_drafts_histogram)
-            self.spec_accept_sequence_digest.append(req.spec_accept_sequence_digest())
+            self.spec_accept_sequence_digest.append(
+                req.spec_accept_sequence_digest() if (not fast or is_finished) else None
+            )
             self.spec_synthetic_oracle_stats.append(req.spec_synthetic_oracle_stats())
             self.spec_cap_lens_histogram.append(req.spec_cap_lens_histogram)
 
@@ -780,10 +877,22 @@ class _GenerationStreamAccumulator:
             cached_tokens_details=self.cached_tokens_details,
             image_tokens=self.image_tokens,
             vision_matmul_flops=(
-                self.vision_matmul_flops if any(self.vision_matmul_flops) else None
+                self.vision_matmul_flops
+                if (
+                    self._has_vision_flops
+                    if self.fast_mode
+                    else any(self.vision_matmul_flops)
+                )
+                else None
             ),
             image_attention_pairs=(
-                self.image_attention_pairs if any(self.image_attention_pairs) else None
+                self.image_attention_pairs
+                if (
+                    self._has_image_pairs
+                    if self.fast_mode
+                    else any(self.image_attention_pairs)
+                )
+                else None
             ),
             audio_tokens=self.audio_tokens,
             video_tokens=self.video_tokens,
@@ -831,14 +940,26 @@ class _GenerationStreamAccumulator:
             # non-beam traffic pays no carrier cost.
             beam_search_output=(
                 self.beam_search_output
-                if any(x is not None for x in self.beam_search_output)
+                if (
+                    self._has_beam
+                    if self.fast_mode
+                    else any(x is not None for x in self.beam_search_output)
+                )
                 else None
             ),
             weight_versions=(
-                self.weight_versions if any(self.weight_versions) else None
+                self.weight_versions
+                if (
+                    self._has_weight_versions
+                    if self.fast_mode
+                    else any(self.weight_versions)
+                )
+                else None
             ),
             late_d_outcomes=(
-                self.late_d_outcomes if any(self.late_d_outcomes) else None
+                self.late_d_outcomes
+                if (self._has_late_d if self.fast_mode else any(self.late_d_outcomes))
+                else None
             ),
             dp_ranks=dp_ranks,
         )

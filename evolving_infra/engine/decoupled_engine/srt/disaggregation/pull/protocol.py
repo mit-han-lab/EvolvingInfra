@@ -419,6 +419,21 @@ def build_page_read_plan(
         raise ProtocolError(
             f"entry count mismatch: local {len(local.ptrs)} vs remote {len(remote.ptrs)}"
         )
+    from decoupled_engine.srt.environ import envs
+
+    if envs.SGLANG_OPT_FAST_PULL_READ_PLAN.get():
+        if len(local_pages) != len(remote_pages):
+            raise ProtocolError(
+                f"page count mismatch: src {len(remote_pages)} vs dst {len(local_pages)}"
+            )
+        if not local_pages or not local.ptrs:
+            return [], [], []
+        return _build_page_read_plan_numpy(
+            local=local,
+            remote=remote,
+            local_pages=local_pages,
+            remote_pages=remote_pages,
+        )
     runs = _contiguous_runs(remote_pages, local_pages)
     local_ptrs: List[int] = []
     remote_ptrs: List[int] = []
@@ -435,6 +450,58 @@ def build_page_read_plan(
             remote_ptrs.append(rbase + r0 * stride)
             lengths.append(n * stride)
     return local_ptrs, remote_ptrs, lengths
+
+
+def _build_page_read_plan_numpy(
+    *,
+    local: PoolRegion,
+    remote: PoolRegion,
+    local_pages: Sequence[int],
+    remote_pages: Sequence[int],
+) -> Tuple[List[int], List[int], List[int]]:
+    """NumPy C-vectorized build_page_read_plan (releases Python GIL during array math
+    and filters zero-stride entries up front so batch_read skips O(N) zero scans)."""
+    import numpy as np
+
+    n_entries = len(local.ptrs)
+    l_strides = np.asarray(local.page_nbytes, dtype=np.int64)
+    r_strides = np.asarray(remote.page_nbytes, dtype=np.int64)
+    if l_strides.shape != r_strides.shape or not np.array_equal(l_strides, r_strides):
+        for e in range(n_entries):
+            stride = int(local.page_nbytes[e])
+            if stride != int(remote.page_nbytes[e]):
+                raise ProtocolError(
+                    f"entry {e}: page stride {stride}!={remote.page_nbytes[e]}"
+                )
+        raise ProtocolError("entry stride shape mismatch")
+
+    src = np.asarray(remote_pages, dtype=np.int64)
+    dst = np.asarray(local_pages, dtype=np.int64)
+    if src.size == 0:
+        return [], [], []
+    if src.size == 1:
+        r0 = src.astype(np.uint64)
+        l0 = dst.astype(np.uint64)
+        cnt = np.ones((1,), dtype=np.uint64)
+    else:
+        breaks = np.empty(src.size, dtype=np.bool_)
+        breaks[0] = True
+        breaks[1:] = (np.diff(src) != 1) | (np.diff(dst) != 1)
+        idx = np.flatnonzero(breaks)
+        r0 = src[idx].astype(np.uint64)
+        l0 = dst[idx].astype(np.uint64)
+        cnt = np.diff(np.append(idx, src.size)).astype(np.uint64)
+
+    nz = l_strides > 0
+    if not np.any(nz):
+        return [], [], []
+    st = l_strides[nz].astype(np.uint64)[:, None]
+    lb = np.asarray(local.ptrs, dtype=np.uint64)[nz][:, None]
+    rb = np.asarray(remote.ptrs, dtype=np.uint64)[nz][:, None]
+    lp = (lb + l0[None, :] * st).ravel().tolist()
+    rp = (rb + r0[None, :] * st).ravel().tolist()
+    ln = (cnt[None, :] * st).ravel().tolist()
+    return lp, rp, ln
 
 
 def build_item_read_plan(

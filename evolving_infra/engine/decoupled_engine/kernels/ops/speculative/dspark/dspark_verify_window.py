@@ -11,6 +11,7 @@ import triton.language as tl
 from decoupled_engine.kernels.ops.speculative.cache_locs import assign_extend_cache_locs_func
 from decoupled_engine.kernels.ops.speculative.dspark.dispatch import inputs_on_cuda
 from decoupled_engine.kernels.ops.speculative.dspark.dspark_attn_metadata import swa_ring_rows
+from decoupled_engine.srt.environ import envs
 from decoupled_engine.srt.managers.schedule_batch import ScheduleBatch
 from decoupled_engine.srt.speculative.ragged_verify import RaggedVerifyLayout
 from decoupled_engine.srt.utils import (
@@ -18,6 +19,10 @@ from decoupled_engine.srt.utils import (
 )
 
 _is_npu = is_npu()
+
+# 2-slot persistent scratch ring per (device, cache_dtype) for
+# SGLANG_OPT_DSV41_FAST_RAGGED_VERIFY_PREP (avoids 4 torch.empty allocations/step).
+_RAGGED_WINDOW_SCRATCH: dict[tuple[object, torch.dtype], list[object]] = {}
 
 
 class RaggedVerifyWindow(msgspec.Struct, frozen=True):
@@ -280,15 +285,67 @@ def build_ragged_verify_window_triton(
         and verify_cache_loc_2d.shape[1] >= verify_num_draft_tokens
         and bs <= 1 << (_SEARCH_NBITS - 1)
     ):
-        qo_indptr = layout.qo_indptr_device.contiguous()
-        prefix_i64 = prefix_lens.to(device=device, dtype=torch.int64).contiguous()
-        cache_2d = verify_cache_loc_2d.contiguous()
-        db_ids = draft_block_ids.to(device=device, dtype=torch.int64).contiguous()
-        d_toks = draft_tokens.to(device=device, dtype=torch.int64).contiguous()
-        positions = torch.empty(padded_total, dtype=torch.int64, device=device)
-        verify_cache_loc = torch.empty(padded_total, dtype=cache_2d.dtype, device=device)
-        verify_ids = torch.empty(padded_total, dtype=torch.int64, device=device)
-        window_index = torch.empty(padded_total, dtype=torch.int64, device=device)
+        qo_indptr = (
+            layout.qo_indptr_device
+            if layout.qo_indptr_device.is_contiguous()
+            else layout.qo_indptr_device.contiguous()
+        )
+        prefix_i64 = (
+            prefix_lens
+            if prefix_lens.dtype == torch.int64
+            and prefix_lens.device == qo_indptr.device
+            and prefix_lens.is_contiguous()
+            else prefix_lens.to(device=device, dtype=torch.int64).contiguous()
+        )
+        cache_2d = (
+            verify_cache_loc_2d
+            if verify_cache_loc_2d.is_contiguous()
+            else verify_cache_loc_2d.contiguous()
+        )
+        db_ids = (
+            draft_block_ids
+            if draft_block_ids.dtype == torch.int64
+            and draft_block_ids.device == qo_indptr.device
+            and draft_block_ids.is_contiguous()
+            else draft_block_ids.to(device=device, dtype=torch.int64).contiguous()
+        )
+        d_toks = (
+            draft_tokens
+            if draft_tokens.dtype == torch.int64
+            and draft_tokens.device == qo_indptr.device
+            and draft_tokens.is_contiguous()
+            else draft_tokens.to(device=device, dtype=torch.int64).contiguous()
+        )
+        if envs.SGLANG_OPT_DSV41_FAST_RAGGED_VERIFY_PREP.get():
+            skey = (qo_indptr.device, cache_2d.dtype)
+            entry = _RAGGED_WINDOW_SCRATCH.get(skey)
+            if entry is None or entry[0] < padded_total:
+                cap = max(padded_total, 2048)
+                slots = [
+                    (
+                        torch.empty(cap, dtype=torch.int64, device=qo_indptr.device),
+                        torch.empty(cap, dtype=cache_2d.dtype, device=qo_indptr.device),
+                        torch.empty(cap, dtype=torch.int64, device=qo_indptr.device),
+                        torch.empty(cap, dtype=torch.int64, device=qo_indptr.device),
+                    )
+                    for _ in range(2)
+                ]
+                entry = [cap, 0, slots]
+                _RAGGED_WINDOW_SCRATCH[skey] = entry
+            ring_idx = entry[1]
+            entry[1] = (ring_idx + 1) & 1
+            p_buf, c_buf, v_buf, w_buf = entry[2][ring_idx]
+            positions = p_buf[:padded_total]
+            verify_cache_loc = c_buf[:padded_total]
+            verify_ids = v_buf[:padded_total]
+            window_index = w_buf[:padded_total]
+        else:
+            positions = torch.empty(padded_total, dtype=torch.int64, device=device)
+            verify_cache_loc = torch.empty(
+                padded_total, dtype=cache_2d.dtype, device=device
+            )
+            verify_ids = torch.empty(padded_total, dtype=torch.int64, device=device)
+            window_index = torch.empty(padded_total, dtype=torch.int64, device=device)
         BLOCK = 256
         grid = (triton.cdiv(padded_total, BLOCK),)
         _fused_build_ragged_verify_window_kernel[grid](

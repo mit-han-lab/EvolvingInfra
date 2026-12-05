@@ -649,13 +649,19 @@ class ReaderPlane:
             imp.state = TransferState.TRANSFERRING
             if imp.timeline["first_chunk_recv_at"] is None:
                 imp.timeline["first_chunk_recv_at"] = time.time()
+            fast_plan = envs.SGLANG_OPT_FAST_PULL_READ_PLAN.get()
             for pp in chunk.pools:
-                imp.announced.setdefault(pp.pool, {}).update(
-                    zip(
-                        (int(p) for p in pp.page_indices),
-                        (int(g) for g in pp.generations),
+                if fast_plan:
+                    imp.announced.setdefault(pp.pool, {}).update(
+                        zip(pp.page_indices, pp.generations)
                     )
-                )
+                else:
+                    imp.announced.setdefault(pp.pool, {}).update(
+                        zip(
+                            (int(p) for p in pp.page_indices),
+                            (int(g) for g in pp.generations),
+                        )
+                    )
             if chunk.is_last:
                 imp.last_seq = chunk.chunk_seq
             imp.max_token_end = max(imp.max_token_end, chunk.token_end)

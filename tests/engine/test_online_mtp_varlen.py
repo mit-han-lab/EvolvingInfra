@@ -748,3 +748,137 @@ def test_scatter_compact_to_strided_extend_start_loc_parity():
         extend_start_loc=starts,
     )
     assert torch.equal(out_ref, out_fast)
+
+
+def test_wave5_flags_default_off():
+    from decoupled_engine.srt.environ import envs
+
+    assert envs.SGLANG_OPT_DSV41_MTP_VARLEN_MIN_ESTIMATOR.default is False
+    assert envs.SGLANG_OPT_DSV41_FAST_RAGGED_VERIFY_PREP.default is False
+    assert envs.SGLANG_OPT_FAST_PULL_READ_PLAN.default is False
+    assert envs.SGLANG_OPT_FAST_OUTPUT_STREAMER.default is False
+
+
+def test_fast_pull_read_plan_exact_parity(monkeypatch):
+    from decoupled_engine.srt.disaggregation.pull import protocol as wire
+    from decoupled_engine.srt.disaggregation.pull.read_engine import MooncakeReadEngine
+
+    local = wire.PoolRegion(
+        ptrs=[0x1000_0000, 0x2000_0000, 0x3000_0000, 0x4000_0000],
+        page_nbytes=[65536, 0, 4096, 16384],
+    )
+    remote = wire.PoolRegion(
+        ptrs=[0x9000_0000, 0xA000_0000, 0xB000_0000, 0xC000_0000],
+        page_nbytes=[65536, 0, 4096, 16384],
+    )
+    # Mix of contiguous runs and non-contiguous gaps.
+    r_pages = [0, 1, 2, 7, 8, 12, 13, 14, 15, 30]
+    l_pages = [10, 11, 12, 20, 21, 5, 6, 7, 8, 99]
+
+    monkeypatch.setenv("SGLANG_OPT_FAST_PULL_READ_PLAN", "0")
+    lp_ref, rp_ref, ln_ref = wire.build_page_read_plan(
+        local=local, remote=remote, local_pages=l_pages, remote_pages=r_pages
+    )
+    # Filter zero-length descriptors from reference (what MooncakeReadEngine.batch_read drops).
+    keep = [i for i, n in enumerate(ln_ref) if n != 0]
+    ref_filtered = (
+        [lp_ref[i] for i in keep],
+        [rp_ref[i] for i in keep],
+        [ln_ref[i] for i in keep],
+    )
+
+    monkeypatch.setenv("SGLANG_OPT_FAST_PULL_READ_PLAN", "1")
+    lp_fast, rp_fast, ln_fast = wire.build_page_read_plan(
+        local=local, remote=remote, local_pages=l_pages, remote_pages=r_pages
+    )
+    assert (lp_fast, rp_fast, ln_fast) == ref_filtered
+    assert 0 not in ln_fast
+
+    # Verify single-page and empty cases.
+    assert wire.build_page_read_plan(
+        local=local, remote=remote, local_pages=[5], remote_pages=[3]
+    ) == (
+        [0x1000_0000 + 5 * 65536, 0x3000_0000 + 5 * 4096, 0x4000_0000 + 5 * 16384],
+        [0x9000_0000 + 3 * 65536, 0xB000_0000 + 3 * 4096, 0xC000_0000 + 3 * 16384],
+        [65536, 4096, 16384],
+    )
+    assert wire.build_page_read_plan(
+        local=local, remote=remote, local_pages=[], remote_pages=[]
+    ) == ([], [], [])
+
+    # Verify mismatch error still raised.
+    bad_remote = wire.PoolRegion(ptrs=remote.ptrs, page_nbytes=[65536, 0, 8192, 16384])
+    with pytest.raises(wire.ProtocolError):
+        wire.build_page_read_plan(
+            local=local, remote=bad_remote, local_pages=l_pages, remote_pages=r_pages
+        )
+
+    # Verify MooncakeReadEngine.batch_read fast path passes identical descriptors.
+    seen = []
+
+    class _FakeTE:
+        def batch_transfer_sync_read(self, sess, lp, rp, ln):
+            seen.append((sess, lp, rp, ln))
+            return 0
+
+    eng = MooncakeReadEngine(te=_FakeTE())
+    assert eng.batch_read("s0", lp_ref, rp_ref, ln_ref) == 0
+    assert eng.batch_read("s0", lp_fast, rp_fast, ln_fast) == 0
+    assert seen[0] == seen[1]
+
+
+def test_online_mtp_min_estimator_rejects_barrier_spin():
+    # Pure GPU draft+accept is 1.5ms, but EP24 MegaMoE L0 barrier spin adds
+    # +4..+7ms on ~60% of steps. Low-quantile mode should recover ~1.5ms while
+    # legacy median gets inflated to ~6ms.
+    curve = [(384, 14.0), (448, 15.5), (512, 17.0), (576, 18.8)]
+    med = OnlineMtpVarlenPlanner(gamma=5, use_const_residual=True, use_min_estimator=False)
+    low = OnlineMtpVarlenPlanner(gamma=5, use_const_residual=True, use_min_estimator=True)
+    med.set_decode_perf_curve(curve)
+    low.set_decode_perf_curve(curve)
+    noisy_samplers = [1.5, 6.2, 5.8, 1.6, 7.1, 6.5, 1.5, 5.9, 6.8, 1.4, 6.1, 7.0] * 3
+    for s_ms in noisy_samplers:
+        med.update_runtime(num_seqs=100, graph_size=448, forward_ms=16.0, sampler_ms=s_ms)
+        low.update_runtime(num_seqs=100, graph_size=448, forward_ms=16.0, sampler_ms=s_ms)
+    assert med.current_sampler_ms(100) > 5.0
+    assert low.current_sampler_ms(100) <= 1.7
+
+
+def test_schedule_verify_lens_and_qo_triton_bit_exact():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for fused schedule_verify_lens_and_qo_triton")
+    from decoupled_engine.kernels.ops.speculative.dspark.dspark_schedule import (
+        schedule_verify_lens_and_qo_triton,
+        schedule_verify_lens_topk,
+    )
+    from decoupled_engine.srt.speculative.dspark_components.dspark_planner import (
+        DSparkScheduleConfig,
+    )
+
+    device = "cuda"
+    cfg = DSparkScheduleConfig(
+        gamma=5, min_verify_len=1, max_verify_len=6, survival_eps=1e-4
+    )
+    torch.manual_seed(42)
+    for bs in (1, 16, 65, 101, 160, 256):
+        conf = torch.rand((bs, 5), dtype=torch.float32, device=device)
+        # Inject exact ties, zeros, -0.0, and NaNs to stress tie-break & edge cases.
+        if bs >= 16:
+            conf[0, :] = 0.5
+            conf[1, :] = 0.5
+            conf[2, 2] = -0.0
+            conf[3, 1] = 0.0
+            conf[4, 3] = float("nan")
+        for budget in (0, 1, bs, bs * 2, bs * 5 - 3, bs * 5, bs * 6):
+            ref_vl = schedule_verify_lens_topk(
+                confidence=conf, budget=budget, cfg=cfg
+            ).to(torch.int32)
+            ref_qo = torch.zeros(bs + 1, dtype=torch.int32, device=device)
+            ref_qo[1:] = torch.cumsum(ref_vl, dim=0, dtype=torch.int32)
+            out = schedule_verify_lens_and_qo_triton(
+                confidence=conf, budget=budget, cfg=cfg
+            )
+            assert out is not None
+            vl, qo = out
+            assert torch.equal(vl, ref_vl), f"vl mismatch bs={bs} budget={budget}"
+            assert torch.equal(qo, ref_qo), f"qo mismatch bs={bs} budget={budget}"

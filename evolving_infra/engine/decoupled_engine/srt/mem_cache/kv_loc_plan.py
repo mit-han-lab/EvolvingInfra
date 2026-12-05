@@ -164,19 +164,30 @@ class KVLocPlan:
 
     # -- writes ----------------------------------------------------------------
 
-    def bind(self, batch, reader: KVIndexTranslator, *, cols: Optional[Cols] = None):
+    def bind(
+        self,
+        batch,
+        reader: KVIndexTranslator,
+        *,
+        cols: Optional[Cols] = None,
+        precomputed_write_ids: Optional[torch.Tensor] = None,
+    ):
         """Give ``batch`` (a ForwardBatch or a stand-in) this plan, the part of
         the window it writes (``cols``), and its full-attention write ids in
         `reader`'s pool. The one way a forward gets its write ids; another
         sub-pool's come from `KVIndexTranslator.write_ids`."""
         batch.kv_loc_plan = self
         batch.kv_loc_cols = cols
-        batch.out_cache_loc = self.write_ids(reader, cols=cols)
-        batch.out_cache_loc_virtual = (
-            self.virtual_write_ids(cols=cols)
-            if self.is_translated_for(reader)
-            else None
-        )
+        if precomputed_write_ids is not None and not self.is_translated_for(reader):
+            batch.out_cache_loc = precomputed_write_ids
+            batch.out_cache_loc_virtual = None
+        else:
+            batch.out_cache_loc = self.write_ids(reader, cols=cols)
+            batch.out_cache_loc_virtual = (
+                self.virtual_write_ids(cols=cols)
+                if self.is_translated_for(reader)
+                else None
+            )
         batch.out_cache_loc_is_physical = batch.out_cache_loc is not None
 
     def bind_replay(self, batch, reader: KVIndexTranslator, *, slots: torch.Tensor):

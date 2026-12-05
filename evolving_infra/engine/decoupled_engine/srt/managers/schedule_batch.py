@@ -4464,6 +4464,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 (max(sliding_window_size, page_size) + page_size - 1) // page_size
             ) * page_size
 
+            retain_floor_fn = getattr(self.tree_cache, "swa_retain_floor", None)
+
             def _page_aligned_due(req: Req) -> bool:
                 pre_len = req.seqlen - 1
                 evicted = req.kv.get_evicted_seqlen(ComponentType.SWA)
@@ -4471,10 +4473,16 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                     return False
                 # Match free_swa_out_of_window_slots exactly: still enter when
                 # swa_dead_lo advances evicted_seqlen, otherwise skip calls whose
-                # page-floored evict_threshold frees 0 whole pages.
+                # page-floored evict_threshold (clamped by retain_floor) frees 0
+                # whole pages.
                 if evicted < req.kv.swa_dead_lo(page_size):
                     return True
-                return ((pre_len - eff_window) // page_size) * page_size > evicted
+                evict_threshold = pre_len - eff_window
+                if retain_floor_fn is not None:
+                    retain_floor = retain_floor_fn(req)
+                    if retain_floor is not None and retain_floor < evict_threshold:
+                        evict_threshold = retain_floor
+                return (evict_threshold // page_size) * page_size > evicted
 
             return _page_aligned_due
         return lambda req: (

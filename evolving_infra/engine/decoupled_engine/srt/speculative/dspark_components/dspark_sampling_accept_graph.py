@@ -525,19 +525,57 @@ class DsparkSamplingAcceptGraph:
             )
 
         n_real = bs * stride
-        self._ragged_candidates_buf[:bs].copy_(verify_ids_2d)
-        self._ragged_seq_lens_buf[:bs].copy_(prefix_lens[:bs])
-        self._ragged_req_pool_indices_buf[:bs].copy_(req_pool_indices[:bs])
-        self._ragged_out_cache_loc_buf[:n_real].copy_(
-            cache_loc.reshape(-1)[:n_real].to(torch.int64)
-        )
-        self._ragged_positions_buf[:n_real].copy_(positions_2d.reshape(-1)[:n_real])
-        if bs < graph_bs:
-            self._ragged_candidates_buf[bs:graph_bs].zero_()
-            self._ragged_seq_lens_buf[bs:graph_bs].zero_()
-            self._ragged_req_pool_indices_buf[bs:graph_bs].zero_()
-            self._ragged_out_cache_loc_buf[n_real:need_rows].zero_()
-            self._ragged_positions_buf[n_real:need_rows].zero_()
+        if envs.SGLANG_OPT_DSV41_FAST_RAGGED_VERIFY_PREP.get() and hasattr(
+            torch, "_foreach_copy_"
+        ):
+            cache_src = cache_loc.reshape(-1)[:n_real]
+            if cache_src.dtype != torch.int64:
+                cache_src = cache_src.to(torch.int64)
+            pos_src = positions_2d.reshape(-1)[:n_real]
+            pairs = (
+                (self._ragged_candidates_buf[:bs], verify_ids_2d),
+                (self._ragged_seq_lens_buf[:bs], prefix_lens[:bs]),
+                (self._ragged_req_pool_indices_buf[:bs], req_pool_indices[:bs]),
+                (self._ragged_out_cache_loc_buf[:n_real], cache_src),
+                (self._ragged_positions_buf[:n_real], pos_src),
+            )
+            by_dt: dict[tuple[torch.dtype, torch.dtype], tuple[list, list]] = {}
+            for dst, src in pairs:
+                key_dt = (dst.dtype, src.dtype)
+                grp = by_dt.get(key_dt)
+                if grp is None:
+                    by_dt[key_dt] = ([dst], [src])
+                else:
+                    grp[0].append(dst)
+                    grp[1].append(src)
+            for g_dsts, g_srcs in by_dt.values():
+                torch._foreach_copy_(g_dsts, g_srcs)
+            if bs < graph_bs:
+                torch._foreach_zero_(
+                    [
+                        self._ragged_candidates_buf[bs:graph_bs],
+                        self._ragged_seq_lens_buf[bs:graph_bs],
+                        self._ragged_req_pool_indices_buf[bs:graph_bs],
+                        self._ragged_out_cache_loc_buf[n_real:need_rows],
+                        self._ragged_positions_buf[n_real:need_rows],
+                    ]
+                )
+        else:
+            self._ragged_candidates_buf[:bs].copy_(verify_ids_2d)
+            self._ragged_seq_lens_buf[:bs].copy_(prefix_lens[:bs])
+            self._ragged_req_pool_indices_buf[:bs].copy_(req_pool_indices[:bs])
+            self._ragged_out_cache_loc_buf[:n_real].copy_(
+                cache_loc.reshape(-1)[:n_real].to(torch.int64)
+            )
+            self._ragged_positions_buf[:n_real].copy_(
+                positions_2d.reshape(-1)[:n_real]
+            )
+            if bs < graph_bs:
+                self._ragged_candidates_buf[bs:graph_bs].zero_()
+                self._ragged_seq_lens_buf[bs:graph_bs].zero_()
+                self._ragged_req_pool_indices_buf[bs:graph_bs].zero_()
+                self._ragged_out_cache_loc_buf[n_real:need_rows].zero_()
+                self._ragged_positions_buf[n_real:need_rows].zero_()
 
         epilogue.begin_step(verify_lens, armed=True)
         io = StaticVerifyIO(

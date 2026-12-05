@@ -39,13 +39,27 @@ import torch
 
 
 class SamplerRuntimeEstimator:
-    """Sliding-window median estimator for non-verify step overhead (draft + accept)
-    in milliseconds. Adapted from DeepInfer SamplerRuntimeEstimator (mtp_varlen.hpp)."""
+    """Sliding-window estimator for non-verify step overhead (draft + accept)
+    in milliseconds. Adapted from DeepInfer SamplerRuntimeEstimator (mtp_varlen.hpp).
+
+    When ``quantile < 0.5`` (e.g. 0.15 over a 32-step window), tracks the lower
+    quantile to reject non-negative EP24 MegaMoE L0 barrier-spin noise on top of
+    pure GPU draft+accept execution time.
+    """
 
     _WINDOW_SIZE = 9
     _MIN_SAMPLES = 5
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        window_size: int = _WINDOW_SIZE,
+        min_samples: int = _MIN_SAMPLES,
+        quantile: float = 0.5,
+    ) -> None:
+        self._window_size = max(1, int(window_size))
+        self._min_samples = max(1, int(min_samples))
+        self._quantile = max(0.0, min(1.0, float(quantile)))
         self._samples: List[float] = []
         self._next: int = 0
         self._median_ms: float = 0.0
@@ -54,18 +68,22 @@ class SamplerRuntimeEstimator:
         val = float(value_ms)
         if not (val >= 0.0) or val != val:  # guard NaN / negative
             return
-        if len(self._samples) < self._WINDOW_SIZE:
+        if len(self._samples) < self._window_size:
             self._samples.append(val)
         else:
             self._samples[self._next] = val
-        self._next = (self._next + 1) % self._WINDOW_SIZE
+        self._next = (self._next + 1) % self._window_size
         s = sorted(self._samples)
         n = len(s)
-        mid = n // 2
-        self._median_ms = 0.5 * (s[mid - 1] + s[mid]) if (n % 2 == 0) else s[mid]
+        if self._quantile == 0.5:
+            mid = n // 2
+            self._median_ms = 0.5 * (s[mid - 1] + s[mid]) if (n % 2 == 0) else s[mid]
+        else:
+            q_idx = min(n - 1, max(0, int(self._quantile * (n - 1))))
+            self._median_ms = s[q_idx]
 
     def get(self) -> Optional[float]:
-        return self._median_ms if len(self._samples) >= self._MIN_SAMPLES else None
+        return self._median_ms if len(self._samples) >= self._min_samples else None
 
 
 class ForwardRuntimeEstimator:
@@ -266,20 +284,29 @@ class OnlineMtpVarlenPlanner:
         gamma: int,
         min_verify_ratio: float = 0.0,
         use_const_residual: bool = False,
+        use_min_estimator: bool = False,
     ) -> None:
         self.gamma = int(gamma)
         self.min_verify_ratio = max(0.0, min(1.0, float(min_verify_ratio)))
         self.use_const_residual = bool(use_const_residual)
+        self.use_min_estimator = bool(use_min_estimator)
         self._curve_sizes: List[int] = []
         self._curve_ms: List[float] = []
         self._curve_sizes_t: Optional[torch.Tensor] = None
         self._curve_ms_t: Optional[torch.Tensor] = None
         self._forward_time_slope = ForwardRuntimeEstimator()
         self._context_offset_by_num_seqs: Dict[int, SamplerRuntimeEstimator] = {}
-        self._context_offset_fallback = SamplerRuntimeEstimator()
+        self._context_offset_fallback = self._new_sampler_estimator(quantile=0.20)
         self._sampler_time_by_num_seqs: Dict[int, SamplerRuntimeEstimator] = {}
-        self._sampler_time_fallback = SamplerRuntimeEstimator()
+        self._sampler_time_fallback = self._new_sampler_estimator(quantile=0.15)
         self.runtime_updates: int = 0
+
+    def _new_sampler_estimator(self, *, quantile: float) -> SamplerRuntimeEstimator:
+        if self.use_min_estimator:
+            return SamplerRuntimeEstimator(
+                window_size=32, min_samples=5, quantile=quantile
+            )
+        return SamplerRuntimeEstimator()
 
     @property
     def has_curve(self) -> bool:
@@ -334,14 +361,14 @@ class OnlineMtpVarlenPlanner:
                 ctx_ms = max(0.0, residual_ms)
                 c_est = self._context_offset_by_num_seqs.get(num_seqs)
                 if c_est is None:
-                    c_est = SamplerRuntimeEstimator()
+                    c_est = self._new_sampler_estimator(quantile=0.20)
                     self._context_offset_by_num_seqs[num_seqs] = c_est
                 c_est.update(ctx_ms)
                 self._context_offset_fallback.update(ctx_ms)
         if 0.0 <= sampler_ms <= 15.0:
             est = self._sampler_time_by_num_seqs.get(num_seqs)
             if est is None:
-                est = SamplerRuntimeEstimator()
+                est = self._new_sampler_estimator(quantile=0.15)
                 self._sampler_time_by_num_seqs[num_seqs] = est
             est.update(sampler_ms)
             self._sampler_time_fallback.update(sampler_ms)

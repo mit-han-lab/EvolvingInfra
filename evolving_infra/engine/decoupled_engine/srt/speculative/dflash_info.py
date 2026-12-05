@@ -56,6 +56,7 @@ class DFlashVerifyInput(SpecInput):
     # part of it this verify writes (`KVLocPlan.write_ids`).
     kv_loc_plan: Optional[KVLocPlan] = None
     kv_loc_cols: Optional[Cols] = None
+    precomputed_write_ids: Optional[torch.Tensor] = None
 
     def __post_init__(self):
         super().__init__(spec_input_type=SpecInputType.DFLASH_VERIFY)
@@ -109,6 +110,7 @@ class DFlashVerifyInput(SpecInput):
             return_hidden_states_before_norm=False,
             kv_loc_plan=self.kv_loc_plan,
             write_cols=self.kv_loc_cols,
+            precomputed_write_ids=self.precomputed_write_ids,
         )
 
         can_run_cuda_graph = bool(

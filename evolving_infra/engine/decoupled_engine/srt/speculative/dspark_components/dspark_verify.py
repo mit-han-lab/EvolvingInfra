@@ -536,6 +536,7 @@ class TargetVerifyExecutor:
         sampling_info,
         kv_loc_plan,
     ) -> TargetVerifyResult:
+        fast_prep = envs.SGLANG_OPT_DSV41_FAST_RAGGED_VERIFY_PREP.get()
         verify_input = DFlashVerifyInput(
             draft_token=ragged_window.verify_ids,
             positions=ragged_window.positions,
@@ -547,6 +548,9 @@ class TargetVerifyExecutor:
             # The packed rows are a selection of the planned verify window.
             kv_loc_plan=kv_loc_plan,
             kv_loc_cols=ragged_window.window_index,
+            precomputed_write_ids=(
+                ragged_window.verify_cache_loc if fast_prep else None
+            ),
         )
         batch.out_cache_loc = ragged_window.verify_cache_loc
         seq_lens_cpu_backup = batch.seq_lens_cpu
@@ -586,8 +590,11 @@ class TargetVerifyExecutor:
         verify_end_evt=None,
     ) -> tuple[TargetVerifyResult, torch.Tensor]:
         stride = self.verify_num_draft_tokens
+        fast_prep = envs.SGLANG_OPT_DSV41_FAST_RAGGED_VERIFY_PREP.get()
         if layout.is_uniform_full and verify_ids_2d is not None:
-            if self.verify_epilogue is not None:
+            if self.verify_epilogue is not None and not (
+                fast_prep and self.verify_epilogue.capture_io_only
+            ):
                 self.verify_epilogue.begin_step(layout.verify_lens, armed=inject_gate)
             verify_input = DFlashVerifyInput(
                 draft_token=verify_ids_2d.reshape(-1),
@@ -634,7 +641,9 @@ class TargetVerifyExecutor:
                     else None
                 ),
             )
-            if self.verify_epilogue is not None:
+            if self.verify_epilogue is not None and not (
+                fast_prep and self.verify_epilogue.capture_io_only
+            ):
                 self.verify_epilogue.begin_step(layout.verify_lens, armed=inject_gate)
             if verify_start_evt is not None:
                 verify_start_evt.record()
