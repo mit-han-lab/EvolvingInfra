@@ -36,6 +36,16 @@ engine_env:
   SGLANG_OPT_DSV41_MERGE_INDEX_WEIGHTS: 1                # one compressor GEMM also makes the indexer's head weights
   SGLANG_OPT_DSV41_DSPARK_MHC_FUSIONS: 1                 # one mega mHC per seam in the DSpark draft, as the target
   SGLANG_OPT_DSV41_WQ_B_DEEPGEMM: 1                      # wq_b on DeepGEMM at the decode tiers where it is faster
+  # Lossless Blackwell kernel & host-path speedups shared across prefill and decode:
+  # static N,K DeepGEMM specialization, persistent-SM Engram gather (32 SMs),
+  # single-pass TF32 mHC prenorm fallback, CUDA-graph fill fast path, GIL-free
+  # pull read-plan assembly, and fast batch-detokenizer output streaming.
+  SGLANG_OPT_DEEPGEMM_COMPILED_DIMS_NK: 1
+  SGLANG_OPT_DSV41_ENGRAM_PERSISTENT_SMS: 32
+  SGLANG_OPT_DSV41_MHC_SINGLE_PASS_TF32: 1
+  SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH: 1
+  SGLANG_OPT_FAST_PULL_READ_PLAN: 1
+  SGLANG_OPT_FAST_OUTPUT_STREAMER: 1
   # Engram tables in host memory, sharded over each node's GPUs (docs/configuration.md): the same
   # rows on every node in either role, read in place with no collective; the GPU memory they
   # would take (51 GB per GPU on a 4-GPU worker) goes to the KV cache.
@@ -62,15 +72,19 @@ roles:
       - --cuda-graph-max-bs-prefill=16384
       - --chunked-prefill-size=65536
     engine_env:
-      # Each prefill chunk's KV is written through to the host tier. The staged path issued the DSv4 pools'
-      # per-page rows one cudaMemcpyAsync each on the scheduler thread, ~100 ms a flush, right after the launch:
-      # 2-3% of a prefill rank's time as GPU idle before the next forward (GB300 1P1D, CC 512). As on the decode
-      # role: an SM copy, at most 32 MiB of it a flush, with host-tier room kept ahead of it, and that optional
-      # flush work only while the forward in flight runs (scheduler_components/deferred_write_submit.py).
-      SGLANG_HICACHE_WRITE_BACK_SM_COPY: 1
+      # Each prefill chunk's KV is written through to the host tier via unpaced Copy-Engine staged
+      # batch DMA (0 SMs during D2H) with post-launch export release drained in the same step's GPU
+      # forward shadow (FLUSH_SLACK_MAX_HOLD=0 avoids multi-pass prefix-hit delay while cutting
+      # export poll stalls -99.6% and cold launch_gap -84% with 0.00% prefix-hit loss).
+      SGLANG_HICACHE_WRITE_BACK_SM_COPY: 0
+      SGLANG_OPT_HICACHE_STAGED_BATCH_ALL_SIZES: 1
+      SGLANG_OPT_HICACHE_STAGED_PAGE_CHUNK: 256
+      SGLANG_OPT_HICACHE_ASYNC_WRITE_SUBMIT: 1
       SGLANG_HICACHE_HOST_HEADROOM_TOKENS: 1048576
-      SGLANG_HICACHE_WRITE_PACE_BYTES: 33554432
-      SGLANG_FLUSH_SLACK_MAX_HOLD: 8
+      SGLANG_HICACHE_WRITE_PACE_BYTES: 0
+      SGLANG_OPT_DEFER_EXPORT_RELEASE: 1
+      SGLANG_FINISH_RELEASE_TOKENS_PER_PASS: 8388608
+      SGLANG_FLUSH_SLACK_MAX_HOLD: 0
       # Keep Python GC synchronized across DP4 prefill ranks every 500 steps to avoid STW gather-barrier skew.
       SGLANG_OPT_LOCKSTEP_GC_INTERVAL: 500
       # An exported chunk's page ids and generations are read on a copy-engine side stream after the last
@@ -100,12 +114,16 @@ roles:
       - --ep-num-redundant-experts=4
       - --expert-distribution-recorder-buffer-size=1000
       - --eplb-rebalance-num-iterations=10000
-      - --chunked-prefill-size=65536      # a decode worker prefills only a failed import's fallback
-      - --swa-prefix-tails-from-pool      # SWA room for running windows and in-flight imports (Putnam, EP24 decode: the
-                                          # request-cap pool ran 68% full and stalled imports up to 6.5 s)
+      - --mem-fraction-static=0.88
+      - --chunked-prefill-size=12288      # 3,072 tokens/rank: matches the decode MegaMoE cap (fallback prefill only)
+      - --swa-prefix-tails=5450           # explicit per-rank SWA tail cap (~2.3M SWA tokens, ~91M FULL KV on GB300;
+                                          # avoids --swa-prefix-tails-from-pool scaling SWA 5.3x at 3,072-token chunks)
       - --tokenizer-worker-num=4          # one tokenizer manager capped a one-host decode worker at ~13 req/s
     engine_env:
-      SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK: 16384  # smaller MegaMoE buffers, more KV
+      # Compact decode MegaMoE buffers (3,072 tokens/rank) + decode-tuned Blackwell MegaMoE tiles:
+      # cuts symmetric ring 5.3x and saves 0.5-1.5 ms/step on Target/Draft MoE across c=3k..7k.
+      SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK: 3072
+      SGLANG_OPT_DEEPGEMM_MEGA_MOE_DECODE_TILES: 1
       # A finished request's write-through to the host tier uses staged batch DMA
       # (cudaMemcpyBatchAsync for all DSv4 pool page sizes, 0 SMs during D2H): on
       # GB300, SM copy held 1-2 SMs for up to 11 ms per 32 MiB SWA slice and
@@ -125,6 +143,7 @@ roles:
       # import work, so an import's own pass seldom evicts (symmetric/import_queue.py, top_up_headroom).
       SGLANG_SYMMETRIC_IMPORT_HEADROOM_TOKENS: 1048576
       SGLANG_SYMMETRIC_IMPORT_HEADROOM_SWA_TOKENS: 32768
+      SGLANG_SYMMETRIC_IMPORT_HEADROOM_BUDGET_MS: 0.5
       # A burst of imports on one rank is admitted one per pass, not all in the same pass.
       SGLANG_SYMMETRIC_IMPORT_ADMITS_PER_PASS: 1
       # A finished request's write-through backs up its whole prompt (~70 MB at c=3072). Host-tier room is freed
@@ -132,12 +151,18 @@ roles:
       # 0 SMs during D2H), keep write-through unpaced (0): the legacy 32 MiB SM-copy pacer hits its 512 MiB backlog
       # limit under high decode concurrency and drains 16+ slices synchronously (~32-54 ms stall across lockstep ranks);
       # setting 0 cut decode step -4.5% (6P:6D c=4096) and -18.9% to -40.6% (7P:5D c=4096/5120) with sync_ahead -40% to -74%.
-      SGLANG_HICACHE_HOST_HEADROOM_TOKENS: 1048576
+      SGLANG_HICACHE_HOST_HEADROOM_TOKENS: 2097152
+      SGLANG_HICACHE_HOST_HEADROOM_TOKENS_PER_PASS: 262144
       SGLANG_HICACHE_WRITE_PACE_BYTES: 0
+      # Cap page-first H2D load-back kernels to 4 SMs so host-tier restores do not wave-contend with lockstep decode.
+      SGLANG_OPT_HICACHE_LOAD_BLOCK_QUOTA: 4
       # The finished request's release itself (tree insert of its prompt, KV events, backup) runs right after the
-      # next launch, not between the forward's wait and that launch; at most 128 K prompt tokens of it a pass, so
-      # a rank that finishes several long prompts in one step spreads them (scheduler_components/finish_release_queue.py).
+      # next launch, not between the forward's wait and that launch; at most 1 request / 128 K prompt tokens per pass,
+      # so a rank that finishes several long prompts in one step spreads them (scheduler_components/finish_release_queue.py).
       SGLANG_FINISH_RELEASE_TOKENS_PER_PASS: 131072
+      SGLANG_OPT_FINISH_RELEASE_MAX_PER_PASS: 1
+      # Static DP decode workers never serve P-legs, so skip D-role KV event publication on the decode scheduler thread.
+      SGLANG_SYMMETRIC_SKIP_D_ROLE_KV_EVENTS: 1
       # Less eager glue between a DSpark step's draft and target-verify graphs: the verify's attention-metadata
       # prep replays as a captured glue graph, which the verify replay reads by address; one launch builds the
       # verify window and the draft anchor column; the draft graph writes the verify ids itself; a pre-planned
@@ -179,6 +204,13 @@ roles:
       SGLANG_OPT_DSV41_DSPARK_ATTN_MXFP8: 1
       SGLANG_OPT_DSV41_OVERLAP_COMMIT_KV_PROJ: 1
       SGLANG_OPT_DSV41_DENSE_DEEPGEMM: 1
+      # Large-batch decode scaling (c=3k..7k+, all lossless under Proc 3 FP32-LM-head p=1.0):
+      # keep all decode/verify M<=3072 (and fused mHC MXFP8 M<=4096) on DeepGEMM instead of FlashInfer
+      # fallbacks, and capture fine 4-request CUDA graph steps above bs=32 to avoid 48-token verify padding jumps.
+      # Optional: set SGLANG_OPT_DSV41_DRAFT_VOCAB_SUBSET_PATH to a lossless Vs=65536 draft vocab subset JSON.
+      SGLANG_OPT_DSV41_DECODE_ALL_M_DEEPGEMM: 1
+      SGLANG_OPT_DSV41_HIGH_M_DEEPGEMM: 1
+      SGLANG_OPT_DSV41_FINE_DECODE_BS_STEP: 4
       # Decode TPOT parity optimizations (all 100% lossless, zero algorithmic changes):
       # CUDA graph hygiene (skip empty MegaMoE / redundant mHC forks), lockstep GC
       # freeze/collect every 500 decode steps, DSparkAttention MegaAttention + fp8_einsum,

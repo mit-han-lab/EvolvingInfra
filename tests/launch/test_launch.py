@@ -175,7 +175,8 @@ def test_kimi_config_passes_its_tokenizer_environment_and_image_layout(stack, tm
 def test_paper_configs_pin_the_token_wait_without_the_global_queue():
     for path in ("examples/gb300/glm52.yaml", "examples/gb300/glm52-1node.yaml", "examples/h200/dsv4-flash.yaml",
                  "examples/agents/dsv4-flash.yaml", "examples/agents/glm52-1node.yaml",
-                 "examples/gb300/v41-flash-6p6d-ep4.yaml", "examples/gb300/v41-flash-6p1d-ep24.yaml"):
+                 "examples/gb300/v41-flash-6p6d-ep4.yaml", "examples/gb300/v41-flash-6p1d-ep24.yaml",
+                 "examples/gb300/v41-flash-7p1d-ep20.yaml", "examples/gb300/v41-flash-5p1d-ep28.yaml"):
         args = config(parse(["serve", "--config", path]))["router_args"]
         assert "--prefill-wait=tokens" in args and "--global-queue=false" in args, path
 
@@ -186,7 +187,8 @@ def test_v41_configs_place_per_dp_rank_with_the_cost_function():
     # with a flag of the hold queue or the cache-first rule beside the cost function (cli.rs check_cost_function).
     refused = ("--symmetric-pd-p-select", "--symmetric-pd-max-queue-wait-ms", "--symmetric-pd-max-uncached-tokens",
                "--symmetric-pd-decision-replay", "--symmetric-pd-cache-threshold", "--symmetric-pd-balance-")
-    for path in ("examples/gb300/v41-flash-6p6d-ep4.yaml", "examples/gb300/v41-flash-6p1d-ep24.yaml"):
+    for path in ("examples/gb300/v41-flash-6p6d-ep4.yaml", "examples/gb300/v41-flash-6p1d-ep24.yaml",
+                 "examples/gb300/v41-flash-7p1d-ep20.yaml", "examples/gb300/v41-flash-5p1d-ep28.yaml"):
         args = config(parse(["serve", "--config", path]))["router_args"]
         assert not [a for a in args if a.startswith(refused)], path
         assert "--copy-price=auto" in args and "--prefill-rate-tokens-per-s=auto" in args, path
@@ -320,8 +322,10 @@ def test_v41_6p6d_config_is_a_static_dp4_split(stack):
     p, d = (s.engine_argv(w, {}) for w in s.workers)
     assert "--ep-num-redundant-experts=16" in p and "--eplb-rebalance-num-iterations=1000" in p
     assert "--ep-num-redundant-experts=4" in d and "--eplb-rebalance-num-iterations=10000" in d
-    # Prefill steps up to 16,384 tokens per rank replay breakable graphs; the decode role keeps the engine default.
+    # Prefill steps up to 16,384 tokens per rank replay breakable graphs; decode caps SWA tails explicitly
+    # at 5450 per rank to match its compact 3,072-token MegaMoE chunk size without shrinking FULL KV.
     assert "--swa-prefix-tails-from-pool" in p and "--swa-prefix-tails=7000" not in p
+    assert "--swa-prefix-tails=5450" in d and "--chunked-prefill-size=12288" in d
     assert "--cuda-graph-backend-prefill=breakable" in p and "--cuda-graph-max-bs-prefill=16384" in p
     assert not any(a.startswith("--cuda-graph-backend-prefill") or a.startswith("--cuda-graph-max-bs-prefill")
                    for a in d)
@@ -335,14 +339,21 @@ def test_v41_6p6d_config_is_a_static_dp4_split(stack):
                for argv in (p, d))
     assert all("--enable-dp-attention-local-control-broadcast" in argv for argv in (p, d))
     prefill_env, decode_env = (s.engine_env(w) for w in s.workers)
-    # Prefill writes HiCache write-throughs with SM kernels (avoiding copy-engine readback stalls);
-    # decode uses staged batch DMA for all DSv4 pool sizes (zero SM wave contention across lockstep ranks).
-    assert decode_env["SGLANG_HICACHE_WRITE_BACK_SM_COPY"] == "0"
-    assert decode_env["SGLANG_OPT_HICACHE_STAGED_BATCH_ALL_SIZES"] == "1"
-    assert decode_env["SGLANG_OPT_HICACHE_STAGED_PAGE_CHUNK"] == "256"
-    assert decode_env["SGLANG_OPT_HICACHE_ASYNC_WRITE_SUBMIT"] == "1"
-    assert prefill_env["SGLANG_HICACHE_WRITE_BACK_SM_COPY"] == "1"
-    assert "SGLANG_OPT_HICACHE_ASYNC_WRITE_SUBMIT" not in prefill_env
+    # Shared lossless kernel & host-path speedups enabled on both prefill and decode.
+    for env in (prefill_env, decode_env):
+        assert env["SGLANG_OPT_DEEPGEMM_COMPILED_DIMS_NK"] == "1"
+        assert env["SGLANG_OPT_DSV41_ENGRAM_PERSISTENT_SMS"] == "32"
+        assert env["SGLANG_OPT_DSV41_MHC_SINGLE_PASS_TF32"] == "1"
+        assert env["SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH"] == "1"
+        assert env["SGLANG_OPT_FAST_PULL_READ_PLAN"] == "1"
+        assert env["SGLANG_OPT_FAST_OUTPUT_STREAMER"] == "1"
+    # Both roles use unpaced Copy-Engine staged batch DMA for all DSv4 pool sizes (0 SMs during D2H).
+    for env in (prefill_env, decode_env):
+        assert env["SGLANG_HICACHE_WRITE_BACK_SM_COPY"] == "0"
+        assert env["SGLANG_OPT_HICACHE_STAGED_BATCH_ALL_SIZES"] == "1"
+        assert env["SGLANG_OPT_HICACHE_STAGED_PAGE_CHUNK"] == "256"
+        assert env["SGLANG_OPT_HICACHE_ASYNC_WRITE_SUBMIT"] == "1"
+        assert env["SGLANG_HICACHE_WRITE_PACE_BYTES"] == "0"
     tpot_parity_flags = (
         "SGLANG_OPT_DSV41_DECODE_GRAPH_HYGIENE",
         "SGLANG_OPT_DSV41_DSPARK_MEGA_ATTN",
@@ -352,8 +363,16 @@ def test_v41_6p6d_config_is_a_static_dp4_split(stack):
         "SGLANG_OPT_DSV41_DECODE_ENGRAM_PREFETCH",
         "SGLANG_OPT_DP_LOCAL_DECODE_GRAPH_BUCKETING",
         "SGLANG_OPT_DECODE_NODE_REDUNDANT_ROW_REWRITE",
+        "SGLANG_OPT_DEEPGEMM_MEGA_MOE_DECODE_TILES",
+        "SGLANG_OPT_DSV41_DECODE_ALL_M_DEEPGEMM",
+        "SGLANG_OPT_DSV41_HIGH_M_DEEPGEMM",
+        "SGLANG_SYMMETRIC_SKIP_D_ROLE_KV_EVENTS",
     )
     assert all(decode_env[k] == "1" for k in tpot_parity_flags)
+    assert decode_env["SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK"] == "3072"
+    assert decode_env["SGLANG_OPT_DSV41_FINE_DECODE_BS_STEP"] == "4"
+    assert decode_env["SGLANG_OPT_FINISH_RELEASE_MAX_PER_PASS"] == "1"
+    assert decode_env["SGLANG_OPT_HICACHE_LOAD_BLOCK_QUOTA"] == "4"
     assert decode_env["SGLANG_OPT_LOCKSTEP_GC_INTERVAL"] == "500"
     assert prefill_env["SGLANG_OPT_LOCKSTEP_GC_INTERVAL"] == "500"
     assert not any(k in prefill_env for k in tpot_parity_flags)
@@ -378,20 +397,19 @@ def test_v41_6p6d_config_is_a_static_dp4_split(stack):
     assert "SGLANG_DP_SYNC_AHEAD_TRANSPORT" not in prefill_env
     assert decode_env["SGLANG_SYMMETRIC_IMPORT_HEADROOM_TOKENS"] == "1048576"
     assert decode_env["SGLANG_SYMMETRIC_IMPORT_HEADROOM_SWA_TOKENS"] == "32768"
+    assert decode_env["SGLANG_SYMMETRIC_IMPORT_HEADROOM_BUDGET_MS"] == "0.5"
     assert decode_env["SGLANG_SYMMETRIC_IMPORT_ADMITS_PER_PASS"] == "1"
     assert not any(k.startswith("SGLANG_SYMMETRIC_IMPORT_") for k in prefill_env)
-    # Prefill keeps 32 MiB SM-copy pacing; decode uses unpaced Copy-Engine staged batch DMA (0) to avoid
-    # 512 MiB WritePacer backlog-drain stalls across lockstep ranks. Both keep host-tier headroom and slack gating.
-    assert prefill_env["SGLANG_HICACHE_WRITE_PACE_BYTES"] == "33554432"
-    assert decode_env["SGLANG_HICACHE_WRITE_PACE_BYTES"] == "0"
-    for env in (prefill_env, decode_env):
-        assert env["SGLANG_HICACHE_HOST_HEADROOM_TOKENS"] == "1048576"
-        assert env["SGLANG_FLUSH_SLACK_MAX_HOLD"] == "8"
-    # Finished decode requests run their KV checkpoints at the next flush shadow; prefill exports insert immediately
-    # on RELEASED so multi-turn follow-ups see cached prefixes without multi-pass delay.
+    assert prefill_env["SGLANG_HICACHE_HOST_HEADROOM_TOKENS"] == "1048576"
+    assert decode_env["SGLANG_HICACHE_HOST_HEADROOM_TOKENS"] == "2097152"
+    assert decode_env["SGLANG_HICACHE_HOST_HEADROOM_TOKENS_PER_PASS"] == "262144"
+    # Prefill defers export release into the same step's GPU forward shadow with FLUSH_SLACK_MAX_HOLD=0
+    # and an 8M-token cap so every release drains immediately (0% prefix-hit loss); decode holds up to 8 flushes.
+    assert prefill_env["SGLANG_OPT_DEFER_EXPORT_RELEASE"] == "1"
+    assert prefill_env["SGLANG_FINISH_RELEASE_TOKENS_PER_PASS"] == "8388608"
+    assert prefill_env["SGLANG_FLUSH_SLACK_MAX_HOLD"] == "0"
     assert decode_env["SGLANG_FINISH_RELEASE_TOKENS_PER_PASS"] == "131072"
-    assert "SGLANG_FINISH_RELEASE_TOKENS_PER_PASS" not in prefill_env
-    assert "SGLANG_OPT_DEFER_EXPORT_RELEASE" not in prefill_env
+    assert decode_env["SGLANG_FLUSH_SLACK_MAX_HOLD"] == "8"
     assert "SGLANG_OPT_DEFER_EXPORT_RELEASE" not in decode_env
     # DSpark's draft-to-verify glue switches: decode steps only.
     dspark_glue = ("SGLANG_OPT_DSV41_TARGET_VERIFY_METADATA_GLUE", "SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW",
@@ -485,7 +503,8 @@ def test_v41_6p1d_config_is_one_ep24_decode_worker_over_six_nodes(stack):
         for argv in (p, d)
     )
     assert "--ep-size=4" in p and "--ep-size=24" in d and "--ep-size=4" not in d
-    assert "--max-running-requests=3072" in d and "--chunked-prefill-size=393216" in d
+    assert "--max-running-requests=3072" in d and "--chunked-prefill-size=73728" in d
+    assert "--swa-prefix-tails=5450" in d
     assert "--cuda-graph-backend-prefill=breakable" in p and "--cuda-graph-backend-prefill=breakable" not in d
     assert d[d.index("--nnodes") + 1] == "6" and "--enable-request-time-stats-logging" in d
     # The base's decode role sets 4 tokenizer workers, for a one-host decode worker. This worker spans 6 hosts; its
@@ -499,6 +518,24 @@ def test_v41_6p1d_config_is_one_ep24_decode_worker_over_six_nodes(stack):
     assert d[d.index("--detokenizer-worker-num") + 1] == "6"
     with pytest.raises(SystemExit):
         stack(["--config", "examples/gb300/v41-flash-6p1d-ep24.yaml", "--planner"])
+
+
+def test_v41_asymmetric_pd_ratio_configs_preserve_node_scoped_ep(stack):
+    s75 = stack(["--config", "examples/gb300/v41-flash-7p1d-ep20.yaml"], hosts=tuple("abcdefghijkl"))
+    assert [(w.role, w.gpus, w.nodes) for w in s75.workers] == [("prefill", 4, 1)] * 7 + [("decode", 20, 5)]
+    d75 = s75.engine_argv(s75.workers[-1], {})
+    assert "--ep-placement-scope=node" in d75 and "--ep-size=20" in d75
+    assert "--max-running-requests=4480" in d75 and "--cuda-graph-max-bs-decode=224" in d75
+    assert "--chunked-prefill-size=61440" in d75 and "--detokenizer-worker-num=20" in d75
+    assert s75.remote == [(s75.workers[-1], h, 30500, 10) for h in range(1, 7)]
+
+    s57 = stack(["--config", "examples/gb300/v41-flash-5p1d-ep28.yaml"], hosts=tuple("abcdefghijkl"))
+    assert [(w.role, w.gpus, w.nodes) for w in s57.workers] == [("prefill", 4, 1)] * 5 + [("decode", 28, 7)]
+    d57 = s57.engine_argv(s57.workers[-1], {})
+    assert "--ep-placement-scope=node" in d57 and "--ep-size=28" in d57
+    assert "--max-running-requests=3584" in d57 and "--cuda-graph-max-bs-decode=128" in d57
+    assert "--chunked-prefill-size=86016" in d57 and "--detokenizer-worker-num=28" in d57
+    assert s57.remote == [(s57.workers[-1], h, 30500, 12) for h in range(1, 5)]
 
 
 def test_v41_workers_keep_the_engram_tables_per_node_in_either_role(stack):

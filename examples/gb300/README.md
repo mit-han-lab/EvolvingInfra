@@ -61,10 +61,16 @@ admission, so they do not pile up on one rank after one launch (`SGLANG_POST_LAU
 prefill workers keep the per-pass sync. Every node keeps the Engram tables in its host memory,
 sharded over its 4 GPUs, in either role ([DeepSeek-V4.1 Engram tables](../../docs/configuration.md#deepseek-v41-engram-tables)), so
 their 51 GB per GPU go to the KV cache. A prefill worker reads an exported chunk's page ids and
-generations on a copy-engine side stream (`SGLANG_SYMMETRIC_PUBLISH_ASYNC_READBACK`), so its
-scheduler thread does not wait for the forward it has just launched. It writes each chunk's KV
-through to its host tier with SM kernels, at most 32 MiB a pass, host-tier room kept ahead, only while the rank is ahead of its GPU (the staged path
-took ~100 ms of the scheduler thread a pass, right after the launch).
+generations on a copy-engine side stream (`SGLANG_SYMMETRIC_PUBLISH_ASYNC_READBACK`), writes each
+chunk's KV through to its host tier with unpaced staged batch Copy-Engine DMA
+(`SGLANG_HICACHE_WRITE_BACK_SM_COPY=0`, `SGLANG_OPT_HICACHE_STAGED_BATCH_ALL_SIZES=1`,
+`SGLANG_HICACHE_WRITE_PACE_BYTES=0`), and drains exported chunk releases in the same step's GPU
+forward shadow (`SGLANG_OPT_DEFER_EXPORT_RELEASE=1`, `SGLANG_FINISH_RELEASE_TOKENS_PER_PASS=8388608`,
+`SGLANG_FLUSH_SLACK_MAX_HOLD=0`) with zero prefix-hit delay. Decode uses compact 3,072-token/rank
+MegaMoE buffers with decode-tuned Blackwell tiles (`SGLANG_OPT_DEEPGEMM_MEGA_MOE_DECODE_TILES=1`),
+fine 4-request CUDA graph steps (`SGLANG_OPT_DSV41_FINE_DECODE_BS_STEP=4`), explicit per-rank SWA
+prefix tails (`--swa-prefix-tails=5450`), persistent-SM Engram gather, DeepGEMM static `compiled_dims="nk"`,
+and GIL-free pull read-plan / output-streamer host paths.
 [`v41-flash-6p6d-ep4.yaml`](v41-flash-6p6d-ep4.yaml) is a static split on 12 nodes,
 6 prefill and 6 decode workers, with the EOS masked for trace replay. Its engines log a
 `ReqTimeStats` line per finished request: on a prefill worker the request's prefill leg ends
@@ -100,6 +106,11 @@ Run it without `--planner`:
 ```bash
 evolving-infra serve --config examples/gb300/v41-flash-6p1d-ep24.yaml --hosts <node0>,...,<node11>
 ```
+
+Because `--ep-placement-scope=node` holds the same 96 experts per GPU on every node (zero cross-node
+weight moves), the same 12 nodes can also run asymmetric P:D splits tuned to workload concurrency:
+[`v41-flash-7p1d-ep20.yaml`](v41-flash-7p1d-ep20.yaml) (7P + 1×EP20 D for high concurrency `c=6k–7.7k`)
+and [`v41-flash-5p1d-ep28.yaml`](v41-flash-5p1d-ep28.yaml) (5P + 1×EP28 D for low-TPOT `c=3k–4k`).
 
 ## On one node
 
