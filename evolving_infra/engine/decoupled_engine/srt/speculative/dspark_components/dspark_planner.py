@@ -168,6 +168,7 @@ class DSparkVerifyPlanner:
             self._online_mtp = OnlineMtpVarlenPlanner(
                 gamma=self.gamma,
                 min_verify_ratio=envs.SGLANG_OPT_DSV41_MTP_VARLEN_MIN_VERIFY_RATIO.get(),
+                use_const_residual=envs.SGLANG_OPT_DSV41_MTP_VARLEN_CONST_RESIDUAL.get(),
             )
             self._is_verify_all = False
             relay_lag_steps = (
@@ -514,7 +515,7 @@ class DSparkVerifyPlanner:
                 logger.info(
                     "Online MTP_VARLEN step=%d: bs=%d -> graph_tokens=%d "
                     "(budget=%d/%d, pred_ms=%.2f, slope=%.4fms/tok, "
-                    "sampler=%.2fms, updates=%d)",
+                    "ctx=%.2fms, sampler=%.2fms, updates=%d)",
                     self._online_mtp_decisions,
                     bs,
                     decision.graph_num_tokens,
@@ -522,6 +523,7 @@ class DSparkVerifyPlanner:
                     bs * self.gamma,
                     decision.predicted_step_ms,
                     self._online_mtp.current_slope_ms(),
+                    self._online_mtp.current_context_offset_ms(bs),
                     self._online_mtp.current_sampler_ms(bs),
                     self._online_mtp.runtime_updates,
                 )

@@ -555,3 +555,150 @@ def test_mlp_sync_batch_info_spec_verify_graph_tokens_col():
     assert int(fallback_t[12]) == 0
     info.finalize_local()
     assert info.global_spec_verify_graph_tokens == [384]
+
+
+def test_wave4_flags_default_off():
+    from decoupled_engine.srt.environ import envs
+
+    assert envs.SGLANG_OPT_DSV41_INDEXER_RAGGED_2D_PAD.default is False
+    assert envs.SGLANG_OPT_DSV41_MTP_VARLEN_CONST_RESIDUAL.default is False
+    assert envs.SGLANG_OPT_DSV41_MTP_VARLEN_TIGHT_SLOTS_MIN_AVG_LEN.default == pytest.approx(
+        3.0
+    )
+
+
+def test_build_ragged_2d_maps_and_scatter_exact():
+    from decoupled_engine.kernels.ops.attention.dsv4.ragged_2d_indexer import (
+        build_ragged_2d_maps,
+        scatter_index_q_to_2d,
+    )
+
+    devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+    for dev in devices:
+        slots, stride, heads, hdim = 6, 6, 32, 64
+        # 4 live requests (mixed lengths 6, 3, 5, 1 -> sum 15) + 2 empty pad slots.
+        vlens = torch.tensor([6, 3, 5, 1, 0, 0], dtype=torch.int32, device=dev)
+        starts = torch.tensor([0, 6, 9, 14, 15, 15], dtype=torch.int32, device=dev)
+        num_tokens = 15
+        compact_lens = torch.arange(101, 101 + num_tokens, dtype=torch.int32, device=dev)
+
+        req_to_compact, compact_to_2d, lens_2d = build_ragged_2d_maps(
+            extend_seq_lens=vlens,
+            extend_start_loc=starts,
+            compact_seq_lens=compact_lens,
+            stride=stride,
+        )
+        assert req_to_compact.shape == (slots * stride,)
+        assert compact_to_2d.shape == (num_tokens,)
+        assert lens_2d.shape == (slots, stride)
+
+        # Every live compact row maps bijectively into its (b, j) slot and pad slots have lens==0.
+        for b in range(slots):
+            v = int(vlens[b])
+            st = int(starts[b])
+            for j in range(stride):
+                idx2d = b * stride + j
+                if j < v:
+                    t = st + j
+                    assert int(req_to_compact[idx2d]) == t
+                    assert int(compact_to_2d[t]) == idx2d
+                    assert int(lens_2d[b, j]) == int(compact_lens[t])
+                else:
+                    assert int(req_to_compact[idx2d]) == -1
+                    assert int(lens_2d[b, j]) == 0
+
+        # Scatter queries/scales/weights and verify exact round-trip gather.
+        q_fp4 = torch.randint(-120, 120, (num_tokens, 1, heads, hdim), dtype=torch.int8, device=dev)
+        q_sf = torch.randint(100, 150, (num_tokens, 1, heads), dtype=torch.int32, device=dev)
+        weights = torch.randn((num_tokens, heads), dtype=torch.bfloat16, device=dev)
+        q_fp4_2d, q_sf_2d, weights_2d = scatter_index_q_to_2d(
+            q_fp4=q_fp4,
+            q_sf=q_sf,
+            weights=weights,
+            req_to_compact=req_to_compact,
+            slots=slots,
+            stride=stride,
+        )
+        assert q_fp4_2d.shape == (slots, stride, heads, hdim)
+        assert q_sf_2d.shape == (slots, stride, heads)
+        assert weights_2d.shape == (slots * stride, heads)
+        assert torch.equal(
+            q_fp4_2d.reshape(slots * stride, heads, hdim).index_select(0, compact_to_2d),
+            q_fp4.squeeze(1),
+        )
+        assert torch.equal(
+            q_sf_2d.reshape(slots * stride, heads).index_select(0, compact_to_2d),
+            q_sf.squeeze(1),
+        )
+        assert torch.equal(weights_2d.index_select(0, compact_to_2d), weights)
+        # Empty pad slots must be strictly zeroed.
+        assert torch.all(q_fp4_2d[4:] == 0)
+        assert torch.all(q_sf_2d[4:] == 0)
+        assert torch.all(weights_2d[4 * stride :] == 0)
+
+
+def test_ragged_2d_indexer_plan_copy_inplace():
+    from decoupled_engine.srt.layers.attention.dsv4.metadata import Ragged2DIndexerPlan
+
+    def _make(val: int) -> Ragged2DIndexerPlan:
+        return Ragged2DIndexerPlan(
+            slots=4,
+            stride=6,
+            req_to_compact=torch.full((24,), val, dtype=torch.int32),
+            compact_to_2d=torch.full((12,), val, dtype=torch.int64),
+            lens_2d=torch.full((4, 6), val, dtype=torch.int32),
+            page_table_req=torch.full((4, 8), val, dtype=torch.int32),
+            page_table_flat=torch.full((24, 8), val, dtype=torch.int32),
+        )
+
+    dst = _make(1)
+    src = _make(7)
+    dst_ptrs = (
+        dst.req_to_compact.data_ptr(),
+        dst.compact_to_2d.data_ptr(),
+        dst.lens_2d.data_ptr(),
+        dst.page_table_req.data_ptr(),
+        dst.page_table_flat.data_ptr(),
+    )
+    dst.copy_(src)
+    assert (
+        dst.req_to_compact.data_ptr(),
+        dst.compact_to_2d.data_ptr(),
+        dst.lens_2d.data_ptr(),
+        dst.page_table_req.data_ptr(),
+        dst.page_table_flat.data_ptr(),
+    ) == dst_ptrs
+    assert torch.all(dst.lens_2d == 7)
+    assert torch.all(dst.page_table_flat == 7)
+
+
+def test_online_mtp_const_residual_avoids_128k_overclipping():
+    # At 128K context, constant per-request KV cost (+3.5ms) should NOT add a
+    # linear per-token slope penalty that over-clips high-confidence drafts.
+    curve = [(432, 15.0), (496, 16.5), (576, 18.5)]
+    linear = OnlineMtpVarlenPlanner(gamma=5, use_const_residual=False)
+    const = OnlineMtpVarlenPlanner(gamma=5, use_const_residual=True)
+    linear.set_decode_perf_curve(curve)
+    const.set_decode_perf_curve(curve)
+    for _ in range(15):
+        linear.update_runtime(num_seqs=100, graph_size=432, forward_ms=18.5, sampler_ms=2.0)
+        const.update_runtime(num_seqs=100, graph_size=432, forward_ms=18.5, sampler_ms=2.0)
+
+    assert const.current_context_offset_ms(100) == pytest.approx(3.5, abs=1e-5)
+    # High-confidence survival: 100 reqs with ~0.86 survival at pos 1..5.
+    surv = torch.tensor([[0.95, 0.90, 0.85, 0.78, 0.65]], dtype=torch.float32).repeat(100, 1)
+    d_lin = linear.select_budget(lagged_survival=surv)
+    d_const = const.select_budget(lagged_survival=surv)
+    assert d_lin is not None and d_const is not None
+    assert d_const.graph_num_tokens >= d_lin.graph_num_tokens
+    assert d_const.graph_num_tokens >= 496
+
+
+def test_tight_ragged_capture_slots_min_avg_len_3_5():
+    from decoupled_engine.srt.speculative.dspark_components.online_mtp_varlen import (
+        tight_ragged_capture_slots,
+    )
+
+    assert tight_ragged_capture_slots(480, max_bs=160, req_width=6, min_avg_len=3.0) == 160
+    assert tight_ragged_capture_slots(480, max_bs=160, req_width=6, min_avg_len=3.5) == 138
+    assert tight_ragged_capture_slots(560, max_bs=160, req_width=6, min_avg_len=3.5) == 160

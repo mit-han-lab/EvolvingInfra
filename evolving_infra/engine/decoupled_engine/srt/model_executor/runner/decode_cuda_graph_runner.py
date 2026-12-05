@@ -432,6 +432,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # baked into the captured graphs and refreshed in place each replay.
         self._captured_ragged_layouts: dict[int, object] = {}
         self._staged_uniform_tiers: set[int] = set()
+        self._last_staged_ragged_key: Optional[tuple[int, int]] = None
         if self.ragged_verify_mode and (
             self.enable_two_batch_overlap
             or model_runner.lora_manager is not None
@@ -1061,6 +1062,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 num_tokens,
                 max_bs=self.max_bs,
                 req_width=self.captured_req_width,
+                min_avg_len=envs.SGLANG_OPT_DSV41_MTP_VARLEN_TIGHT_SLOTS_MIN_AVG_LEN.get(),
             )
         return min(num_tokens, self.max_bs)
 
@@ -1947,7 +1949,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     f"stale ragged raw_num_token {self.raw_num_token} > "
                     f"{ragged_layout.graph_num_tokens}"
                 )
-                self._stage_ragged_verify_layout(ragged_layout, graph_size_key)
+                staged_key = (id(ragged_layout), graph_size_key)
+                if self._last_staged_ragged_key != staged_key:
+                    self._stage_ragged_verify_layout(ragged_layout, graph_size_key)
+                self._last_staged_ragged_key = None
             self._set_dp_real_num_tokens(self.raw_num_token)
             self._copy_replay_inputs(forward_batch)
             if (
@@ -1991,6 +1996,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         raw_bs = forward_batch.batch_size
 
         if idle_graph_size is not None:
+            self._last_staged_ragged_key = None
             graph_size_key = idle_graph_size
             bs = self._ragged_capture_slots(graph_size_key)
             raw_num_token = 0
@@ -2015,7 +2021,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             )
             padded_num_tokens = graph_size_key
             self._stage_ragged_verify_layout(ragged_layout, graph_size_key)
+            self._last_staged_ragged_key = (id(ragged_layout), graph_size_key)
         else:
+            self._last_staged_ragged_key = None
             raw_num_token = raw_bs * self.captured_req_width
             if self.require_mlp_tp_gather and not self._dp_local_graph_bucketing:
                 max_batch_size = self._max_dp_batch_size(forward_batch)

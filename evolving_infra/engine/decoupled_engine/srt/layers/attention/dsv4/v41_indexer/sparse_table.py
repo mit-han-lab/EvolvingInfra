@@ -276,6 +276,8 @@ class SparseTableBackend:
         data = get_deep_gemm_decode_data(inputs, self.token_to_kv_pool)
         metadata = inputs.paged_metadata
         seq_lens = metadata.compressed_seq_lens.reshape(-1)
+        if metadata.ragged_2d_plan is not None:
+            return self._publish_decode_ragged_2d(inputs, data, seq_lens)
         if isinstance(metadata.deep_gemm_metadata, list):
             return self._publish_decode_chunked(inputs, data, seq_lens)
         q, lens, table = data.paged_logits_args(metadata)
@@ -331,6 +333,105 @@ class SparseTableBackend:
                 self._get_request_ids(inputs, data.q_fp4.shape[0], blocks.device),
             )
             # consume_decode reads these on the main stream
+            for t in (blocks, schedule, phys_blocks, row_valid_lens):
+                t.record_stream(main_stream)
+            ready = torch.cuda.Event()
+            ready.record(self.alt_stream)
+            return _SparseTable(
+                blocks=blocks,
+                schedule=schedule,
+                phys_blocks=phys_blocks,
+                valid_lens=row_valid_lens,
+                ready=ready,
+            )
+
+    def _publish_decode_ragged_2d(
+        self,
+        inputs: DecodeInputs,
+        data: DeepGEMMDecodeData,
+        seq_lens: torch.Tensor,
+    ) -> _SparseTable:
+        """2D-padded ``[slots, stride]`` ragged verify path: runs the fast
+        per-request grouped ``sm100_paged_mqa_logits<stride>`` kernel (reading
+        each request's KV cache once instead of per-token under ``<1u>``) and
+        gathers compact ``out_page_indices`` and candidate ``blocks``."""
+        from decoupled_engine.kernels.ops.attention.dsv4.ragged_2d_indexer import (
+            scatter_index_q_to_2d,
+        )
+
+        metadata = inputs.paged_metadata
+        plan = metadata.ragged_2d_plan
+        assert plan is not None
+        q_fp4_2d, q_sf_2d, weights_2d = scatter_index_q_to_2d(
+            q_fp4=data.q_fp4,
+            q_sf=data.q_sf,
+            weights=data.weights,
+            req_to_compact=plan.req_to_compact,
+            slots=plan.slots,
+            stride=plan.stride,
+        )
+        logits_2d = deep_gemm_fp4_paged_mqa_logits(
+            (q_fp4_2d, q_sf_2d),
+            data.k_cache,
+            weights_2d,
+            plan.lens_2d,
+            plan.page_table_req,
+            metadata.deep_gemm_metadata,
+            metadata.max_compressed_seq_len,
+        )
+        lens_2d_flat = plan.lens_2d.reshape(-1)
+        main_stream = torch.cuda.current_stream()
+        self.alt_stream.wait_stream(main_stream)
+        logits_2d.record_stream(self.alt_stream)
+        out_idx_2d = inputs.out_page_indices.new_empty(
+            (plan.slots * plan.stride, inputs.out_page_indices.shape[1])
+        )
+        if logits_2d.dtype == torch.bfloat16:
+            topk_transform_paged_bf16(
+                logits_2d,
+                lens_2d_flat,
+                plan.page_table_flat,
+                out_idx_2d,
+                metadata.compressed_page_size,
+            )
+        else:
+            topk_transform_paged_v2(
+                logits_2d,
+                lens_2d_flat,
+                plan.page_table_flat,
+                out_idx_2d,
+                metadata.compressed_page_size,
+                metadata.topk_metadata,
+            )
+        if inputs.out_page_indices.is_contiguous():
+            torch.index_select(
+                out_idx_2d, 0, plan.compact_to_2d, out=inputs.out_page_indices
+            )
+        else:
+            inputs.out_page_indices.copy_(
+                out_idx_2d.index_select(0, plan.compact_to_2d)
+            )
+        with torch.cuda.stream(self.alt_stream):
+            nblocks_2d, _ = candidate_row_lens(lens_2d_flat, self.topk_blocks)
+            blocks_2d = amax_topk_blocks(
+                logits_2d, lens_2d_flat, nblocks_2d, self.topk_blocks
+            )
+            blocks = blocks_2d.index_select(0, plan.compact_to_2d)
+            _, row_valid_lens = candidate_row_lens(seq_lens, self.topk_blocks)
+            phys_blocks = sort_candidate_blocks(
+                blocks,
+                seq_lens,
+                metadata.page_table,
+                metadata.compressed_page_size,
+            )
+            schedule = build_sparse_indexer_schedule(
+                blocks,
+                seq_lens,
+                metadata.page_table,
+                metadata.compressed_page_size,
+                data.q_fp4.dtype,
+                self._get_request_ids(inputs, data.q_fp4.shape[0], blocks.device),
+            )
             for t in (blocks, schedule, phys_blocks, row_valid_lens):
                 t.record_stream(main_stream)
             ready = torch.cuda.Event()

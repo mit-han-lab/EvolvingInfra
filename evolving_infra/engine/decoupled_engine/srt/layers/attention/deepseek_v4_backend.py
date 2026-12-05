@@ -71,6 +71,7 @@ from decoupled_engine.srt.layers.attention.dsv4.indexer import C4IndexerBackendM
 from decoupled_engine.srt.layers.attention.dsv4.metadata import (
     _LARGE_INDEXER_QUERY_THRESHOLD,
     PagedIndexerMetadata,
+    Ragged2DIndexerPlan,
     copy_metadata,
     expand_index_page_table,
     maybe_copy_inplace,
@@ -1568,9 +1569,11 @@ class DeepseekV4AttnBackend(
         use_prefill_cuda_graph: bool = False,
         rows_per_request: int = 1,
         query_indices: Optional[torch.Tensor] = None,
+        ragged_2d_spec: Optional[Tuple[torch.Tensor, torch.Tensor, int]] = None,
     ):
         page_table = core_attn_metadata.page_table
         index_page_size = 0
+        ragged_2d_plan: Optional[Ragged2DIndexerPlan] = None
         if compress_ratio == 4:
             c_seq_lens = core_attn_metadata.c4_topk_lengths_raw
         elif compress_ratio in (1, 2):
@@ -1584,6 +1587,47 @@ class DeepseekV4AttnBackend(
             index_page_size = self.token_to_kv_pool.get_index_k_page_size(
                 compress_ratio
             )
+            if ragged_2d_spec is not None:
+                from decoupled_engine.kernels.ops.attention.dsv4.ragged_2d_indexer import (
+                    build_ragged_2d_maps,
+                )
+
+                extend_seq_lens_2d, extend_start_loc_2d, stride_2d = ragged_2d_spec
+                slots_2d = int(extend_seq_lens_2d.shape[0])
+                req_to_compact, compact_to_2d, lens_2d = build_ragged_2d_maps(
+                    extend_seq_lens=extend_seq_lens_2d,
+                    extend_start_loc=extend_start_loc_2d,
+                    compact_seq_lens=c_seq_lens,
+                    stride=stride_2d,
+                )
+                num_tok = int(c_seq_lens.shape[0])
+                req_full_pt = page_table.index_select(
+                    0,
+                    extend_start_loc_2d.clamp(min=0, max=max(num_tok - 1, 0)).to(
+                        torch.int64
+                    ),
+                )
+                page_table_req = expand_index_page_table(
+                    req_full_pt,
+                    full_page_size=self.page_size,
+                    compress_ratio=compress_ratio,
+                    index_page_size=index_page_size,
+                )
+                page_table_flat = (
+                    page_table_req.unsqueeze(1)
+                    .expand(slots_2d, stride_2d, -1)
+                    .reshape(slots_2d * stride_2d, -1)
+                    .contiguous()
+                )
+                ragged_2d_plan = Ragged2DIndexerPlan(
+                    slots=slots_2d,
+                    stride=stride_2d,
+                    req_to_compact=req_to_compact,
+                    compact_to_2d=compact_to_2d,
+                    lens_2d=lens_2d,
+                    page_table_req=page_table_req,
+                    page_table_flat=page_table_flat,
+                )
             page_table = expand_index_page_table(
                 page_table,
                 full_page_size=self.page_size,
@@ -1623,6 +1667,7 @@ class DeepseekV4AttnBackend(
             compress_ratio=compress_ratio,
             rows_per_request=rows_per_request,
             query_indices=query_indices,
+            ragged_2d_plan=ragged_2d_plan,
         )
 
     def init_forward_metadata_decode(
@@ -2434,6 +2479,19 @@ class DeepseekV4AttnBackend(
         indexer_query_indices = (
             req_slot_indices_repeated if use_ragged_1d_indexer else None
         )
+        use_ragged_2d_pad = bool(
+            is_ragged
+            and not use_ragged_1d_indexer
+            and envs.SGLANG_OPT_DSV41_INDEXER_RAGGED_2D_PAD.get()
+            and num_draft_tokens > 1
+            and num_q_tokens != bs * num_draft_tokens
+            and raw_metadata.extend_start_loc is not None
+        )
+        ragged_2d_spec = (
+            (extend_seq_lens, raw_metadata.extend_start_loc, num_draft_tokens)
+            if use_ragged_2d_pad
+            else None
+        )
         return DSV4Metadata(
             core_attn_metadata,
             indexer_metadata,
@@ -2444,6 +2502,7 @@ class DeepseekV4AttnBackend(
                     rows_per_request=rows_per_request,
                     use_prefill_cuda_graph=graph_backed,
                     query_indices=indexer_query_indices,
+                    ragged_2d_spec=ragged_2d_spec,
                 )
                 if 1 in low
                 else None
@@ -2455,6 +2514,7 @@ class DeepseekV4AttnBackend(
                     rows_per_request=rows_per_request,
                     use_prefill_cuda_graph=graph_backed,
                     query_indices=indexer_query_indices,
+                    ragged_2d_spec=ragged_2d_spec,
                 )
                 if 2 in low
                 else None

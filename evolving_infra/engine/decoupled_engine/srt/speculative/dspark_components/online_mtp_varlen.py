@@ -265,14 +265,18 @@ class OnlineMtpVarlenPlanner:
         *,
         gamma: int,
         min_verify_ratio: float = 0.0,
+        use_const_residual: bool = False,
     ) -> None:
         self.gamma = int(gamma)
         self.min_verify_ratio = max(0.0, min(1.0, float(min_verify_ratio)))
+        self.use_const_residual = bool(use_const_residual)
         self._curve_sizes: List[int] = []
         self._curve_ms: List[float] = []
         self._curve_sizes_t: Optional[torch.Tensor] = None
         self._curve_ms_t: Optional[torch.Tensor] = None
         self._forward_time_slope = ForwardRuntimeEstimator()
+        self._context_offset_by_num_seqs: Dict[int, SamplerRuntimeEstimator] = {}
+        self._context_offset_fallback = SamplerRuntimeEstimator()
         self._sampler_time_by_num_seqs: Dict[int, SamplerRuntimeEstimator] = {}
         self._sampler_time_fallback = SamplerRuntimeEstimator()
         self.runtime_updates: int = 0
@@ -322,9 +326,18 @@ class OnlineMtpVarlenPlanner:
             and graph_size >= 64
             and forward_ms <= 2.5 * baseline_ms + 15.0
         ):
+            residual_ms = forward_ms - baseline_ms
             self._forward_time_slope.update(
-                graph_size, (forward_ms - baseline_ms) / float(graph_size)
+                graph_size, residual_ms / float(graph_size)
             )
+            if self.use_const_residual:
+                ctx_ms = max(0.0, residual_ms)
+                c_est = self._context_offset_by_num_seqs.get(num_seqs)
+                if c_est is None:
+                    c_est = SamplerRuntimeEstimator()
+                    self._context_offset_by_num_seqs[num_seqs] = c_est
+                c_est.update(ctx_ms)
+                self._context_offset_fallback.update(ctx_ms)
         if 0.0 <= sampler_ms <= 15.0:
             est = self._sampler_time_by_num_seqs.get(num_seqs)
             if est is None:
@@ -336,6 +349,13 @@ class OnlineMtpVarlenPlanner:
 
     def current_slope_ms(self) -> float:
         return max(0.0, self._forward_time_slope.get())
+
+    def current_context_offset_ms(self, num_seqs: int) -> float:
+        est = self._context_offset_by_num_seqs.get(num_seqs)
+        val = est.get() if est is not None else None
+        if val is None:
+            val = self._context_offset_fallback.get()
+        return 0.0 if val is None else max(0.0, val)
 
     def current_sampler_ms(self, num_seqs: int) -> float:
         est = self._sampler_time_by_num_seqs.get(num_seqs)
@@ -409,11 +429,17 @@ class OnlineMtpVarlenPlanner:
                 sizes_t[bucket_idx.clamp(max=n_buckets - 1)] >= slot_floor_bucket
             )
 
-        slope_ms = self.current_slope_ms()
         sampler_ms = self.current_sampler_ms(num_seqs)
         clamped_idx = bucket_idx.clamp(max=n_buckets - 1)
-        g_sizes = sizes_t[clamped_idx].to(torch.float64)
-        t_ms = times_t[clamped_idx] + slope_ms * g_sizes + sampler_ms
+        if self.use_const_residual:
+            ctx_ms = self.current_context_offset_ms(num_seqs)
+            t_ms = times_t[clamped_idx] + ctx_ms + sampler_ms
+            slope_ms = 0.0
+        else:
+            slope_ms = self.current_slope_ms()
+            ctx_ms = 0.0
+            g_sizes = sizes_t[clamped_idx].to(torch.float64)
+            t_ms = times_t[clamped_idx] + slope_ms * g_sizes + sampler_ms
         valid_mask = valid_mask & (t_ms > 0.0)
 
         if bool(torch.any(valid_mask)):
@@ -436,7 +462,11 @@ class OnlineMtpVarlenPlanner:
                 ):
                     fallback_idx += 1
             best_bucket = self._curve_sizes[fallback_idx]
-            best_time_ms = self._curve_ms[fallback_idx] + slope_ms * best_bucket + sampler_ms
+            best_time_ms = (
+                self._curve_ms[fallback_idx]
+                + (ctx_ms if self.use_const_residual else slope_ms * best_bucket)
+                + sampler_ms
+            )
             best_throughput = 0.0
 
         # Fill the entire chosen CUDA graph bucket (already paid for in time_ms,

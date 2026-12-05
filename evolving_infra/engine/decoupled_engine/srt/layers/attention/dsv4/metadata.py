@@ -175,6 +175,32 @@ class NonPagedIndexerPlan:
 
 
 @dataclass
+class Ragged2DIndexerPlan:
+    """2D-padded ``[slots, stride]`` layout plan for compact ragged verify
+    FP4 paged MQA logits so DeepGEMM runs the per-request grouped
+    ``sm100_paged_mqa_logits<stride>`` kernel instead of ``<1u>``."""
+
+    slots: int
+    stride: int
+    req_to_compact: torch.Tensor  # [slots * stride] int32, -1 on pad
+    compact_to_2d: torch.Tensor  # [num_tokens] int64
+    lens_2d: torch.Tensor  # [slots, stride] int32, 0 on pad
+    page_table_req: torch.Tensor  # [slots, num_index_pages] int32
+    page_table_flat: torch.Tensor  # [slots * stride, num_index_pages] int32
+
+    def copy_(self, other: Ragged2DIndexerPlan) -> None:
+        assert self.slots == other.slots and self.stride == other.stride, (
+            f"Ragged2DIndexerPlan shape mismatch: "
+            f"({self.slots}, {self.stride}) vs ({other.slots}, {other.stride})"
+        )
+        self.req_to_compact.copy_(other.req_to_compact)
+        self.compact_to_2d.copy_(other.compact_to_2d)
+        self.lens_2d.copy_(other.lens_2d)
+        self.page_table_req.copy_(other.page_table_req)
+        self.page_table_flat.copy_(other.page_table_flat)
+
+
+@dataclass
 class PagedIndexerMetadata:
     page_size: int
     compressed_page_size: int
@@ -189,6 +215,9 @@ class PagedIndexerMetadata:
     # Optional [num_rows] int32 request/slot grouping tag for 1D ragged paged MQA
     # logits (Adapted from DeepInfer v4_modules/index_attn.py@a679bb8).
     query_indices: Optional[torch.Tensor] = None
+    # Optional 2D-padded [slots, stride] plan for ragged verify FP4 paged MQA
+    # logits (SGLANG_OPT_DSV41_INDEXER_RAGGED_2D_PAD=1).
+    ragged_2d_plan: Optional[Ragged2DIndexerPlan] = None
     # A list when the dynamic-budget forward is row-chunked: one schedule per chunk.
     deep_gemm_metadata: Any = field(init=False, repr=False)
     topk_metadata: torch.Tensor = field(init=False, repr=False)
@@ -209,6 +238,18 @@ class PagedIndexerMetadata:
             is_hip() or is_xpu() or envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.get()
         ) and not self.force_deep_gemm_metadata:
             self.deep_gemm_metadata = None
+        elif self.ragged_2d_plan is not None:
+            import deep_gemm
+            from deep_gemm import get_paged_mqa_logits_metadata
+
+            self.mqa_logits_budget_bytes = None
+            self.rows_per_chunk = None
+            self.deep_gemm_metadata = get_paged_mqa_logits_metadata(
+                self.ragged_2d_plan.lens_2d,
+                self.compressed_page_size,
+                deep_gemm.get_num_sms(),
+            )
+            assert isinstance(self.deep_gemm_metadata, torch.Tensor)
         else:
             import deep_gemm
 
@@ -289,15 +330,20 @@ class PagedIndexerMetadata:
         if self.use_topk_v2:
             from decoupled_engine.kernels.ops.attention.dsv4 import plan_topk_v2
 
-            self.topk_metadata = plan_topk_v2(self.compressed_seq_lens)
-            if self.rows_per_chunk is not None:
-                self.topk_metadata_chunks = [
-                    plan_topk_v2(self.compressed_seq_lens[rows])
-                    for rows in iter_row_chunks(
-                        num_rows=self.compressed_seq_lens.shape[0],
-                        rows_per_chunk=self.rows_per_chunk,
-                    )
-                ]
+            if self.ragged_2d_plan is not None:
+                self.topk_metadata = plan_topk_v2(
+                    self.ragged_2d_plan.lens_2d.reshape(-1)
+                )
+            else:
+                self.topk_metadata = plan_topk_v2(self.compressed_seq_lens)
+                if self.rows_per_chunk is not None:
+                    self.topk_metadata_chunks = [
+                        plan_topk_v2(self.compressed_seq_lens[rows])
+                        for rows in iter_row_chunks(
+                            num_rows=self.compressed_seq_lens.shape[0],
+                            rows_per_chunk=self.rows_per_chunk,
+                        )
+                    ]
         else:
             self.topk_metadata = torch.empty((0,))
 
@@ -378,6 +424,13 @@ class PagedIndexerMetadata:
                 "query_indices presence mismatch between capture and replay"
             )
             assign_fields += ["query_indices"]
+        if self.ragged_2d_plan is not None and other.ragged_2d_plan is not None:
+            copy_fields += ["ragged_2d_plan"]
+        else:
+            assert (self.ragged_2d_plan is None) == (other.ragged_2d_plan is None), (
+                "ragged_2d_plan presence mismatch between capture and replay"
+            )
+            assign_fields += ["ragged_2d_plan"]
         assign_fields += [
             "rows_per_chunk",
             "mqa_logits_budget_bytes",

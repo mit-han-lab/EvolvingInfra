@@ -3258,6 +3258,16 @@ class Envs:
     # requests (which inflates attention/indexer/mamba metadata work 2-3x inside the
     # verify CUDA graph and distorts startup perf-curve profiling). Default off.
     SGLANG_OPT_DSV41_MTP_VARLEN_TIGHT_SLOTS = EnvBool(False)
+    # Minimum average verify length denominator used by tight_ragged_capture_slots
+    # when SGLANG_OPT_DSV41_MTP_VARLEN_TIGHT_SLOTS=1 (default 3.0; e.g. 3.5 trims
+    # dummy pad slots and 2D-padded indexer rows while keeping slots >= bs).
+    SGLANG_OPT_DSV41_MTP_VARLEN_TIGHT_SLOTS_MIN_AVG_LEN = EnvFloat(3.0)
+    # Opt-in: model long-context KV-bandwidth residual (forward_ms - baseline_ms)
+    # in OnlineMtpVarlenPlanner as a per-num_seqs constant offset rather than a
+    # linear per-token slope (prevents over-clipping verify budget at 128K context
+    # where 2D <6u> indexer and MLA read each request's KV cache once per request).
+    # Default off.
+    SGLANG_OPT_DSV41_MTP_VARLEN_CONST_RESIDUAL = EnvBool(False)
     # Opt-in: exchange each rank's last online MTP_VARLEN graph_num_tokens asynchronously
     # via the existing DP sync row (zero extra collective) so non-busiest DP ranks fill
     # up to min(bs * (gamma + 1), dp_max_graph_tokens) instead of clipping draft tokens
@@ -3291,6 +3301,13 @@ class Envs:
     # verify batches keep full per-request query grouping instead of falling back
     # to rows_per_request=1. Default off.
     SGLANG_OPT_DSV41_INDEXER_RAGGED_1D = EnvBool(False)
+    # Scatter compact ragged-verify FP4 indexer queries/weights/lens into a 2D
+    # [slots, num_draft_tokens] layout (zero-length padded slots) so DeepGEMM runs
+    # the fast 2D sm100_paged_mqa_logits<NextN> kernel (reading each request's KV
+    # cache once per request instead of once per query row under <1u>), then gather
+    # the compact top-k page indices and candidate blocks. Bit-exact logits,
+    # saves ~1.3-1.5 ms/step at 128K context on GB300. Default off.
+    SGLANG_OPT_DSV41_INDEXER_RAGGED_2D_PAD = EnvBool(False)
     # DSpark target verify on CUDA: keep target verify next_token_logits in BF16 in the
     # shared graph logits buffer (written directly by lm_head torch.mm out=buffer),
     # eliminating the BF16->FP32 cast copy and halving HBM reads in top-k / rejection / argmax.
