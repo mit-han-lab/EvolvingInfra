@@ -48,6 +48,20 @@ use std::time::Instant;
 use parking_lot::RwLock;
 use tracing::{debug, error};
 
+use super::wire::KvTier;
+
+const TIER_LEGACY_BIT: u8 = 0b001;
+const TIER_L1_BIT: u8 = 0b010;
+const TIER_L2_BIT: u8 = 0b100;
+
+fn tier_bit(tier: Option<KvTier>) -> u8 {
+    match tier {
+        None => TIER_LEGACY_BIT,
+        Some(KvTier::L1) => TIER_L1_BIT,
+        Some(KvTier::L2) => TIER_L2_BIT,
+    }
+}
+
 /// Process-wide monotonic epoch used to derive cheap millisecond-resolution
 /// timestamps for [`Node::last_used`]. Initialised lazily on first use.
 static PROCESS_EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -107,6 +121,23 @@ pub struct MatchResult {
     pub workers: HashSet<KvWorkerId>,
 }
 
+/// Tier-aware result of [`HashTree::match_prefix_tiered`].
+#[derive(Debug, Clone)]
+pub struct TieredMatchResult {
+    /// Longest prefix matched in any tier (L1, L2, or legacy unqualified).
+    pub matched_blocks: usize,
+    /// Workers holding the deepest matched node in any tier.
+    pub workers: HashSet<KvWorkerId>,
+    /// Workers holding the deepest matched node hot in GPU L1.
+    pub l1_workers: HashSet<KvWorkerId>,
+    /// Workers holding the deepest matched node in shared CPU L2.
+    pub l2_workers: HashSet<KvWorkerId>,
+    /// Deepest GPU L1 prefix length (in blocks) held by each worker along the
+    /// matched path. Lets the router distinguish a rank holding the hot prefix
+    /// in GPU L1 from one that only holds it in CPU L2.
+    pub l1_matched_blocks_by_worker: HashMap<KvWorkerId, usize>,
+}
+
 /// Internal stable handle to a tree node.
 ///
 /// We use an arena (`HashMap<NodeId, Node>`) instead of `Arc<RwLock<Node>>`
@@ -141,6 +172,10 @@ struct Node {
     /// `None` only for the root sentinel.
     parent: Option<NodeId>,
     workers: HashSet<KvWorkerId>,
+    /// Per-worker storage-tier presence bitmask (`TIER_LEGACY_BIT`,
+    /// `TIER_L1_BIT`, `TIER_L2_BIT`). Allows GPU L1 eviction to keep a
+    /// shared CPU L2 entry intact until L2 also evicts it.
+    tier_bits: HashMap<KvWorkerId, u8>,
     /// Children keyed by next-block hash.
     children: HashMap<i64, NodeId>,
     last_used: AtomicU64,
@@ -153,6 +188,7 @@ impl Node {
             parent_block_hash,
             parent: Some(parent),
             workers: HashSet::new(),
+            tier_bits: HashMap::new(),
             children: HashMap::new(),
             last_used: AtomicU64::new(now_millis()),
         }
@@ -193,6 +229,7 @@ impl TreeState {
                 parent_block_hash: None,
                 parent: None,
                 workers: HashSet::new(),
+                tier_bits: HashMap::new(),
                 children: HashMap::new(),
                 last_used: AtomicU64::new(now_millis()),
             },
@@ -288,13 +325,20 @@ impl TreeState {
         ROOT_ID
     }
 
-    fn insert(&mut self, worker: &KvWorkerId, parent_hash: Option<i64>, block_hashes: &[i64]) {
+    fn insert_with_tier(
+        &mut self,
+        worker: &KvWorkerId,
+        parent_hash: Option<i64>,
+        block_hashes: &[i64],
+        tier: Option<KvTier>,
+    ) {
         if block_hashes.is_empty() {
             return;
         }
         let mut current = self.resolve_parent(worker, parent_hash);
         let mut prev_hash = parent_hash;
         let now = now_millis();
+        let bit = tier_bit(tier);
         for &h in block_hashes {
             let child_id = match self
                 .nodes
@@ -316,13 +360,19 @@ impl TreeState {
                 return;
             };
             child.workers.insert(worker.clone());
+            *child.tier_bits.entry(worker.clone()).or_insert(0) |= bit;
             child.last_used.store(now, Ordering::Relaxed);
             current = child_id;
             prev_hash = Some(h);
         }
     }
 
-    fn remove(&mut self, worker: &KvWorkerId, block_hashes: &[i64]) {
+    fn remove_with_tier(
+        &mut self,
+        worker: &KvWorkerId,
+        block_hashes: &[i64],
+        tier: Option<KvTier>,
+    ) {
         // Collect all node ids to touch (fixed snapshot — avoids iterator
         // invalidation when pruning mutates `by_hash`).
         let mut targets: Vec<NodeId> = Vec::new();
@@ -336,7 +386,32 @@ impl TreeState {
             // cascaded through it — skip silently.
             let still_present = match self.nodes.get_mut(&id) {
                 Some(node) => {
-                    node.workers.remove(worker);
+                    match tier {
+                        None => {
+                            node.tier_bits.remove(worker);
+                            node.workers.remove(worker);
+                        }
+                        Some(t) => {
+                            let clear = tier_bit(Some(t));
+                            let remove_worker = match node.tier_bits.get_mut(worker) {
+                                Some(bits) => {
+                                    // If only the legacy unqualified bit was recorded,
+                                    // treat any typed removal as dropping it to prevent leaks.
+                                    if (*bits & (TIER_L1_BIT | TIER_L2_BIT)) == 0 {
+                                        *bits = 0;
+                                    } else {
+                                        *bits &= !clear;
+                                    }
+                                    *bits == 0
+                                }
+                                None => true,
+                            };
+                            if remove_worker {
+                                node.tier_bits.remove(worker);
+                                node.workers.remove(worker);
+                            }
+                        }
+                    }
                     node.workers.is_empty() && node.children.is_empty()
                 }
                 None => false,
@@ -358,6 +433,7 @@ impl TreeState {
         let mut prune_candidates: Vec<NodeId> = Vec::new();
         for id in ids {
             if let Some(node) = self.nodes.get_mut(&id) {
+                node.tier_bits.remove(worker);
                 if node.workers.remove(worker)
                     && node.workers.is_empty()
                     && node.children.is_empty()
@@ -501,6 +577,80 @@ impl TreeState {
         }
     }
 
+    fn match_prefix_tiered(
+        &self,
+        parent_hash: Option<i64>,
+        block_hashes: &[i64],
+    ) -> TieredMatchResult {
+        if block_hashes.is_empty() {
+            return TieredMatchResult {
+                matched_blocks: 0,
+                workers: HashSet::new(),
+                l1_workers: HashSet::new(),
+                l2_workers: HashSet::new(),
+                l1_matched_blocks_by_worker: HashMap::new(),
+            };
+        }
+        let start = match parent_hash {
+            None => ROOT_ID,
+            Some(p) => match self.by_hash.get(&p) {
+                Some(set) if set.len() == 1 => *set.iter().next().unwrap(),
+                _ => ROOT_ID,
+            },
+        };
+
+        let mut current = start;
+        let mut matched = 0usize;
+        let mut last_match_node: Option<NodeId> = None;
+        let mut l1_matched_blocks_by_worker: HashMap<KvWorkerId, usize> = HashMap::new();
+        let now = now_millis();
+        for &h in block_hashes {
+            let next = self
+                .nodes
+                .get(&current)
+                .and_then(|n| n.children.get(&h).copied());
+            match next {
+                Some(child_id) => {
+                    matched += 1;
+                    if let Some(child) = self.nodes.get(&child_id) {
+                        child.last_used.store(now, Ordering::Relaxed);
+                        for (w, &bits) in &child.tier_bits {
+                            if (bits & TIER_L1_BIT) != 0 {
+                                l1_matched_blocks_by_worker.insert(w.clone(), matched);
+                            }
+                        }
+                    }
+                    current = child_id;
+                    last_match_node = Some(child_id);
+                }
+                None => break,
+            }
+        }
+        let (workers, l1_workers, l2_workers) = match last_match_node.and_then(|id| self.nodes.get(&id)) {
+            Some(node) => {
+                let l1 = node
+                    .tier_bits
+                    .iter()
+                    .filter_map(|(w, &b)| ((b & TIER_L1_BIT) != 0).then(|| w.clone()))
+                    .collect();
+                let l2 = node
+                    .tier_bits
+                    .iter()
+                    .filter_map(|(w, &b)| ((b & TIER_L2_BIT) != 0).then(|| w.clone()))
+                    .collect();
+                (node.workers.clone(), l1, l2)
+            }
+            None => (HashSet::new(), HashSet::new(), HashSet::new()),
+        };
+        TieredMatchResult {
+            matched_blocks: matched,
+            workers,
+            l1_workers,
+            l2_workers,
+            l1_matched_blocks_by_worker,
+        }
+    }
+
     /// Approximate count of *non-root* nodes in the tree.
     fn node_count(&self) -> usize {
         // Subtract one for the root sentinel.
@@ -570,6 +720,7 @@ impl TreeState {
             // precondition holds.
             if let Some(node) = self.nodes.get_mut(&victim) {
                 node.workers.clear();
+                node.tier_bits.clear();
             }
             self.prune_cascade(victim);
         }
@@ -603,8 +754,19 @@ impl HashTree {
     /// `block_hashes`, marking every visited node as held by `worker`.
     /// Empty `block_hashes` is a no-op.
     pub fn insert(&self, worker: &KvWorkerId, parent_hash: Option<i64>, block_hashes: &[i64]) {
+        self.insert_with_tier(worker, parent_hash, block_hashes, None);
+    }
+
+    /// Apply a tier-qualified `BlockStored` event (GPU L1 vs shared CPU L2).
+    pub fn insert_with_tier(
+        &self,
+        worker: &KvWorkerId,
+        parent_hash: Option<i64>,
+        block_hashes: &[i64],
+        tier: Option<KvTier>,
+    ) {
         let mut state = self.state.write();
-        state.insert(worker, parent_hash, block_hashes);
+        state.insert_with_tier(worker, parent_hash, block_hashes, tier);
     }
 
     /// Apply a `BlockRemoved` event.
@@ -616,8 +778,19 @@ impl HashTree {
     /// Removing the worker from a node does NOT remove the node if other
     /// workers still hold it.
     pub fn remove(&self, worker: &KvWorkerId, block_hashes: &[i64]) {
+        self.remove_with_tier(worker, block_hashes, None);
+    }
+
+    /// Apply a tier-qualified `BlockRemoved` event. Evicting a block from
+    /// GPU L1 keeps the worker present in CPU L2 until L2 also evicts it.
+    pub fn remove_with_tier(
+        &self,
+        worker: &KvWorkerId,
+        block_hashes: &[i64],
+        tier: Option<KvTier>,
+    ) {
         let mut state = self.state.write();
-        state.remove(worker, block_hashes);
+        state.remove_with_tier(worker, block_hashes, tier);
     }
 
     /// Apply an `AllBlocksCleared` event for `worker`.
@@ -650,6 +823,17 @@ impl HashTree {
     pub fn match_prefix(&self, parent_hash: Option<i64>, block_hashes: &[i64]) -> MatchResult {
         let state = self.state.read();
         state.match_prefix(parent_hash, block_hashes)
+    }
+
+    /// Tier-aware prefix match distinguishing hot GPU L1 holders from shared
+    /// CPU L2 holders along the matched chain.
+    pub fn match_prefix_tiered(
+        &self,
+        parent_hash: Option<i64>,
+        block_hashes: &[i64],
+    ) -> TieredMatchResult {
+        let state = self.state.read();
+        state.match_prefix_tiered(parent_hash, block_hashes)
     }
 
     /// Approximate number of non-root nodes in the tree (the root sentinel
@@ -1090,5 +1274,40 @@ mod tests {
         let m = tree.match_prefix(None, &[1, 2, 3]);
         assert_eq!(m.matched_blocks, 3);
         assert_eq!(m.workers, workers(&[&b]));
+    }
+
+    #[test]
+    fn tiered_insert_and_l1_eviction_preserves_shared_l2() {
+        let tree = HashTree::new();
+        let a = worker("http://a", 0);
+        let b = worker("http://b", 1);
+
+        // Worker A holds blocks [1,2,3] in both GPU L1 and CPU L2;
+        // Worker B holds [1,2,3] in CPU L2 only.
+        tree.insert_with_tier(&a, None, &[1, 2, 3], Some(KvTier::L1));
+        tree.insert_with_tier(&a, None, &[1, 2, 3], Some(KvTier::L2));
+        tree.insert_with_tier(&b, None, &[1, 2, 3], Some(KvTier::L2));
+
+        let m = tree.match_prefix_tiered(None, &[1, 2, 3]);
+        assert_eq!(m.matched_blocks, 3);
+        assert_eq!(m.l1_workers, workers(&[&a]));
+        assert_eq!(m.l2_workers, workers(&[&a, &b]));
+        assert_eq!(m.l1_matched_blocks_by_worker.get(&a), Some(&3));
+        assert!(!m.l1_matched_blocks_by_worker.contains_key(&b));
+
+        // Evicting block 3 from A's GPU L1 keeps block 3 in A's CPU L2 and
+        // retains A's L1 prefix through block 2.
+        tree.remove_with_tier(&a, &[3], Some(KvTier::L1));
+        let m2 = tree.match_prefix_tiered(None, &[1, 2, 3]);
+        assert_eq!(m2.matched_blocks, 3);
+        assert!(m2.l1_workers.is_empty());
+        assert_eq!(m2.l2_workers, workers(&[&a, &b]));
+        assert_eq!(m2.l1_matched_blocks_by_worker.get(&a), Some(&2));
+
+        // Evicting block 3 from both A and B in L2 removes block 3 cleanly.
+        tree.remove_with_tier(&a, &[3], Some(KvTier::L2));
+        tree.remove_with_tier(&b, &[3], Some(KvTier::L2));
+        let m3 = tree.match_prefix_tiered(None, &[1, 2, 3]);
+        assert_eq!(m3.matched_blocks, 2);
     }
 }

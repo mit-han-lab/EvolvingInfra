@@ -605,6 +605,7 @@ impl SymmetricPdRuntime {
                 cfg.load_poll_ms,
                 cfg.kv_session_retention,
                 cfg.kv_session_key_file.as_deref(),
+                cfg.kv_block_refcount_scope,
                 // Unknown P reservations (a P-leg that ended in a transport
                 // error, a cancel without terminal evidence, an aborted P-leg
                 // after a drain migrated its D-leg) leave the ledger on engine

@@ -585,10 +585,17 @@ fn decode_event(event: &Value, actions: &mut EventActions) -> Result<(), BridgeE
                     "BlockStored must have at least 7 array fields".to_string(),
                 ));
             }
-            let tier = medium_to_tier(expect_optional_str(&event[6], "BlockStored.medium")?)?;
+            let medium = expect_optional_str(&event[6], "BlockStored.medium")?;
+            let meta_tier = event.get(7).and_then(extract_tier_from_metadata);
+            let tier = match meta_tier {
+                Some(t) if medium.is_none() => t,
+                _ => medium_to_tier(medium)?,
+            };
             // `component_types` is the trailing slot: a list of component labels
-            // folded into a bitmask, or nil/absent for a legacy whole-block store.
+            // folded into a bitmask, or nil/absent/metadata-map for a legacy
+            // whole-block store.
             let mask = match event.get(7) {
+                Some(Value::Map(_)) => None,
                 Some(value) => decode_component_mask(value)?,
                 None => None,
             };
@@ -606,7 +613,12 @@ fn decode_event(event: &Value, actions: &mut EventActions) -> Result<(), BridgeE
                     "BlockRemoved must have 3 array fields".to_string(),
                 ));
             }
-            let tier = medium_to_tier(expect_optional_str(&event[2], "BlockRemoved.medium")?)?;
+            let medium = expect_optional_str(&event[2], "BlockRemoved.medium")?;
+            let meta_tier = event.get(3).and_then(extract_tier_from_metadata);
+            let tier = match meta_tier {
+                Some(t) if medium.is_none() => t,
+                _ => medium_to_tier(medium)?,
+            };
             actions.revoke(tier, decode_hashes(&event[1])?);
         }
         "AllBlocksCleared" => {
@@ -672,6 +684,30 @@ fn decode_block_size(value: &Value) -> Result<u32, BridgeError> {
     u32::try_from(raw).map_err(|_| BridgeError::Decode("block_size exceeds u32".to_string()))
 }
 
+fn extract_tier_from_metadata(value: &Value) -> Option<i32> {
+    let entries = value.as_map()?;
+    let mut is_gpu_l1: Option<bool> = None;
+    for (k, v) in entries {
+        let Some(key) = k.as_str() else { continue };
+        if key == "tier" {
+            if let Some(label) = v.as_str() {
+                if let Ok(tier) = medium_to_tier(Some(label)) {
+                    return Some(tier);
+                }
+            }
+        } else if key == "is_gpu_l1" {
+            is_gpu_l1 = v.as_bool();
+        }
+    }
+    is_gpu_l1.map(|l1| {
+        if l1 {
+            TierType::TierHbm as i32
+        } else {
+            TierType::TierDram as i32
+        }
+    })
+}
+
 fn medium_to_tier(medium: Option<&str>) -> Result<i32, BridgeError> {
     match medium {
         Some("GPU") => Ok(TierType::TierHbm as i32),
@@ -680,6 +716,21 @@ fn medium_to_tier(medium: Option<&str>) -> Result<i32, BridgeError> {
         Some("EXTERNAL") => Err(BridgeError::Decode(
             "EXTERNAL medium does not map to a local indexer tier".to_string(),
         )),
+        Some(other)
+            if other.eq_ignore_ascii_case("l1")
+                || other.eq_ignore_ascii_case("gpu")
+                || other.eq_ignore_ascii_case("hbm") =>
+        {
+            Ok(TierType::TierHbm as i32)
+        }
+        Some(other)
+            if other.eq_ignore_ascii_case("l2")
+                || other.eq_ignore_ascii_case("cpu_pinned")
+                || other.eq_ignore_ascii_case("cpu")
+                || other.eq_ignore_ascii_case("dram") =>
+        {
+            Ok(TierType::TierDram as i32)
+        }
         Some(other) => Err(BridgeError::Decode(format!(
             "unsupported SGLang storage medium: {other}"
         ))),

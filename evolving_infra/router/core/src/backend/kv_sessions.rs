@@ -110,6 +110,8 @@ pub struct KvSessions {
     state: Mutex<State>,
     changed: Notify,
     stats: KvSessionStats,
+    /// Optional exact integer `R(block)` reference tracker (`--kv-block-refcount`).
+    block_refcount: Option<Arc<super::block_refcount::BlockRefTracker>>,
 }
 
 /// Cumulative counters of one registry, for the router's
@@ -191,7 +193,19 @@ struct Outcome {
 impl KvSessions {
     /// Input: optional engine API/admin key file. Output: isolated registry and bounded background worker.
     pub fn spawn(key_file: Option<&std::path::Path>) -> Arc<Self> {
-        let this = Arc::new(Self::new(uuid::Uuid::new_v4().to_string()));
+        Self::spawn_with_refcount(key_file, None)
+    }
+
+    /// Like [`Self::spawn`], optionally enabling the exact integer `R(block)`
+    /// reference-count tracker scoped to `refcount_scope`.
+    pub fn spawn_with_refcount(
+        key_file: Option<&std::path::Path>,
+        refcount_scope: Option<super::block_refcount::RefcountScope>,
+    ) -> Arc<Self> {
+        let this = Arc::new(Self::new_with_refcount(
+            uuid::Uuid::new_v4().to_string(),
+            refcount_scope,
+        ));
         let weak = Arc::downgrade(&this);
         let mut headers = reqwest::header::HeaderMap::new();
         if let Some(path) = key_file {
@@ -275,13 +289,46 @@ impl KvSessions {
     }
 
     /// Input: unique controller namespace. Output: empty registry, without spawning IO.
+    #[cfg(test)]
     fn new(namespace: String) -> Self {
+        Self::new_with_refcount(namespace, None)
+    }
+
+    fn new_with_refcount(
+        namespace: String,
+        refcount_scope: Option<super::block_refcount::RefcountScope>,
+    ) -> Self {
         Self {
             namespace,
             state: Mutex::default(),
             changed: Notify::new(),
             stats: KvSessionStats::default(),
+            block_refcount: refcount_scope
+                .map(|scope| Arc::new(super::block_refcount::BlockRefTracker::new(scope))),
         }
+    }
+
+    /// Optional exact integer `R(block)` tracker (`--kv-block-refcount`).
+    pub fn block_refcount(&self) -> Option<&Arc<super::block_refcount::BlockRefTracker>> {
+        self.block_refcount.as_ref()
+    }
+
+    /// Record block hashes for `identity` on `holder` in `phase` when
+    /// `--kv-block-refcount` is enabled. Returns emitted non-zero `ΔR` deltas
+    /// (empty when disabled).
+    pub fn record_blocks(
+        &self,
+        identity: &RequestIdentity,
+        holder: &str,
+        phase: super::block_refcount::Phase,
+        blocks: &[i64],
+    ) -> Vec<super::block_refcount::BlockRefDelta> {
+        let Some(tracker) = &self.block_refcount else {
+            return Vec::new();
+        };
+        let sid = self.sid(identity);
+        let (_, deltas) = tracker.on_request(&sid, holder, phase, blocks);
+        deltas
     }
 
     /// Input: none. Output: this registry's cumulative counters.
@@ -591,6 +638,9 @@ impl KvSessions {
         s.protect.clear();
         state.enqueue(&sid);
         drop(state);
+        if let Some(tracker) = &self.block_refcount {
+            let _ = tracker.on_branch_end(&sid);
+        }
         self.changed.notify_one();
         Ok(())
     }
@@ -610,6 +660,13 @@ impl KvSessions {
             .collect();
         state.clearing.insert(worker.into(), pending);
         drop(state);
+        if let Some(tracker) = &self.block_refcount {
+            let _ = tracker.on_role_switch(
+                worker,
+                super::block_refcount::Phase::Decode,
+                super::block_refcount::Phase::Prefill,
+            );
+        }
         self.changed.notify_one();
     }
 
@@ -774,6 +831,7 @@ impl KvSessions {
         if changed_boot {
             return;
         }
+        let mut ready_confirmations: Vec<(String, u64)> = Vec::new();
         for control in controls {
             if control
                 .expected_boot_id
@@ -838,6 +896,7 @@ impl KvSessions {
                         .then(|| reply.boot_id.clone());
                     if s.ready_boot.is_some() {
                         inc(&self.stats.ready);
+                        ready_confirmations.push((control.session_id.clone(), control.version));
                     }
                 }
                 "release" if !s.ended && s.retire.get(worker) == Some(&control.version) => {
@@ -863,6 +922,12 @@ impl KvSessions {
                     }
                 }
                 _ => {}
+            }
+        }
+        drop(state);
+        if let Some(tracker) = &self.block_refcount {
+            for (sid, version) in ready_confirmations {
+                let _ = tracker.confirm_ready(&sid, version, worker);
             }
         }
     }
@@ -2145,5 +2210,59 @@ mod tests {
             }
             assert_eq!(cycles, 1 + 2 * n.div_ceil(BATCH), "sessions={n}");
         }
+    }
+
+    #[test]
+    fn kv_sessions_propagates_block_refcount_events_on_ready_end_and_clear() {
+        use crate::backend::block_refcount::{Phase, RefcountScope};
+
+        let owner = KvSessions::new_with_refcount("ns".into(), Some(RefcountScope::PerHolder));
+        let tracker = owner.block_refcount().expect("tracker enabled");
+
+        let id_a = identity(1);
+        let id_b = RequestIdentity {
+            agent_id: "b".into(),
+            subagent_id: 1,
+            request_id: 1,
+        };
+        let _ = owner.register(&id_a, "p0", "d0").unwrap();
+        let _ = owner.register(&id_b, "p0", "d0").unwrap();
+
+        // Both branches share blocks [100, 200] on p0 -> R = 2.
+        owner.record_blocks(&id_a, "p0", Phase::Prefill, &[100, 200]);
+        owner.record_blocks(&id_b, "p0", Phase::Prefill, &[100, 200]);
+        owner.record_blocks(&id_a, "d0", Phase::Decode, &[100, 200]);
+        assert_eq!(tracker.refcount("p0", 100), 2);
+        assert_eq!(tracker.refcount("d0", 100), 1);
+
+        // Migrate branch A from p0 -> p1; p0 stays at R=2 until p1 confirms READY!
+        let tag_a2 = owner.register(&identity(2), "p1", "d0").unwrap();
+        owner.record_blocks(&identity(2), "p1", Phase::Prefill, &[100, 200]);
+        assert_eq!(tracker.refcount("p0", 100), 2);
+        assert_eq!(tracker.refcount("p1", 100), 1);
+
+        let batches = owner.batches();
+        let p1_controls = batches
+            .iter()
+            .find(|(w, _)| w == "p1")
+            .map(|(_, c)| c.clone())
+            .expect("status control for p1");
+        owner.apply("p1", &p1_controls, ready(&tag_a2, "boot-p1", 32));
+        assert_eq!(
+            tracker.refcount("p0", 100),
+            1,
+            "p0 ref drops 2 -> 1 after p1 READY (branch B still holds it)"
+        );
+
+        // Role switch D -> P on d0 clears d0 Decode refs cleanly.
+        owner.begin_worker_clear("d0");
+        assert_eq!(tracker.refcount("d0", 100), 0);
+
+        // Ending branch A and branch B drops remaining refs to 0.
+        owner.end(&identity(2)).unwrap();
+        assert_eq!(tracker.refcount("p1", 100), 0);
+        assert_eq!(tracker.refcount("p0", 100), 1);
+        owner.end(&id_b).unwrap();
+        assert_eq!(tracker.total_refcount(100), 0);
     }
 }

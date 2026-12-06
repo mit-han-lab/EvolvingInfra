@@ -365,6 +365,41 @@ pub struct Cli {
     /// first seconds and while a measurement is missing. Default 4.6.
     #[arg(long)]
     pub copy_price_fallback: Option<f64>,
+    /// Placement cost function: direct-to-GPU shared CPU L2 mode (`lambda = 0`).
+    /// Disables the duplicate-host-copy penalty even if `--copy-price auto` is set,
+    /// allowing L2-only prefix hits to route freely to the least-loaded P rank.
+    #[arg(long, default_value_t = false)]
+    pub l2_single_copy: bool,
+    /// Placement cost function: fixed H2D restore latency (ms) when a rank holds
+    /// a prefix in local CPU L2 only (`local_hit > gpu_hit`). Default 0 (legacy).
+    #[arg(long)]
+    pub l2_restore_fixed_ms: Option<f64>,
+    /// Placement cost function: size-dependent H2D restore latency (ms per 100k
+    /// tokens) for local CPU L2-only hits. Default 0 (legacy).
+    #[arg(long)]
+    pub l2_restore_ms_per_100k_tokens: Option<f64>,
+    /// Placement cost function: bounded soft affinity bonus (ms) for a rank
+    /// holding the prefix hot in GPU L1 (0 ms transfer). Yields immediately when
+    /// the L1 holder's backlog exceeds the bonus. Default 0 (disabled).
+    #[arg(long)]
+    pub l1_affinity_bonus_ms: Option<f64>,
+    /// Placement cost function: calibrated prefill service-time model preset
+    /// accounting for BOTH cached (`c`) and uncached (`q`) tokens (`off` or
+    /// `v41-gb300`). Default `off` (legacy linear `q / R`).
+    #[arg(long, value_parser = ["off", "v41-gb300"])]
+    pub prefill_time_model: Option<String>,
+    /// Override `t_base` (ms) of the calibrated prefill service-time model.
+    #[arg(long)]
+    pub prefill_time_base_ms: Option<f64>,
+    /// Override `a` (microseconds per uncached token `q`) of the prefill time model.
+    #[arg(long)]
+    pub prefill_time_a_us: Option<f64>,
+    /// Override `b_attn` (seconds per `q * (c + q/2)` token pair) of the prefill time model.
+    #[arg(long)]
+    pub prefill_time_b_attn: Option<f64>,
+    /// Override `c_kv` (seconds per cached token `c`) of the prefill time model.
+    #[arg(long)]
+    pub prefill_time_c_kv: Option<f64>,
     /// Placement cost function: write a new JSONL file (schema
     /// `placement-trace.v1`) with each placement and its costs, the request
     /// lifecycle events and 1 s snapshots. Default off.
@@ -495,6 +530,37 @@ pub struct Cli {
     /// --symmetric-pd-preset paper, else `tokens`.
     #[arg(long, value_parser = ["tokens", "forecast"])]
     pub global_queue_room: Option<String>,
+    /// Global queue dispatch policy: `hrrn` (default), `sptf-aging` (shortest
+    /// predicted prefill time first with exponential aging), or `tiered-sptf`
+    /// (4-tier service-time queues with aging promotion).
+    #[arg(long, value_parser = ["hrrn", "sptf-aging", "tiered-sptf"])]
+    pub global_queue_policy: Option<String>,
+    /// Global queue: hold ALL arrivals (including high-cache-hit requests) in the
+    /// central router queue instead of bypassing `bound_to_owner` requests into
+    /// per-rank FCFS queues. Default false.
+    #[arg(long, default_value_t = false)]
+    pub global_queue_hold_all: bool,
+    /// Global queue: optional per-DP-rank in-flight uncached token quota
+    /// (e.g., 48000–64000). Idle ranks (`active == 0`) stay work-conserving.
+    #[arg(long)]
+    pub global_queue_max_inflight_tokens: Option<u64>,
+    /// Global queue: optional per-DP-rank in-flight predicted prefill time
+    /// quota in milliseconds (e.g., 400–800 ms). Idle ranks stay work-conserving.
+    #[arg(long)]
+    pub global_queue_max_inflight_prefill_ms: Option<u64>,
+    /// Global queue: linear aging time constant in milliseconds for `sptf-aging`
+    /// and `tiered-sptf` (`(1 + waited / tau) / S`), bounding p99 without
+    /// closed-loop barrier lock-in. Default 2000.
+    #[arg(long)]
+    pub global_queue_aging_tau_ms: Option<u64>,
+    /// Global queue: allow under-quota P ranks to steal the highest-priority
+    /// held request when its preferred rank is at quota. Default false.
+    #[arg(long, default_value_t = false)]
+    pub global_queue_work_stealing: bool,
+    /// Global queue: maximum wait safety bound in milliseconds before forced
+    /// starvation release. Default 300000.
+    #[arg(long)]
+    pub global_queue_max_wait_ms: Option<u64>,
     /// `--symmetric-pd-p-select cost-function` only: each cost-function reserve event of
     /// a request with a session identity gets a `session_move` record (the
     /// session, the P of its last decision, the chosen P, the largest local
@@ -590,6 +656,13 @@ pub struct Cli {
     /// File containing the engine API/admin key for background KV controls.
     #[arg(long, requires = "symmetric_pd_kv_session_retention")]
     pub symmetric_pd_kv_session_key_file: Option<std::path::PathBuf>,
+    /// Enable exact integer `R(block)` reference-count & eviction-eligibility
+    /// tracking (`ΔR != 0` and `R / m(τ)`). Default off.
+    #[arg(long, default_value_t = false)]
+    pub kv_block_refcount: bool,
+    /// Scope of `--kv-block-refcount`: `per-holder` (default) or `shared-pool`.
+    #[arg(long, value_parser = ["per-holder", "shared-pool"], requires = "kv_block_refcount")]
+    pub kv_block_refcount_scope: Option<String>,
     /// With `--symmetric-pd-external-role-control`: a worker reassigned from decode
     /// to prefill takes no new legs for up to this many seconds while its D-legs
     /// finish, then aborts the rest (its tokenizers resume them on other workers)
@@ -961,6 +1034,15 @@ impl Cli {
             || self.copy_price_min.is_some()
             || self.copy_price_max.is_some()
             || self.copy_price_fallback.is_some()
+            || self.l2_single_copy
+            || self.l2_restore_fixed_ms.is_some()
+            || self.l2_restore_ms_per_100k_tokens.is_some()
+            || self.l1_affinity_bonus_ms.is_some()
+            || self.prefill_time_model.is_some()
+            || self.prefill_time_base_ms.is_some()
+            || self.prefill_time_a_us.is_some()
+            || self.prefill_time_b_attn.is_some()
+            || self.prefill_time_c_kv.is_some()
             || self.placement_trace.is_some()
             || self.prefill_poll_ms.is_some()
     }
@@ -1362,6 +1444,24 @@ impl Cli {
                     "--copy-price-min must not be above --copy-price-max"
                 ));
             }
+            let mut prefill_time_model = match self.prefill_time_model.as_deref() {
+                Some("v41-gb300") => {
+                    crate::scheduler::placement_cost::PrefillTimeModel::v41_gb300()
+                }
+                _ => crate::scheduler::placement_cost::PrefillTimeModel::default(),
+            };
+            if let Some(ms) = self.prefill_time_base_ms {
+                prefill_time_model.t_base_s = ms / 1000.0;
+            }
+            if let Some(us) = self.prefill_time_a_us {
+                prefill_time_model.a_uncached_s = us / 1_000_000.0;
+            }
+            if let Some(b) = self.prefill_time_b_attn {
+                prefill_time_model.b_attn_s_per_pair = b;
+            }
+            if let Some(c) = self.prefill_time_c_kv {
+                prefill_time_model.c_kv_s_per_token = c;
+            }
             let params = crate::scheduler::placement_cost::PlacementCostParams {
                 // auto: the default R is the fallback.
                 prefill_rate_tokens_per_s: match self.prefill_rate_tokens_per_s {
@@ -1401,6 +1501,17 @@ impl Cli {
                     .max_state_age_ms
                     .map_or(defaults.max_state_age_s, |ms| ms / 1000.0),
                 move_margin: self.move_margin.unwrap_or(defaults.move_margin),
+                l2_single_copy: self.l2_single_copy,
+                l2_restore_fixed_ms: self
+                    .l2_restore_fixed_ms
+                    .unwrap_or(defaults.l2_restore_fixed_ms),
+                l2_restore_ms_per_100k_tokens: self
+                    .l2_restore_ms_per_100k_tokens
+                    .unwrap_or(defaults.l2_restore_ms_per_100k_tokens),
+                l1_affinity_bonus_ms: self
+                    .l1_affinity_bonus_ms
+                    .unwrap_or(defaults.l1_affinity_bonus_ms),
+                prefill_time_model,
                 ..defaults
             };
             if !(params.prefill_rate_tokens_per_s.is_finite()
@@ -1418,6 +1529,28 @@ impl Cli {
                 ),
                 ("--copy-price", params.copy_price),
                 ("--move-margin", params.move_margin),
+                ("--l2-restore-fixed-ms", params.l2_restore_fixed_ms),
+                (
+                    "--l2-restore-ms-per-100k-tokens",
+                    params.l2_restore_ms_per_100k_tokens,
+                ),
+                ("--l1-affinity-bonus-ms", params.l1_affinity_bonus_ms),
+                (
+                    "--prefill-time-base-ms",
+                    params.prefill_time_model.t_base_s,
+                ),
+                (
+                    "--prefill-time-a-us",
+                    params.prefill_time_model.a_uncached_s,
+                ),
+                (
+                    "--prefill-time-b-attn",
+                    params.prefill_time_model.b_attn_s_per_pair,
+                ),
+                (
+                    "--prefill-time-c-kv",
+                    params.prefill_time_model.c_kv_s_per_token,
+                ),
             ] {
                 if !(value.is_finite() && value >= 0.0) {
                     return Err(anyhow!("{name} must be finite and at least 0"));
@@ -1502,13 +1635,29 @@ impl Cli {
                     .symmetric_pd_unknown_expire_secs
                     .unwrap_or_else(crate::config::types::default_symmetric_pd_unknown_expire_secs),
                 global_queue: (self.global_queue == Some(true)).then(|| {
+                    let gq_defaults = crate::config::GlobalQueueConfig::default();
+                    let policy = self
+                        .global_queue_policy
+                        .as_deref()
+                        .and_then(crate::global_queue::GlobalQueuePolicy::parse)
+                        .unwrap_or(gq_defaults.policy);
                     crate::config::GlobalQueueConfig {
+                        max_wait_ms: self
+                            .global_queue_max_wait_ms
+                            .unwrap_or(gq_defaults.max_wait_ms),
                         room: if self.global_queue_room.as_deref() == Some("forecast") {
                             crate::global_queue::GlobalQueueRoom::Forecast
                         } else {
                             crate::global_queue::GlobalQueueRoom::Tokens
                         },
-                        ..Default::default()
+                        policy,
+                        hold_all: self.global_queue_hold_all,
+                        max_inflight_tokens: self.global_queue_max_inflight_tokens,
+                        max_inflight_prefill_ms: self.global_queue_max_inflight_prefill_ms,
+                        aging_tau_ms: self
+                            .global_queue_aging_tau_ms
+                            .unwrap_or(gq_defaults.aging_tau_ms),
+                        work_stealing: self.global_queue_work_stealing,
                     }
                 }),
                 trace_session_moves: self.symmetric_pd_trace_session_moves,
@@ -1802,10 +1951,18 @@ impl Cli {
             || self.symmetric_pd_external_role_control
             || self.symmetric_pd_kv_session_retention
             || self.symmetric_pd_kv_session_key_file.is_some()
+            || self.kv_block_refcount
             || self.symmetric_pd_role_drain_timeout_secs.is_some()
             || self.symmetric_pd_unknown_expire_secs.is_some()
             || self.global_queue == Some(true)
             || self.global_queue_room.is_some()
+            || self.global_queue_policy.is_some()
+            || self.global_queue_hold_all
+            || self.global_queue_max_inflight_tokens.is_some()
+            || self.global_queue_max_inflight_prefill_ms.is_some()
+            || self.global_queue_aging_tau_ms.is_some()
+            || self.global_queue_work_stealing
+            || self.global_queue_max_wait_ms.is_some()
             || self.symmetric_pd_trace_session_moves
             || self.symmetric_pd_pull_from_any_holder;
         if tuned && !selected {
@@ -1887,6 +2044,28 @@ impl Cli {
                 ),
                 (self.global_queue == Some(true), "--global-queue"),
                 (self.global_queue_room.is_some(), "--global-queue-room"),
+                (self.global_queue_policy.is_some(), "--global-queue-policy"),
+                (self.global_queue_hold_all, "--global-queue-hold-all"),
+                (
+                    self.global_queue_max_inflight_tokens.is_some(),
+                    "--global-queue-max-inflight-tokens",
+                ),
+                (
+                    self.global_queue_max_inflight_prefill_ms.is_some(),
+                    "--global-queue-max-inflight-prefill-ms",
+                ),
+                (
+                    self.global_queue_aging_tau_ms.is_some(),
+                    "--global-queue-aging-tau-ms",
+                ),
+                (
+                    self.global_queue_work_stealing,
+                    "--global-queue-work-stealing",
+                ),
+                (
+                    self.global_queue_max_wait_ms.is_some(),
+                    "--global-queue-max-wait-ms",
+                ),
                 (
                     self.symmetric_pd_trace_session_moves,
                     "--symmetric-pd-trace-session-moves",
@@ -2079,6 +2258,12 @@ impl Cli {
             external_role_control: self.symmetric_pd_external_role_control,
             kv_session_retention: self.symmetric_pd_kv_session_retention,
             kv_session_key_file: self.symmetric_pd_kv_session_key_file.clone(),
+            kv_block_refcount_scope: self.kv_block_refcount.then(|| {
+                self.kv_block_refcount_scope
+                    .as_deref()
+                    .and_then(crate::backend::block_refcount::RefcountScope::parse)
+                    .unwrap_or_default()
+            }),
             role_drain_timeout: self
                 .symmetric_pd_role_drain_timeout_secs
                 .or(self
@@ -2125,6 +2310,56 @@ impl Cli {
             return Err(anyhow!(
                 "--global-queue-room requires --global-queue (the room rule of its queue)"
             ));
+        }
+        for (set, flag) in [
+            (self.global_queue_policy.is_some(), "--global-queue-policy"),
+            (self.global_queue_hold_all, "--global-queue-hold-all"),
+            (
+                self.global_queue_max_inflight_tokens.is_some(),
+                "--global-queue-max-inflight-tokens",
+            ),
+            (
+                self.global_queue_max_inflight_prefill_ms.is_some(),
+                "--global-queue-max-inflight-prefill-ms",
+            ),
+            (
+                self.global_queue_aging_tau_ms.is_some(),
+                "--global-queue-aging-tau-ms",
+            ),
+            (
+                self.global_queue_work_stealing,
+                "--global-queue-work-stealing",
+            ),
+            (
+                self.global_queue_max_wait_ms.is_some(),
+                "--global-queue-max-wait-ms",
+            ),
+        ] {
+            if set && self.global_queue != Some(true) {
+                return Err(anyhow!("{flag} requires --global-queue"));
+            }
+        }
+        for (val, flag) in [
+            (
+                self.global_queue_max_inflight_tokens,
+                "--global-queue-max-inflight-tokens",
+            ),
+            (
+                self.global_queue_max_inflight_prefill_ms,
+                "--global-queue-max-inflight-prefill-ms",
+            ),
+            (
+                self.global_queue_aging_tau_ms,
+                "--global-queue-aging-tau-ms",
+            ),
+            (
+                self.global_queue_max_wait_ms,
+                "--global-queue-max-wait-ms",
+            ),
+        ] {
+            if val == Some(0) {
+                return Err(anyhow!("{flag} must be greater than 0"));
+            }
         }
         let cache_first_knobs = self.symmetric_pd_cache_threshold.is_some()
             || self.symmetric_pd_balance_abs_reqs.is_some()
@@ -5107,6 +5342,7 @@ mod tests {
                 Some(crate::config::GlobalQueueConfig {
                     max_wait_ms: 300_000,
                     room: crate::global_queue::GlobalQueueRoom::Tokens,
+                    ..Default::default()
                 })
             );
             assert!(cost.trace_session_moves);
@@ -5134,6 +5370,7 @@ mod tests {
             Some(crate::config::GlobalQueueConfig {
                 max_wait_ms: 300_000,
                 room: crate::global_queue::GlobalQueueRoom::Tokens,
+                ..Default::default()
             })
         );
         assert!(on.trace_session_moves);
@@ -5328,5 +5565,76 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("local-prefix-fallback"), "{err}");
+    }
+
+    #[test]
+    fn router_v2_flags_parse_and_validate() {
+        let cfg = cost_function_config(
+            &[],
+            &[
+                "--l2-single-copy",
+                "--l2-restore-fixed-ms",
+                "6.0",
+                "--l2-restore-ms-per-100k-tokens",
+                "2.0",
+                "--l1-affinity-bonus-ms",
+                "4.0",
+                "--prefill-time-model",
+                "v41-gb300",
+                "--global-queue",
+                "--global-queue-policy",
+                "sptf-aging",
+                "--global-queue-hold-all",
+                "--global-queue-max-inflight-tokens",
+                "48000",
+                "--global-queue-max-inflight-prefill-ms",
+                "500",
+                "--global-queue-aging-tau-ms",
+                "2500",
+                "--global-queue-work-stealing",
+                "--global-queue-max-wait-ms",
+                "60000",
+                "--kv-block-refcount",
+                "--kv-block-refcount-scope",
+                "shared-pool",
+            ],
+        )
+        .unwrap();
+        let spd = cfg.model.symmetric_pd.unwrap();
+        assert_eq!(
+            spd.kv_block_refcount_scope,
+            Some(crate::backend::block_refcount::RefcountScope::SharedPool)
+        );
+        let cost = spd.cost_function.unwrap();
+        assert!(cost.cost_params.l2_single_copy);
+        assert_eq!(cost.cost_params.l2_restore_fixed_ms, 6.0);
+        assert_eq!(cost.cost_params.l1_affinity_bonus_ms, 4.0);
+        assert_eq!(
+            cost.cost_params.prefill_time_model,
+            crate::scheduler::placement_cost::PrefillTimeModel::v41_gb300()
+        );
+        let gq = cost.global_queue.unwrap();
+        assert_eq!(gq.policy, crate::global_queue::GlobalQueuePolicy::SptfAging);
+        assert!(gq.hold_all);
+        assert_eq!(gq.max_inflight_tokens, Some(48_000));
+        assert_eq!(gq.max_inflight_prefill_ms, Some(500));
+        assert_eq!(gq.aging_tau_ms, 2_500);
+        assert!(gq.work_stealing);
+        assert_eq!(gq.max_wait_ms, 60_000);
+
+        // Global-queue tuning flags fail fast without --global-queue.
+        let err = cost_function_config(&[], &["--global-queue-policy", "sptf-aging"])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("requires --global-queue"), "{err}");
+
+        // Zero quotas fail fast.
+        let err = cost_function_config(
+            &[],
+            &["--global-queue", "--global-queue-max-inflight-prefill-ms", "0"],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("must be greater than 0"), "{err}");
     }
 }

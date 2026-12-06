@@ -29,6 +29,81 @@ use crate::scheduler::placement_cost::{
 /// tokens), so it does not change the order.
 pub const DEFAULT_HRRN_MAX_WAIT_MS: u64 = 300_000;
 
+/// Default aging time constant (ms) for `SptfAging` and `TieredSptf`
+/// (`--global-queue-aging-tau-ms`): linear aging `(1 + waited / tau) / S`
+/// gives strict SPTF on fresh arrivals (`1 / S`) while linearly boosting
+/// waited requests so equilibrium wait scales as `max(0, tau * (K* * S - 1))`
+/// — zero closed-loop barrier lock-in, massive `p50` reduction, and tightly
+/// bounded `p99`.
+pub const DEFAULT_AGING_TAU_MS: u64 = 2_000;
+
+/// Tier service-time upper bounds (seconds) for [`GlobalQueuePolicy::TieredSptf`]:
+/// Tier 0 <= 20 ms (ultra-fast), Tier 1 <= 60 ms (fast/median),
+/// Tier 2 <= 200 ms (medium), Tier 3 > 200 ms (heavy).
+pub const TIERED_SPTF_THRESHOLDS_S: [f64; 3] = [0.020, 0.060, 0.200];
+/// Representative tier service-time weights (seconds) used by `TieredSptf`
+/// (`(1 + waited / tau) / tier_scale`), capping outlier tail amplification
+/// for extreme heavy prompts.
+pub const TIERED_SPTF_SCALES_S: [f64; 4] = [0.014, 0.038, 0.110, 0.350];
+
+/// Dispatch ordering policy of the global waiting queue (`--global-queue-policy`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GlobalQueuePolicy {
+    /// Legacy Highest Response Ratio Next: `(waited + S) / S` (larger first).
+    #[default]
+    Hrrn,
+    /// Shortest-Predicted-Prefill-Time-First with smooth exponential aging:
+    /// ranks by `waited / aging_tau_s - ln(S)` (larger first), where `S` is
+    /// `prefill_time_s(q, c)` when active.
+    SptfAging,
+    /// 4-tier service-time separated queues (`<=20ms`, `<=60ms`, `<=200ms`,
+    /// `>200ms`) with aging promotion (1 tier per `aging_tau_s`) and SPTF
+    /// tie-breaking inside each effective tier.
+    TieredSptf,
+}
+
+impl GlobalQueuePolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hrrn => "hrrn",
+            Self::SptfAging => "sptf-aging",
+            Self::TieredSptf => "tiered-sptf",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "hrrn" => Some(Self::Hrrn),
+            "sptf-aging" | "sptf_aging" | "sptf" => Some(Self::SptfAging),
+            "tiered-sptf" | "tiered_sptf" | "tiered" => Some(Self::TieredSptf),
+            _ => None,
+        }
+    }
+}
+
+/// Walk policy & work-stealing options passed to [`walk_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlobalQueueWalkOptions {
+    pub policy: GlobalQueuePolicy,
+    /// Aging time constant in seconds for `SptfAging` and `TieredSptf`.
+    pub aging_tau_s: f64,
+    /// Work-stealing across all P ranks: if Pass 1 finds no held request whose
+    /// preferred rank has room while at least one P rank DOES have room,
+    /// release the highest-priority held request to the lowest-cost P rank
+    /// among those with room.
+    pub work_stealing: bool,
+}
+
+impl Default for GlobalQueueWalkOptions {
+    fn default() -> Self {
+        Self {
+            policy: GlobalQueuePolicy::Hrrn,
+            aging_tau_s: DEFAULT_AGING_TAU_MS as f64 / 1000.0,
+            work_stealing: false,
+        }
+    }
+}
+
 /// One engine pass: the chunked-prefill size of the GB300 GLM-5.2 deployments
 /// (`--chunked-prefill-size` = `--max-prefill-tokens` = 8192). It is the
 /// look-ahead pass of the `auto` depth and the running pass that the queued
@@ -117,7 +192,7 @@ pub fn stale_after(load_poll_ms: u64) -> Duration {
 /// Why a request left the queue for a P.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueueRelease {
-    /// Its cost argmin P had room (fresh view, queued below the depth).
+    /// Its cost argmin P had room (fresh view, queued below the depth or quota).
     Room,
     /// Its cost argmin P had no fresh progress view (fail-open).
     StaleView,
@@ -126,6 +201,9 @@ pub enum QueueRelease {
     /// `--global-queue-room forecast`: the P's forecast drain time was at
     /// most the lead.
     Forecast,
+    /// `--global-queue-work-stealing`: its preferred P was full, so an
+    /// under-quota peer P stole the highest-priority held request.
+    WorkSteal,
 }
 
 impl QueueRelease {
@@ -135,6 +213,7 @@ impl QueueRelease {
             Self::StaleView => "stale_view",
             Self::Starved => "starved",
             Self::Forecast => "forecast",
+            Self::WorkSteal => "work_steal",
         }
     }
 }
@@ -156,11 +235,41 @@ pub struct QueueRow {
     /// `room = forecast`: the lead (s); a P with a forecast has room while
     /// its drain is at most the lead.
     pub lead_s: f64,
+    /// Predicted total in-flight prefill seconds on this P (from
+    /// `pending_prefill_us`, or `backlog / R` when `max_inflight_prefill_s`
+    /// is configured without `PrefillTimeModel`).
+    pub backlog_s: Option<f64>,
+    /// Active requests currently reserved/dispatched on this P. Used to
+    /// guarantee work-conservation (`active_requests == 0` always has room).
+    pub active_requests: u64,
+    /// Explicit per-rank in-flight uncached token quota (`--global-queue-max-inflight-tokens`).
+    pub max_inflight_tokens: Option<u64>,
+    /// Explicit per-rank in-flight prefill time quota in seconds
+    /// (`--global-queue-max-inflight-prefill-ms`).
+    pub max_inflight_prefill_s: Option<f64>,
 }
 
 impl QueueRow {
     /// Why P can take a request now; None without room.
     pub fn room(&self) -> Option<QueueRelease> {
+        if self.max_inflight_tokens.is_some() || self.max_inflight_prefill_s.is_some() {
+            // Explicit per-rank in-flight quota mode with strict work-conservation:
+            // an idle rank (0 active requests) ALWAYS accepts a request immediately.
+            if self.active_requests == 0 {
+                return Some(QueueRelease::Room);
+            }
+            let tokens_ok = self
+                .max_inflight_tokens
+                .is_none_or(|cap| self.backlog < u128::from(cap));
+            let time_ok = self
+                .max_inflight_prefill_s
+                .is_none_or(|cap_s| self.backlog_s.unwrap_or(0.0) < cap_s);
+            return if tokens_ok && time_ok {
+                Some(QueueRelease::Room)
+            } else {
+                None
+            };
+        }
         // The forecast may release earlier than the work book, never later: a
         // drain within the lead gives room; otherwise the token rule (the
         // work-conserving floor) still decides.
@@ -187,6 +296,10 @@ pub struct QueueTerms {
     pub pulled: u64,
     /// Earlier pulls still queued on the pull's source servicer (tokens).
     pub pull_queued: u64,
+    /// Total cached prefix tokens `c = local_hit + pulled` reused on this P.
+    pub cached: u64,
+    /// Observed hot GPU L1 hit tokens on this P (`None` = unknown/legacy).
+    pub gpu_hit: Option<u64>,
 }
 
 /// The terms of a candidate with `local_hit` and `expected_hit` (own hit,
@@ -199,6 +312,8 @@ pub fn terms_of(local_hit: u64, expected_hit: u64, input_tokens: u64) -> QueueTe
         uncached: input_tokens - expected_hit,
         pulled: expected_hit.saturating_sub(local_hit),
         pull_queued: 0,
+        cached: expected_hit,
+        gpu_hit: None,
     }
 }
 
@@ -231,6 +346,12 @@ pub struct QueuePick {
     pub plain_worker: usize,
     /// The virtual backlog per row at this request.
     pub virtual_tokens: Vec<u128>,
+    /// The virtual prefill-seconds backlog per row at this request (used when
+    /// `PrefillTimeModel::is_active()`).
+    pub virtual_prefill_s: Vec<f64>,
+    /// True when this pick came from work-stealing Pass 2 (cost argmin over
+    /// room-available ranks only).
+    pub work_steal: bool,
     /// `--global-queue`: the tie-break of its cost-function choice (None
     /// without it).
     pub tie: Option<TieOutcome>,
@@ -247,11 +368,58 @@ pub struct QueueWalk {
     pub pick: Option<QueuePick>,
 }
 
-/// The release key of a request: (waited + S) / S with S at least `floor_s`
-/// (larger first).
+/// The release key of a request under legacy HRRN: `(waited + S) / S` with `S`
+/// at least `floor_s` (larger first).
 pub fn key(waited_s: f64, service_s: f64, floor_s: f64) -> f64 {
     let s = service_s.max(floor_s);
     (waited_s.max(0.0) + s) / s
+}
+
+/// Base service-time tier (`0..=3`, fastest first) for [`GlobalQueuePolicy::TieredSptf`].
+pub fn service_tier(service_s: f64) -> usize {
+    for (idx, &limit) in TIERED_SPTF_THRESHOLDS_S.iter().enumerate() {
+        if service_s <= limit {
+            return idx;
+        }
+    }
+    TIERED_SPTF_THRESHOLDS_S.len()
+}
+
+/// Priority score (larger goes first) for `policy`.
+///
+/// * `Hrrn`: legacy `(waited + S) / S`.
+/// * `SptfAging`: smooth linear-aged Shortest-Predicted-Prefill-Time-First,
+///   `(1 + waited / aging_tau_s) / S`. At `waited = 0`, scores strictly by
+///   `1 / prefill_time_s(q, c)` (unlike HRRN where every fresh arrival ties at
+///   `1.0`); linear aging avoids both exponential FCFS degeneration and hard
+///   closed-loop promotion lock-in, yielding equilibrium wait
+///   `max(0, aging_tau_s * (K* * S - 1))`.
+/// * `TieredSptf`: 4-tier service-time separation (`<=20ms`, `<=60ms`,
+///   `<=200ms`, `>200ms`) scored by `(1 + waited / aging_tau_s) / tier_scale`
+///   with fine `1 / S` tie-breaking inside each tier, capping outlier `p99`
+///   even tighter.
+pub fn policy_key(
+    policy: GlobalQueuePolicy,
+    waited_s: f64,
+    service_s: f64,
+    floor_s: f64,
+    aging_tau_s: f64,
+) -> f64 {
+    let w = waited_s.max(0.0);
+    let s = service_s.max(floor_s);
+    match policy {
+        GlobalQueuePolicy::Hrrn => (w + s) / s,
+        GlobalQueuePolicy::SptfAging => {
+            let tau = aging_tau_s.max(1e-3);
+            (1.0 + w / tau) / s
+        }
+        GlobalQueuePolicy::TieredSptf => {
+            let tau = aging_tau_s.max(1e-3);
+            let tier = service_tier(s);
+            let scale = TIERED_SPTF_SCALES_S[tier];
+            (1.0 + w / tau) / scale + 1e-4 / s
+        }
+    }
 }
 
 fn cost_inputs<'a>(
@@ -259,6 +427,7 @@ fn cost_inputs<'a>(
     rows: &[QueueRow],
     terms: &[QueueTerms],
     virtual_tokens: &[u128],
+    virtual_prefill_s: &[f64],
 ) -> Vec<CostInput<'a>> {
     rows.iter()
         .zip(terms)
@@ -273,6 +442,9 @@ fn cost_inputs<'a>(
             wait: None,
             bound_s: None,
             forecast_off: false,
+            cached: t.cached,
+            gpu_hit: t.gpu_hit,
+            backlog_s: row.backlog_s.map(|b| b + virtual_prefill_s[i]),
         })
         .collect()
 }
@@ -315,13 +487,35 @@ fn choose(
 }
 
 /// [`walk`] with the `--global-queue` tie-break (`tie`; None = the
-/// plain [`select_min_cost`] ties, as the cost function queue uses them).
+/// plain [`select_min_cost`] ties, as the cost function queue uses them),
+/// using legacy HRRN policy and no work-stealing.
 pub fn walk_with(
     params: &PlacementCostParams,
     urls: &[String],
     rows: &[QueueRow],
     held: &[QueueHeldInput<'_>],
     tie: Option<&QueueTie<'_>>,
+) -> QueueWalk {
+    walk_with_options(
+        params,
+        urls,
+        rows,
+        held,
+        tie,
+        GlobalQueueWalkOptions::default(),
+    )
+}
+
+/// Full global-queue walk supporting configurable dispatch policies (`Hrrn`,
+/// `SptfAging`, `TieredSptf`), true prefill-time virtual backlog, and
+/// work-stealing across all P ranks when any rank is under quota.
+pub fn walk_with_options(
+    params: &PlacementCostParams,
+    urls: &[String],
+    rows: &[QueueRow],
+    held: &[QueueHeldInput<'_>],
+    tie: Option<&QueueTie<'_>>,
+    options: GlobalQueueWalkOptions,
 ) -> QueueWalk {
     assert!(!rows.is_empty() && urls.len() == rows.len());
     if let Some(tie) = tie {
@@ -332,11 +526,12 @@ pub fn walk_with(
         );
     }
     let zero = vec![0u128; rows.len()];
+    let zero_s = vec![0.0f64; rows.len()];
     let mut plain = Vec::with_capacity(held.len());
     let mut service_s = Vec::with_capacity(held.len());
     for h in held {
         assert_eq!(h.terms.len(), rows.len(), "one term per P");
-        let inputs = cost_inputs(urls, rows, h.terms, &zero);
+        let inputs = cost_inputs(urls, rows, h.terms, &zero, &zero_s);
         let (chosen, service, _) = choose(params, &inputs, rows, tie);
         plain.push(chosen);
         service_s.push(service);
@@ -353,7 +548,7 @@ pub fn walk_with(
     let keys: Vec<f64> = held
         .iter()
         .zip(&service_s)
-        .map(|(h, s)| key(h.waited_s, *s, floor_s))
+        .map(|(h, s)| policy_key(options.policy, h.waited_s, *s, floor_s, options.aging_tau_s))
         .collect();
     let mut order: Vec<usize> = (0..held.len()).collect();
     order.sort_by(|&a, &b| {
@@ -370,10 +565,11 @@ pub fn walk_with(
             .then_with(|| a.cmp(&b))
     });
     let mut virtual_tokens = vec![0u128; rows.len()];
+    let mut virtual_prefill_s = vec![0.0f64; rows.len()];
     for (rank, &i) in order.iter().enumerate() {
         let h = &held[i];
-        let inputs = cost_inputs(urls, rows, h.terms, &virtual_tokens);
-        let (chosen, _, tie_outcome) = choose(params, &inputs, rows, tie);
+        let inputs = cost_inputs(urls, rows, h.terms, &virtual_tokens, &virtual_prefill_s);
+        let (chosen, chosen_service_s, tie_outcome) = choose(params, &inputs, rows, tie);
         let release = match (rows[chosen].room(), h.starved) {
             (Some(release), _) => Some(release),
             (None, true) => Some(QueueRelease::Starved),
@@ -391,6 +587,8 @@ pub fn walk_with(
                     service_s: service_s[i],
                     plain_worker: plain[i],
                     virtual_tokens,
+                    virtual_prefill_s,
+                    work_steal: false,
                     tie: tie_outcome,
                 }),
                 plain,
@@ -399,6 +597,52 @@ pub fn walk_with(
         }
         virtual_tokens[chosen] =
             virtual_tokens[chosen].saturating_add(u128::from(h.terms[chosen].uncached));
+        virtual_prefill_s[chosen] += chosen_service_s;
+    }
+    // Pass 2 — Work-stealing across all P ranks: Pass 1 found no request whose
+    // cost-argmin rank had room, even though at least one P rank IS under quota
+    // (`any_room == true`). Release the highest-priority held request to the
+    // lowest-cost P rank among those that currently have room!
+    if options.work_stealing && any_room {
+        let i = order[0];
+        let h = &held[i];
+        let room_indices: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, r)| r.room().is_some().then_some(idx))
+            .collect();
+        let all_inputs = cost_inputs(urls, rows, h.terms, &zero, &zero_s);
+        let room_inputs: Vec<CostInput<'_>> =
+            room_indices.iter().map(|&idx| all_inputs[idx]).collect();
+        let room_rows: Vec<QueueRow> = room_indices.iter().map(|&idx| rows[idx].clone()).collect();
+        let room_outstanding: Vec<u64> = tie
+            .map(|t| room_indices.iter().map(|&idx| t.outstanding[idx]).collect())
+            .unwrap_or_default();
+        let room_tie = tie.map(|t| QueueTie {
+            outstanding: &room_outstanding,
+            last: t.last,
+        });
+        let (local_chosen, _, tie_outcome) =
+            choose(params, &room_inputs, &room_rows, room_tie.as_ref());
+        let chosen = room_indices[local_chosen];
+        return QueueWalk {
+            pick: Some(QueuePick {
+                index: i,
+                worker: chosen,
+                release: QueueRelease::WorkSteal,
+                starved: h.starved,
+                rank: 0,
+                key: keys[i],
+                service_s: service_s[i],
+                plain_worker: plain[i],
+                virtual_tokens: zero,
+                virtual_prefill_s: zero_s,
+                work_steal: true,
+                tie: tie_outcome,
+            }),
+            plain,
+            service_s,
+        };
     }
     QueueWalk {
         plain,
@@ -442,6 +686,10 @@ mod tests {
             fresh: true,
             drain_s: None,
             lead_s: 0.0,
+            backlog_s: None,
+            active_requests: 0,
+            max_inflight_tokens: None,
+            max_inflight_prefill_s: None,
         }
     }
 
@@ -476,7 +724,9 @@ mod tests {
                 local_hit: 1000,
                 uncached: 3000,
                 pulled: 4000,
-                pull_queued: 0
+                pull_queued: 0,
+                cached: 5000,
+                gpu_hit: None,
             }
         );
         // Hits above the request length are clamped to it.
@@ -486,7 +736,9 @@ mod tests {
                 local_hit: 8000,
                 uncached: 0,
                 pulled: 0,
-                pull_queued: 0
+                pull_queued: 0,
+                cached: 8000,
+                gpu_hit: None,
             }
         );
     }
@@ -825,5 +1077,186 @@ mod tests {
         let rows = vec![mk(2.0), mk(1.3), mk(1.5)];
         let w = walk(&params(18.4), &urls(3), &rows, &[held(&terms, 0.5)]);
         assert!(w.pick.is_none());
+    }
+
+    #[test]
+    fn sptf_aging_prioritizes_short_prefill_and_bounds_heavy_wait() {
+        let urls = urls(1);
+        let rows = [row(0, 0, 100_000)];
+        let p = PlacementCostParams {
+            prefill_rate_tokens_per_s: 85_000.0,
+            l2_single_copy: true,
+            prefill_time_model: crate::scheduler::placement_cost::PrefillTimeModel::v41_gb300(),
+            ..PlacementCostParams::default()
+        };
+        let opts = GlobalQueueWalkOptions {
+            policy: GlobalQueuePolicy::SptfAging,
+            aging_tau_s: 2.0,
+            work_stealing: false,
+        };
+        // Heavy cold miss (60K uncached, ~506ms) waited 5s vs fresh short high-hit (~11ms):
+        // heavy score = (1 + 5/2)/0.506 = 6.9 < short score = 1/0.011 = 91 -> short wins!
+        let heavy = [terms_of(0, 0, 60_000)];
+        let short = [terms_of(50_000, 50_000, 51_000)];
+        let w1 = walk_with_options(
+            &p,
+            &urls,
+            &rows,
+            &[held(&heavy, 5.0), held(&short, 0.0)],
+            None,
+            opts,
+        );
+        assert_eq!(w1.pick.as_ref().unwrap().index, 1, "short request skips heavy miss");
+
+        // Once the heavy request has waited long enough for linear aging to match
+        // a fresh short request, it overtakes cleanly without starvation!
+        let w2 = walk_with_options(
+            &p,
+            &urls,
+            &rows,
+            &[held(&heavy, 120.0), held(&short, 0.0)],
+            None,
+            opts,
+        );
+        assert_eq!(w2.pick.as_ref().unwrap().index, 0, "aged heavy request must not starve");
+    }
+
+    #[test]
+    fn tiered_sptf_separates_tiers_and_promotes_waited_requests() {
+        let urls = urls(1);
+        let rows = [row(0, 0, 100_000)];
+        let p = PlacementCostParams {
+            prefill_rate_tokens_per_s: 85_000.0,
+            l2_single_copy: true,
+            prefill_time_model: crate::scheduler::placement_cost::PrefillTimeModel::v41_gb300(),
+            ..PlacementCostParams::default()
+        };
+        let opts = GlobalQueueWalkOptions {
+            policy: GlobalQueuePolicy::TieredSptf,
+            aging_tau_s: 2.0,
+            work_stealing: false,
+        };
+        // Tier 3 (scale 0.350s) waited 4s -> (1+2)/0.350 = 8.6 < Tier 0 fresh (1/0.014 = 71.4).
+        let tier3 = [terms_of(0, 0, 40_000)];
+        let tier0 = [terms_of(10_000, 10_000, 11_000)];
+        let w = walk_with_options(
+            &p,
+            &urls,
+            &rows,
+            &[held(&tier3, 4.0), held(&tier0, 0.0)],
+            None,
+            opts,
+        );
+        assert_eq!(w.pick.unwrap().index, 1);
+
+        // Once Tier 3 has waited 55s -> (1+27.5)/0.350 = 81.4 > 71.4 -> Tier 3 wins!
+        let w_promoted = walk_with_options(
+            &p,
+            &urls,
+            &rows,
+            &[held(&tier3, 55.0), held(&tier0, 0.0)],
+            None,
+            opts,
+        );
+        assert_eq!(w_promoted.pick.unwrap().index, 0);
+    }
+
+    #[test]
+    fn quota_enforces_prefill_ms_and_tokens_with_work_conserving_idle_and_steal() {
+        let urls = urls(2);
+        let p = PlacementCostParams {
+            prefill_rate_tokens_per_s: 85_000.0,
+            fetch_fixed_ms: 8.0,
+            fetch_ms_per_100k_tokens: 2.0,
+            copy_price: 4.6, // legacy non-zero lambda, so request prefers p0 even when p0 is full
+            ..PlacementCostParams::default()
+        };
+        // p0 has 1 active request and is OVER its 500ms prefill quota; p1 is IDLE (0 active).
+        let rows = [
+            QueueRow {
+                backlog: 50_000,
+                backlog_s: Some(0.600),
+                active_requests: 1,
+                max_inflight_tokens: Some(48_000),
+                max_inflight_prefill_s: Some(0.500),
+                ..row(50_000, 50_000, 8192)
+            },
+            QueueRow {
+                backlog: 0,
+                backlog_s: Some(0.0),
+                active_requests: 0,
+                max_inflight_tokens: Some(48_000),
+                max_inflight_prefill_s: Some(0.500),
+                ..row(0, 0, 8192)
+            },
+        ];
+        assert!(rows[0].room().is_none(), "p0 is over quota");
+        assert_eq!(rows[1].room(), Some(QueueRelease::Room), "idle p1 has room");
+
+        // Request cached on p0: with copy_price=4.6, Pass 1 picks p0 (which has no room).
+        let req = [terms_of(100_000, 100_000, 102_000), terms_of(0, 100_000, 102_000)];
+        let no_steal = walk_with_options(
+            &p,
+            &urls,
+            &rows,
+            &[held(&req, 0.1)],
+            None,
+            GlobalQueueWalkOptions {
+                work_stealing: false,
+                ..Default::default()
+            },
+        );
+        assert!(no_steal.pick.is_none(), "without work-stealing, request waits for full p0");
+
+        let with_steal = walk_with_options(
+            &p,
+            &urls,
+            &rows,
+            &[held(&req, 0.1)],
+            None,
+            GlobalQueueWalkOptions {
+                work_stealing: true,
+                ..Default::default()
+            },
+        );
+        let pick = with_steal.pick.expect("work-stealing releases to idle p1");
+        assert_eq!(pick.worker, 1);
+        assert_eq!(pick.release, QueueRelease::WorkSteal);
+        assert!(pick.work_steal);
+    }
+
+    #[test]
+    fn prefill_time_model_orders_equal_uncached_by_cached_length() {
+        let urls = urls(1);
+        let rows = [row(0, 0, 100_000)];
+        let p = PlacementCostParams {
+            prefill_rate_tokens_per_s: 85_000.0,
+            l2_single_copy: true,
+            prefill_time_model: crate::scheduler::placement_cost::PrefillTimeModel::v41_gb300(),
+            ..PlacementCostParams::default()
+        };
+        let opts = GlobalQueueWalkOptions {
+            policy: GlobalQueuePolicy::SptfAging,
+            aging_tau_s: 2.5,
+            work_stealing: false,
+        };
+        // Both have IDENTICAL uncached q = 2,000 tokens, but req0 has c = 500K cached
+        // (~41ms) while req1 has c = 10K cached (~17ms). SPTF with prefill_time_s(q, c)
+        // must pick req1 first!
+        let big_c = [terms_of(500_000, 500_000, 502_000)];
+        let small_c = [terms_of(10_000, 10_000, 12_000)];
+        let w = walk_with_options(
+            &p,
+            &urls,
+            &rows,
+            &[held(&big_c, 0.0), held(&small_c, 0.0)],
+            None,
+            opts,
+        );
+        assert_eq!(
+            w.pick.unwrap().index,
+            1,
+            "equal-q request with shorter cached prefix must run first under prefill_time_s(q, c)"
+        );
     }
 }

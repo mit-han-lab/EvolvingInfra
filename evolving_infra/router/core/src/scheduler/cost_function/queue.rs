@@ -209,6 +209,7 @@ struct Counters {
     released_forecast: u64,
     released_stale_view: u64,
     released_starved: u64,
+    released_work_steal: u64,
     late_bound: u64,
     /// Releases to a P without queued work (a T_react sample at the first
     /// sighting).
@@ -249,6 +250,7 @@ impl Counters {
             "released_forecast": self.released_forecast,
             "released_stale_view": self.released_stale_view,
             "released_starved": self.released_starved,
+            "released_work_steal": self.released_work_steal,
             "late_bound": self.late_bound,
             "lead_sample_releases": self.lead_sample_releases,
             "dropped_client_gone": self.dropped_client_gone,
@@ -457,8 +459,9 @@ impl CostFunction {
         } else {
             self.candidates(ix, answer.as_ref(), tokens, pool)
         };
-        let (bound, h1, h2, chunk, chunk_source, owner) =
+        let (raw_bound, h1, h2, chunk, chunk_source, owner) =
             classify(&candidates, &self.slot_chunks(pool), tokens);
+        let bound = if queue.cfg.hold_all { false } else { raw_bound };
         queue.state.lock().counters.arrivals += 1;
         // A rid that the queue holds has no reservation yet: refused here for
         // both classes (the book refuses a used or missing rid itself).
@@ -687,6 +690,16 @@ impl CostFunction {
                         // Unused: with `auto` each P's lead is C / R + T_react.
                         lead_s: 0.0,
                         sources: &sources,
+                        walk_options: crate::global_queue::GlobalQueueWalkOptions {
+                            policy: queue.cfg.policy,
+                            aging_tau_s: queue.cfg.aging_tau_ms as f64 / 1000.0,
+                            work_stealing: queue.cfg.work_stealing,
+                        },
+                        max_inflight_tokens: queue.cfg.max_inflight_tokens,
+                        max_inflight_prefill_s: queue
+                            .cfg
+                            .max_inflight_prefill_ms
+                            .map(|ms| ms as f64 / 1000.0),
                     },
                 )
             };
@@ -732,6 +745,7 @@ impl CostFunction {
                         QueueRelease::Forecast => counters.released_forecast += 1,
                         QueueRelease::StaleView => counters.released_stale_view += 1,
                         QueueRelease::Starved => counters.released_starved += 1,
+                        QueueRelease::WorkSteal => counters.released_work_steal += 1,
                     }
                     counters.late_bound += u64::from(released.late_bound);
                     let record = &released.record;

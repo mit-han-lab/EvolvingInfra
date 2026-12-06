@@ -414,10 +414,15 @@ async fn pump_loop(
                 for event in &batch.events {
                     match event {
                         KvCacheEvent::BlockStored(b) => {
-                            tree.insert(&worker, b.parent_block_hash, &b.block_hashes);
+                            tree.insert_with_tier(
+                                &worker,
+                                b.parent_block_hash,
+                                &b.block_hashes,
+                                b.resolved_tier(),
+                            );
                         }
                         KvCacheEvent::BlockRemoved(b) => {
-                            tree.remove(&worker, &b.block_hashes);
+                            tree.remove_with_tier(&worker, &b.block_hashes, b.resolved_tier());
                         }
                         KvCacheEvent::AllBlocksCleared => {
                             tree.clear_worker(&worker);
@@ -506,6 +511,7 @@ mod tests {
                 block_size: 64,
                 lora_id: None,
                 medium: None,
+                tier: None,
             })]),
         })
         .await
@@ -540,6 +546,7 @@ mod tests {
                 block_size: 64,
                 lora_id: None,
                 medium: None,
+                tier: None,
             })]),
         })
         .await
@@ -552,6 +559,7 @@ mod tests {
             batch: batch(vec![KvCacheEvent::BlockRemoved(BlockRemoved {
                 block_hashes: vec![10],
                 medium: None,
+                tier: None,
             })]),
         })
         .await
@@ -587,6 +595,7 @@ mod tests {
                 block_size: 64,
                 lora_id: None,
                 medium: None,
+                tier: None,
             })]),
         })
         .await
@@ -634,6 +643,7 @@ mod tests {
                 block_size: 64,
                 lora_id: None,
                 medium: None,
+                tier: None,
             })]),
         })
         .await
@@ -649,6 +659,7 @@ mod tests {
                 block_size: 64,
                 lora_id: None,
                 medium: None,
+                tier: None,
             })]),
         })
         .await

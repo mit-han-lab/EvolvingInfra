@@ -462,6 +462,12 @@ struct Entry {
     gpu_hit: Option<u64>,
     expected_hit: u64,
     uncached_tokens: u64,
+    /// Remaining predicted prefill compute time in microseconds under
+    /// `prefill_time_model` (`0` when the model is inactive). Updated on chunk
+    /// progress and released on terminal transition for drift-free backlog_s.
+    predicted_prefill_us: u64,
+    prefill_time_model: crate::scheduler::placement_cost::PrefillTimeModel,
+    prefill_rate_tokens_per_s: f64,
     seen_engine_progress: bool,
     /// Its RID appeared in an engine progress snapshot of its worker after
     /// dispatch, that is, its first prefill chunk has launched. Until then
@@ -554,6 +560,11 @@ struct WorkerCost {
     /// engine progress snapshot has reported yet (routed, first prefill chunk
     /// not launched: transit, bootstrap queue or engine waiting queue).
     pending_unacknowledged_tokens: u128,
+    /// Sum of `Entry::predicted_prefill_us` across active entries on this P
+    /// (drift-free integer microseconds; `0` when `PrefillTimeModel` is off).
+    pending_prefill_us: u128,
+    /// Unacknowledged subset of `pending_prefill_us`.
+    pending_unacknowledged_prefill_us: u128,
     active_requests: u64,
 }
 
@@ -867,6 +878,7 @@ struct Evaluation {
     active_requests: u64,
     pending_uncached_before: u128,
     pending_uncached_after: u128,
+    pending_prefill_us_before: u128,
 }
 
 impl Evaluation {
@@ -917,6 +929,8 @@ struct CostDecisionCtx {
 struct QueueRowNote {
     /// The held work ahead of the released request on this P.
     virtual_tokens: u128,
+    /// The held predicted prefill seconds ahead of the released request on this P.
+    virtual_prefill_s: f64,
     depth: u64,
     room: bool,
     fresh: bool,
@@ -936,6 +950,10 @@ struct QueueReserve {
     /// `--global-queue`: exact cost-function ties are broken as the walk breaks
     /// them ([`crate::scheduler::placement_cost::break_cost_tie`]).
     tie_break: bool,
+    /// Pass-2 work-stealing release: restrict winner selection to P ranks that
+    /// have room so `reserve_locked` matches `walk_with_options` with zero
+    /// `walk_mismatch`.
+    work_steal_room_only: bool,
 }
 
 /// One held request of the global waiting queue, as [`PrefillWorkBook::queue_step`]
@@ -995,6 +1013,12 @@ pub struct QueueStepArgs<'a> {
     /// keeps a pull hint whose source is one of them (or in the pool). Empty:
     /// only pool sources are kept.
     pub sources: &'a [String],
+    /// Dispatch ordering policy, aging tau, and work-stealing toggle.
+    pub walk_options: crate::global_queue::GlobalQueueWalkOptions,
+    /// Optional per-rank in-flight uncached token quota.
+    pub max_inflight_tokens: Option<u64>,
+    /// Optional per-rank in-flight predicted prefill time quota (seconds).
+    pub max_inflight_prefill_s: Option<f64>,
 }
 
 /// The input tokens of the cold probe of `--global-queue-room
@@ -1694,9 +1718,12 @@ impl PrefillWorkBook {
                 active_requests: worker.active_requests,
                 pending_uncached_before: worker.pending_uncached_tokens,
                 pending_uncached_after,
+                pending_prefill_us_before: worker.pending_prefill_us,
             });
         }
         let placement_decision: Option<Value>;
+        let chosen_prefill_time_model;
+        let chosen_prefill_rate;
         let mut wait_fallback_counts = None;
         // Copy price or rate auto: the time of this decision; the entry then
         // feeds the auto state and its session starts at the commit.
@@ -1725,13 +1752,14 @@ impl PrefillWorkBook {
             // The request-independent part of the decision (copy price and
             // rate auto; [`Self::cost_ctx`]). A global queue release brings
             // the context of its step, which ran under this same lock.
-            let (ctx, mut queue, tie_break) = match queue {
+            let (ctx, mut queue, tie_break, work_steal_room_only) = match queue {
                 Some(QueueReserve {
                     ctx,
                     rows,
                     record,
                     tie_break,
-                }) => (ctx, Some((rows, record)), tie_break),
+                    work_steal_room_only,
+                }) => (ctx, Some((rows, record)), tie_break, work_steal_room_only),
                 None => {
                     let urls: Vec<&str> = evaluations
                         .iter()
@@ -1741,6 +1769,7 @@ impl PrefillWorkBook {
                         Self::cost_ctx(state, configured, &urls, Instant::now()),
                         None,
                         false,
+                        false,
                     )
                 }
             };
@@ -1749,6 +1778,8 @@ impl PrefillWorkBook {
                 params,
                 auto,
             } = ctx;
+            chosen_prefill_time_model = params.prefill_time_model;
+            chosen_prefill_rate = params.prefill_rate_tokens_per_s;
             cost_decided_at = Some(decided_at);
             if auto.is_some() {
                 auto_price_at = Some(decided_at);
@@ -1832,11 +1863,67 @@ impl PrefillWorkBook {
                         forecast_off: forecast_probe
                             .as_ref()
                             .is_some_and(ForecastProbe::forecast_off),
+                        cached: e.candidate.expected_hit,
+                        gpu_hit: e.candidate.gpu_hit,
+                        backlog_s: params.prefill_time_model.is_active().then(|| {
+                            (e.pending_prefill_us_before as f64 / 1_000_000.0)
+                                + note.map_or(0.0, |n| n.virtual_prefill_s)
+                        }),
                     }
                 })
                 .collect();
             let mut selected = crate::scheduler::placement_cost::select_min_cost(&params, &inputs);
-            if let (true, Some((notes, record))) = (tie_break, queue.as_mut()) {
+            if work_steal_room_only {
+                if let Some((notes, record)) = queue.as_mut() {
+                    let room_indices: Vec<usize> = evaluations
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, e)| {
+                            notes
+                                .get(&e.candidate.worker_url)
+                                .is_some_and(|n| n.room)
+                                .then_some(idx)
+                        })
+                        .collect();
+                    if !room_indices.is_empty() {
+                        let room_inputs: Vec<_> =
+                            room_indices.iter().map(|&idx| inputs[idx]).collect();
+                        let room_sel =
+                            crate::scheduler::placement_cost::select_min_cost(&params, &room_inputs);
+                        if tie_break {
+                            let room_flags = vec![true; room_indices.len()];
+                            let room_outstanding: Vec<u64> = room_indices
+                                .iter()
+                                .map(|&idx| evaluations[idx].active_requests)
+                                .collect();
+                            let last = state.queue_lead.as_ref().and_then(|b| b.tie_last.clone());
+                            let outcome = crate::scheduler::placement_cost::break_cost_tie(
+                                &room_sel,
+                                &room_inputs,
+                                &crate::scheduler::placement_cost::TieBreak {
+                                    room: &room_flags,
+                                    outstanding: &room_outstanding,
+                                    last: last.as_deref(),
+                                },
+                            );
+                            let chosen_global = room_indices[outcome.chosen];
+                            selected.chosen = chosen_global;
+                            record["tie"] = json!({
+                                "tied": outcome.tied,
+                                "decided_by": outcome.decided_by,
+                                "outstanding": room_outstanding[outcome.chosen],
+                                "last": last,
+                            });
+                            if outcome.tied >= 2 {
+                                queue_tie_commit =
+                                    Some(evaluations[chosen_global].candidate.worker_url.clone());
+                            }
+                        } else {
+                            selected.chosen = room_indices[room_sel.chosen];
+                        }
+                    }
+                }
+            } else if let (true, Some((notes, record))) = (tie_break, queue.as_mut()) {
                 // --global-queue: the walk's tie-break, with the same
                 // room, outstanding requests and rotation of this step.
                 let room: Vec<bool> = evaluations
@@ -2159,6 +2246,17 @@ impl PrefillWorkBook {
         let next_id = id
             .checked_add(1)
             .ok_or("prefill_work: reservation ID overflow")?;
+        let initial_uncached = input_tokens - winner.candidate.expected_hit;
+        let predicted_prefill_us = if chosen_prefill_time_model.is_active() {
+            chosen_prefill_time_model.remaining_prefill_us(
+                initial_uncached,
+                input_tokens,
+                winner.candidate.expected_hit,
+                chosen_prefill_rate,
+            )
+        } else {
+            0
+        };
         let entry = Entry {
             id,
             rid,
@@ -2167,7 +2265,10 @@ impl PrefillWorkBook {
             local_hit: winner.candidate.local_hit,
             gpu_hit: winner.candidate.gpu_hit,
             expected_hit: winner.candidate.expected_hit,
-            uncached_tokens: input_tokens - winner.candidate.expected_hit,
+            uncached_tokens: initial_uncached,
+            predicted_prefill_us,
+            prefill_time_model: chosen_prefill_time_model,
+            prefill_rate_tokens_per_s: chosen_prefill_rate,
             seen_engine_progress: false,
             acknowledged: false,
             cost: winner.cost,
@@ -2237,6 +2338,8 @@ impl PrefillWorkBook {
         worker.cost = winner.after;
         worker.pending_uncached_tokens = winner.pending_uncached_after;
         worker.pending_unacknowledged_tokens += u128::from(entry.uncached_tokens);
+        worker.pending_prefill_us += u128::from(entry.predicted_prefill_us);
+        worker.pending_unacknowledged_prefill_us += u128::from(entry.predicted_prefill_us);
         worker.active_requests += 1;
         state.next_id = next_id;
         if let (Some(at), Some(key)) = (auto_price_at, entry.auto.session) {
@@ -2384,10 +2487,11 @@ impl PrefillWorkBook {
         }
         if !target.active() {
             entry.terminal_unix_ms = Some(now);
-            let (url, cost, uncached, rid, acknowledged) = (
+            let (url, cost, uncached, prefill_us, rid, acknowledged) = (
                 entry.worker_url.clone(),
                 entry.cost,
                 entry.uncached_tokens,
+                entry.predicted_prefill_us,
                 entry.rid.clone(),
                 entry.acknowledged,
             );
@@ -2411,11 +2515,19 @@ impl PrefillWorkBook {
                 .pending_uncached_tokens
                 .checked_sub(u128::from(uncached))
                 .expect("pending token counter underflow");
+            worker.pending_prefill_us = worker
+                .pending_prefill_us
+                .checked_sub(u128::from(prefill_us))
+                .expect("pending prefill_us counter underflow");
             if !acknowledged {
                 worker.pending_unacknowledged_tokens = worker
                     .pending_unacknowledged_tokens
                     .checked_sub(u128::from(uncached))
                     .expect("unacknowledged counter underflow");
+                worker.pending_unacknowledged_prefill_us = worker
+                    .pending_unacknowledged_prefill_us
+                    .checked_sub(u128::from(prefill_us))
+                    .expect("unacknowledged prefill_us counter underflow");
             }
             worker.active_requests = worker
                 .active_requests
@@ -2593,7 +2705,7 @@ impl PrefillWorkBook {
             }
             listed.push(*id);
             if !entry.acknowledged {
-                acknowledgements.push((*id, entry.uncached_tokens));
+                acknowledgements.push((*id, entry.uncached_tokens, entry.predicted_prefill_us));
             }
             if entry.auto.tracked && !entry.auto.done {
                 auto_seen.push((*id, *remaining));
@@ -2601,18 +2713,30 @@ impl PrefillWorkBook {
             // The first observation may correct an underestimated cache hit,
             // even before the first chunk finishes.
             if *remaining != entry.uncached_tokens {
+                let new_prefill_us = if entry.prefill_time_model.is_active() {
+                    entry.prefill_time_model.remaining_prefill_us(
+                        *remaining,
+                        entry.input_tokens,
+                        entry.expected_hit,
+                        entry.prefill_rate_tokens_per_s,
+                    )
+                } else {
+                    0
+                };
                 updates.push((
                     *id,
                     entry.uncached_tokens,
                     *remaining,
                     entry.cost,
                     u128::from(*remaining),
+                    entry.predicted_prefill_us,
+                    new_prefill_us,
                 ));
             }
         }
         // Validate the entire update before emitting or mutating the work book.
         let mut next_cost = state.workers.get(worker_url).map_or(0, |w| w.cost);
-        for (_, _, _, old_cost, cost) in &updates {
+        for (_, _, _, old_cost, cost, _, _) in &updates {
             next_cost = next_cost
                 .checked_sub(*old_cost)
                 .and_then(|v| v.checked_add(*cost))
@@ -2627,7 +2751,7 @@ impl PrefillWorkBook {
                 "engine_sequence": progress.sequence,
                 "snapshot_truncated": progress.truncated,
                 "observed_rids": progress.remaining.len(),
-                "updates": updates.iter().map(|(id, old, new, old_cost, cost)| json!({
+                "updates": updates.iter().map(|(id, old, new, old_cost, cost, _, _)| json!({
                     "reservation_id": id, "remaining_before": old, "remaining_after": new,
                     "cost_before": old_cost.to_string(), "cost_after": cost.to_string(),
                 })).collect::<Vec<_>>(),
@@ -2688,12 +2812,16 @@ impl PrefillWorkBook {
         // --global-queue: (id, rid, T_react sample) of first sightings of
         // releases marked for a sample.
         let mut lead_samples = Vec::new();
-        for (id, tokens) in acknowledgements {
+        for (id, tokens, prefill_us) in acknowledgements {
             let worker = state.workers.get_mut(worker_url).expect("reserved worker");
             worker.pending_unacknowledged_tokens = worker
                 .pending_unacknowledged_tokens
                 .checked_sub(u128::from(tokens))
                 .expect("unacknowledged counter underflow");
+            worker.pending_unacknowledged_prefill_us = worker
+                .pending_unacknowledged_prefill_us
+                .checked_sub(u128::from(prefill_us))
+                .expect("unacknowledged prefill_us counter underflow");
             let entry = state.entries.get_mut(&id).expect("active entry");
             entry.acknowledged = true;
             entry.ack_at = Some(received_at);
@@ -2727,16 +2855,22 @@ impl PrefillWorkBook {
                 let _ = self.emit(&mut state, event);
             }
         }
-        for (id, old, remaining, old_cost, cost) in updates {
+        for (id, old, remaining, old_cost, cost, old_prefill_us, new_prefill_us) in updates {
             let worker = state.workers.get_mut(worker_url).expect("reserved worker");
             worker.pending_uncached_tokens = worker
                 .pending_uncached_tokens
                 .checked_sub(u128::from(old))
                 .expect("pending token counter underflow")
                 + u128::from(remaining);
+            worker.pending_prefill_us = worker
+                .pending_prefill_us
+                .checked_sub(u128::from(old_prefill_us))
+                .expect("pending prefill_us counter underflow")
+                + u128::from(new_prefill_us);
             worker.cost = worker.cost - old_cost + cost;
             let entry = state.entries.get_mut(&id).expect("active entry");
             entry.uncached_tokens = remaining;
+            entry.predicted_prefill_us = new_prefill_us;
             entry.seen_engine_progress = true;
             entry.cost = cost;
         }
@@ -3046,7 +3180,7 @@ impl PrefillWorkBook {
         args: &QueueStepArgs<'_>,
     ) -> Result<QueueStep, String> {
         use crate::global_queue::{
-            terms_of, walk_with, QueueHeldInput, QueueRow, QueueTerms, QueueTie,
+            terms_of, walk_with_options, QueueHeldInput, QueueRow, QueueTerms, QueueTie,
         };
         let mut state = self.state.lock();
         self.check_admission(&state)?;
@@ -3137,7 +3271,15 @@ impl PrefillWorkBook {
             .zip(&drains)
             .enumerate()
             .map(|(i, (((url, depth), (queued, _, _)), (drain_s, _)))| {
-                let pending = state.workers[url].pending_uncached_tokens;
+                let worker = &state.workers[url];
+                let pending = worker.pending_uncached_tokens;
+                let backlog_s = if ctx.params.prefill_time_model.is_active() {
+                    Some(worker.pending_prefill_us as f64 / 1_000_000.0)
+                } else if args.max_inflight_prefill_s.is_some() {
+                    Some(pending as f64 / rate)
+                } else {
+                    None
+                };
                 QueueRow {
                     // The forecast may make a P look emptier than the
                     // pending work, never fuller (work-conserving floor).
@@ -3154,6 +3296,10 @@ impl PrefillWorkBook {
                     fresh: state.progress.get(url).is_some_and(|cursor| {
                         args.now.saturating_duration_since(cursor.sent_at) <= args.stale_after
                     }),
+                    backlog_s,
+                    active_requests: worker.active_requests,
+                    max_inflight_tokens: args.max_inflight_tokens,
+                    max_inflight_prefill_s: args.max_inflight_prefill_s,
                 }
             })
             .collect();
@@ -3169,9 +3315,13 @@ impl PrefillWorkBook {
             .map(|(h, cands)| {
                 cands
                     .iter()
-                    .map(|c| QueueTerms {
-                        pull_queued: c.pull_queued,
-                        ..terms_of(c.local_hit, c.expected_hit, h.input_tokens)
+                    .map(|c| {
+                        let base = terms_of(c.local_hit, c.expected_hit, h.input_tokens);
+                        QueueTerms {
+                            pull_queued: c.pull_queued,
+                            gpu_hit: c.gpu_hit.map(|g| g.min(base.local_hit)),
+                            ..base
+                        }
                     })
                     .collect()
             })
@@ -3201,7 +3351,14 @@ impl PrefillWorkBook {
             outstanding: &outstanding,
             last: tie_last.as_deref(),
         });
-        let walked = walk_with(&ctx.params, args.urls, &rows, &inputs, tie.as_ref());
+        let walked = walk_with_options(
+            &ctx.params,
+            args.urls,
+            &rows,
+            &inputs,
+            tie.as_ref(),
+            args.walk_options,
+        );
         let queue_tokens: u128 = walked
             .plain
             .iter()
@@ -3222,7 +3379,7 @@ impl PrefillWorkBook {
         let late_bound = p_arrival != p_release;
         let row = &rows[pick.worker];
         let mut record = json!({
-            "mode": "hrrn",
+            "mode": args.walk_options.policy.as_str(),
             "held": !h.arrival_pass,
             "hold_s": args.now.saturating_duration_since(h.arrived).as_secs_f64(),
             "arrived_unix_ms": h.arrived_unix_ms,
@@ -3298,11 +3455,13 @@ impl PrefillWorkBook {
             .iter()
             .zip(&rows)
             .zip(&pick.virtual_tokens)
-            .map(|((url, row), virtual_tokens)| {
+            .zip(&pick.virtual_prefill_s)
+            .map(|(((url, row), virtual_tokens), virtual_prefill_s)| {
                 (
                     url.clone(),
                     QueueRowNote {
                         virtual_tokens: *virtual_tokens,
+                        virtual_prefill_s: *virtual_prefill_s,
                         depth: row.depth,
                         room: row.room().is_some(),
                         fresh: row.fresh,
@@ -3317,6 +3476,7 @@ impl PrefillWorkBook {
             rows: notes,
             record: record.clone(),
             tie_break: tie.is_some(),
+            work_steal_room_only: pick.work_steal,
         };
         let release_candidates = pooled.into_iter().nth(pick.index).unwrap_or_default();
         let (restore_tokens, pull_tokens) = release_candidates
@@ -5170,6 +5330,9 @@ mod tests {
             forecast: None,
             lead_s: 0.0,
             sources: &[],
+            walk_options: crate::global_queue::GlobalQueueWalkOptions::default(),
+            max_inflight_tokens: None,
+            max_inflight_prefill_s: None,
         }
     }
 
@@ -6374,5 +6537,133 @@ mod tests {
         assert!(e["expiry"]["since_last_progress_s"].is_null());
         other.finish("prefill_response_success").unwrap();
         assert_eq!(counters(&book, "a"), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn prefill_time_us_backlog_conserves_across_progress_and_finish_and_steal_zero_mismatch() {
+        use crate::global_queue::{GlobalQueuePolicy, GlobalQueueWalkOptions, QueueRelease};
+        use crate::scheduler::placement_cost::{PlacementCostParams, PrefillTimeModel};
+
+        let book = PrefillWorkBook::new(None, "symmetric_pd_cost_function", None).unwrap();
+        let params = PlacementCostParams {
+            prefill_rate_tokens_per_s: 85_000.0,
+            fetch_fixed_ms: 8.0,
+            fetch_ms_per_100k_tokens: 2.0,
+            l2_single_copy: true,
+            prefill_time_model: PrefillTimeModel::v41_gb300(),
+            ..PlacementCostParams::default()
+        };
+        let (_, mut r1, _) = book
+            .reserve_cost(
+                108_000,
+                Some("r1".into()),
+                vec![Candidate {
+                    worker_url: "http://p0".into(),
+                    local_hit: 100_000,
+                    gpu_hit: Some(100_000),
+                    expected_hit: 100_000,
+                    hint: None,
+                    pull_queued: 0,
+                }],
+                params,
+            )
+            .unwrap();
+        r1.mark_dispatched().unwrap();
+        let initial_us = book.state.lock().workers["http://p0"].pending_prefill_us;
+        assert!(initial_us > 0, "active prefill_time_model must record us");
+        assert_eq!(
+            book.state.lock().workers["http://p0"].pending_unacknowledged_prefill_us,
+            initial_us
+        );
+
+        // Progress poll cuts remaining from 8000 -> 4000: pending_prefill_us decreases strictly
+        // and unacknowledged_prefill_us drops to 0.
+        let mut rem = BTreeMap::new();
+        rem.insert("r1".into(), 4_000);
+        book.apply_progress(
+            "http://p0",
+            PrefillProgress {
+                epoch: "e1".into(),
+                sequence: 1,
+                remaining: rem,
+                truncated: false,
+            },
+            json!({}),
+            Instant::now(),
+        )
+        .unwrap();
+        let after_chunk_us = book.state.lock().workers["http://p0"].pending_prefill_us;
+        assert!(after_chunk_us > 0 && after_chunk_us < initial_us);
+        assert_eq!(
+            book.state.lock().workers["http://p0"].pending_unacknowledged_prefill_us,
+            0
+        );
+
+        // Work-stealing queue_step with tight prefill quota (1ms) so p0 has no room, p1 is idle:
+        // must release to p1 with QueueRelease::WorkSteal and ZERO walk_mismatch!
+        let urls = vec!["http://p0".to_string(), "http://p1".to_string()];
+        let depth = vec![0u64, 0u64];
+        let cands = vec![
+            Candidate {
+                worker_url: "http://p0".into(),
+                local_hit: 50_000,
+                gpu_hit: Some(50_000),
+                expected_hit: 50_000,
+                hint: None,
+                pull_queued: 0,
+            },
+            Candidate {
+                worker_url: "http://p1".into(),
+                local_hit: 0,
+                gpu_hit: Some(0),
+                expected_hit: 50_000,
+                hint: Some(json!({
+                    "source_worker_id": "http://p0",
+                    "source_servicer_addr": "p0:18100",
+                    "expected_hit_tokens": 50_000,
+                })),
+                pull_queued: 0,
+            },
+        ];
+        // Use non-zero copy price so Pass 1 prefers full p0 and Pass 2 steals to idle p1.
+        let steal_params = PlacementCostParams {
+            l2_single_copy: false,
+            copy_price: 4.6,
+            ..params
+        };
+        let held = [queue_held("r2", 52_000, &cands, None, false)];
+        let step = book
+            .queue_step(
+                steal_params,
+                &held,
+                &QueueStepArgs {
+                    walk_options: GlobalQueueWalkOptions {
+                        policy: GlobalQueuePolicy::SptfAging,
+                        aging_tau_s: 2.5,
+                        work_stealing: true,
+                    },
+                    max_inflight_prefill_s: Some(0.001),
+                    ..queue_args(&urls, &depth)
+                },
+            )
+            .unwrap();
+        let (_, rel) = step.release.expect("work-stealing must release to idle p1");
+        let mut rel = rel.unwrap();
+        assert_eq!(rel.candidate.worker_url, "http://p1");
+        assert_eq!(rel.release, QueueRelease::WorkSteal);
+        assert!(
+            rel.record.get("walk_mismatch").is_none(),
+            "work-steal reservation must agree with walk: {}",
+            rel.record
+        );
+
+        rel.reservation.finish("prefill_response_success").unwrap();
+        r1.finish("prefill_response_success").unwrap();
+        assert_eq!(book.state.lock().workers["http://p0"].pending_prefill_us, 0);
+        assert_eq!(book.state.lock().workers["http://p1"].pending_prefill_us, 0);
+        assert_eq!(
+            book.state.lock().workers["http://p0"].pending_unacknowledged_prefill_us,
+            0
+        );
     }
 }

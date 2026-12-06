@@ -6,6 +6,7 @@
 //! Constructs the shared registry, synchronized request ledger and SGLang adapter,
 //! then starts background engine-load polling. Placement decisions remain in
 //! `crate::scheduler`; this module exposes their engine-facing dependencies.
+pub mod block_refcount;
 pub mod execution;
 pub mod kv_sessions;
 pub mod plain_usage;
@@ -59,6 +60,7 @@ impl Backend {
         poll_ms: u64,
         kv_session_retention: bool,
         kv_session_key_file: Option<&std::path::Path>,
+        kv_block_refcount_scope: Option<block_refcount::RefcountScope>,
         unknown_reconcile: Option<state::UnknownReconcile>,
     ) -> Arc<Self> {
         let changed = Arc::new(Notify::new());
@@ -71,8 +73,12 @@ impl Backend {
                 import_cache_policy,
             },
             changed,
-            kv_sessions: kv_session_retention
-                .then(|| kv_sessions::KvSessions::spawn(kv_session_key_file)),
+            kv_sessions: (kv_session_retention || kv_block_refcount_scope.is_some()).then(|| {
+                kv_sessions::KvSessions::spawn_with_refcount(
+                    kv_session_key_file,
+                    kv_block_refcount_scope,
+                )
+            }),
         });
         refresh::spawn(&backend, poll_ms, false, unknown_reconcile.is_some());
         backend

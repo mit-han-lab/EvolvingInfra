@@ -31,7 +31,7 @@ pub use hash::{
 };
 pub use index::KvEventIndex;
 pub use subscriber::{KvEventSubscriberRegistry, WorkerEvent};
-pub use tree::{HashTree, KvWorkerId, MatchResult};
+pub use tree::{HashTree, KvWorkerId, MatchResult, TieredMatchResult};
 pub use wire::{
-    decode_event_batch, BlockRemoved, BlockStored, DecodeError, KvCacheEvent, KvEventBatch,
+    decode_event_batch, BlockRemoved, BlockStored, DecodeError, KvCacheEvent, KvEventBatch, KvTier,
 };
