@@ -10,7 +10,9 @@ base: v41-flash-6p1d-ep24.yaml
 mooncake_l2:
   master_port: 50051
   metrics_port: 9003
-  segment_gb_per_node: 640
+  # 440 GiB/node x 12 nodes = 5.28 TB shared L2 (safe on 960 GiB GB300 nodes with >=220 GiB MemAvailable;
+  # can be raised to 640-960 GiB/node -> 7.7-11.5 TB on 1.8 TB GB300 nodes).
+  segment_gb_per_node: 440
   per_nic_segments: true
   allocation_strategy: local_first
   eviction_high_watermark_ratio: 0.92

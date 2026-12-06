@@ -706,7 +706,7 @@ def test_v41_flash_memv2_yaml_and_stack_generation(tmp_path):
 
     repo = Path(__file__).resolve().parents[2]
     cfg = load_config(repo / "examples/gb300/v41-flash-memv2.yaml")
-    assert cfg["mooncake_l2"]["segment_gb_per_node"] == 640
+    assert cfg["mooncake_l2"]["segment_gb_per_node"] == 440
     assert "--ep-placement-scope=node" in cfg["engine_args"]
     assert cfg["roles"]["prefill"]["engine_env"]["SGLANG_HICACHE_PREFETCH_NEXT_BATCH"] == 1
     assert cfg["roles"]["decode"]["engine_env"]["SGLANG_DECODE_DELTA_ONLY_OFFLOAD"] == 1
