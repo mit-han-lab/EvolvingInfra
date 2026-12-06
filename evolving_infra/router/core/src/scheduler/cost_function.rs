@@ -3240,4 +3240,30 @@ mod tests {
             "Tokio runtime timer jitter {max_jitter_ms:.3} ms exceeded {limit_ms} ms under 2,000 concurrent arrivals"
         );
     }
+
+    /// Verifies queued per-request footprint stays minimal: `Held` struct and
+    /// `reserve_queue` async future state machine both remain compact (< 2 KiB),
+    /// ensuring thousands of queued requests at `c = 7040` never retain parsed
+    /// JSON trees or prompt token vectors across `.await`.
+    #[test]
+    fn queued_request_future_and_held_footprint_stays_tiny() {
+        let held_bytes = CostFunction::held_struct_bytes();
+        let (cf, kv, pool, _) = stress_24_rank_setup(900);
+        let ix = KvHintInjector::new(&kv);
+        let input = place("mem-check", None);
+        let fut = cf.reserve_queue(&ix, &input, 200_000, None, 1.0, &pool, &[]);
+        let fut_bytes = size_of_val(&fut);
+        drop(fut);
+        eprintln!(
+            "[MEM-CHECK] Held={held_bytes} B, reserve_queue future={fut_bytes} B"
+        );
+        assert!(
+            held_bytes <= 512,
+            "Held struct grew too large: {held_bytes} bytes"
+        );
+        assert!(
+            fut_bytes <= 2048,
+            "reserve_queue future grew too large: {fut_bytes} bytes"
+        );
+    }
 }

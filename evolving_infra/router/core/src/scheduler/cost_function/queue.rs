@@ -641,6 +641,8 @@ impl CostFunction {
         } else {
             self.candidates(ix, answer.as_ref(), tokens, pool)
         };
+        // Drop full indexer answer before any `.await` so queued futures stay minimal.
+        drop(full);
         let bound_info = if queue.cfg.hold_all {
             None
         } else {
@@ -1233,6 +1235,12 @@ impl CostFunction {
         if let Some(queue) = self.queue.as_ref() {
             *queue.next_pool.lock() = Some(pool);
         }
+    }
+
+    /// Tests: size in bytes of one `Held` entry on the heap queue vec.
+    #[cfg(test)]
+    pub(crate) fn held_struct_bytes() -> usize {
+        size_of::<Held>()
     }
 
     /// Tests: enqueue a held entry directly without starting the background
