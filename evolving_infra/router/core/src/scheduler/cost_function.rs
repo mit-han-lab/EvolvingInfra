@@ -2954,7 +2954,7 @@ mod tests {
                     hold_all: true,
                     max_inflight_tokens: None,
                     max_inflight_prefill_ms: Some(max_inflight_prefill_ms),
-                    drop_budget_s: None,
+                    ..Default::default()
                 }),
                 trace_session_moves: false,
                 forecast: None,

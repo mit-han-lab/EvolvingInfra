@@ -548,11 +548,34 @@ pub struct Cli {
     /// quota in milliseconds (e.g., 400–800 ms). Idle ranks stay work-conserving.
     #[arg(long)]
     pub global_queue_max_inflight_prefill_ms: Option<u64>,
-    /// Global queue: linear aging time constant in milliseconds for `sptf-aging`
-    /// and `tiered-sptf` (`(1 + waited / tau) / S`), bounding p99 without
-    /// closed-loop barrier lock-in. Default 2000.
+    /// Global queue: linear/power-law aging time constant in milliseconds for
+    /// `sptf-aging` and `tiered-sptf` (`(1 + (waited / tau)^p) / S`). Default 2000.
     #[arg(long)]
     pub global_queue_aging_tau_ms: Option<u64>,
+    /// Global queue: aging exponent `p` on `(waited / tau)^p` (`1.0` = linear,
+    /// `> 1.0` = superlinear bounded-tail aging). Default 1.0.
+    #[arg(long)]
+    pub global_queue_aging_power: Option<f64>,
+    /// Global queue: optional piecewise quadratic tail-rescue knee in
+    /// milliseconds (e.g., `12000`). Preserves pure fast-path ordering for
+    /// `waited <= knee` while adding `((waited - knee) / 2)^2` above `knee`
+    /// to bound `TTFT p99` and smoothly drain cold-start waves without `95%` FIFO.
+    #[arg(long)]
+    pub global_queue_aging_knee_ms: Option<u64>,
+    /// Global queue: optional lower clamp (ms) on effective service time
+    /// `S_eff` in `sptf-aging`.
+    #[arg(long)]
+    pub global_queue_service_floor_ms: Option<u64>,
+    /// Global queue: optional upper clamp (ms) on effective service time
+    /// `S_eff` in `sptf-aging` (bounds `S_max / S_min` ratio).
+    #[arg(long)]
+    pub global_queue_service_cap_ms: Option<u64>,
+    /// Global queue: optional explicit override (`true`/`false`) for the
+    /// compute-time cold-wave FIFO fair-share lane. When omitted, automatically
+    /// disabled whenever bounded-tail aging (`--global-queue-aging-knee-ms`,
+    /// `--global-queue-aging-power > 1`, or `--global-queue-service-cap-ms`) is active.
+    #[arg(long)]
+    pub global_queue_cold_wave_fifo: Option<bool>,
     /// Global queue: allow under-quota P ranks to steal the highest-priority
     /// held request when its preferred rank is at quota. Default false.
     #[arg(long, default_value_t = false)]
@@ -1663,6 +1686,13 @@ impl Cli {
                         aging_tau_ms: self
                             .global_queue_aging_tau_ms
                             .unwrap_or(gq_defaults.aging_tau_ms),
+                        aging_power: self
+                            .global_queue_aging_power
+                            .unwrap_or(gq_defaults.aging_power),
+                        aging_knee_ms: self.global_queue_aging_knee_ms,
+                        service_floor_ms: self.global_queue_service_floor_ms,
+                        service_cap_ms: self.global_queue_service_cap_ms,
+                        cold_wave_fifo: self.global_queue_cold_wave_fifo,
                         work_stealing: self.global_queue_work_stealing,
                         drop_budget_s: self.global_queue_drop_budget_s,
                     }
@@ -1968,6 +1998,11 @@ impl Cli {
             || self.global_queue_max_inflight_tokens.is_some()
             || self.global_queue_max_inflight_prefill_ms.is_some()
             || self.global_queue_aging_tau_ms.is_some()
+            || self.global_queue_aging_power.is_some()
+            || self.global_queue_aging_knee_ms.is_some()
+            || self.global_queue_service_floor_ms.is_some()
+            || self.global_queue_service_cap_ms.is_some()
+            || self.global_queue_cold_wave_fifo.is_some()
             || self.global_queue_work_stealing
             || self.global_queue_max_wait_ms.is_some()
             || self.global_queue_drop_budget_s.is_some()
@@ -2065,6 +2100,26 @@ impl Cli {
                 (
                     self.global_queue_aging_tau_ms.is_some(),
                     "--global-queue-aging-tau-ms",
+                ),
+                (
+                    self.global_queue_aging_power.is_some(),
+                    "--global-queue-aging-power",
+                ),
+                (
+                    self.global_queue_aging_knee_ms.is_some(),
+                    "--global-queue-aging-knee-ms",
+                ),
+                (
+                    self.global_queue_service_floor_ms.is_some(),
+                    "--global-queue-service-floor-ms",
+                ),
+                (
+                    self.global_queue_service_cap_ms.is_some(),
+                    "--global-queue-service-cap-ms",
+                ),
+                (
+                    self.global_queue_cold_wave_fifo.is_some(),
+                    "--global-queue-cold-wave-fifo",
                 ),
                 (
                     self.global_queue_work_stealing,
@@ -2339,6 +2394,26 @@ impl Cli {
                 "--global-queue-aging-tau-ms",
             ),
             (
+                self.global_queue_aging_power.is_some(),
+                "--global-queue-aging-power",
+            ),
+            (
+                self.global_queue_aging_knee_ms.is_some(),
+                "--global-queue-aging-knee-ms",
+            ),
+            (
+                self.global_queue_service_floor_ms.is_some(),
+                "--global-queue-service-floor-ms",
+            ),
+            (
+                self.global_queue_service_cap_ms.is_some(),
+                "--global-queue-service-cap-ms",
+            ),
+            (
+                self.global_queue_cold_wave_fifo.is_some(),
+                "--global-queue-cold-wave-fifo",
+            ),
+            (
                 self.global_queue_work_stealing,
                 "--global-queue-work-stealing",
             ),
@@ -2369,6 +2444,18 @@ impl Cli {
                 "--global-queue-aging-tau-ms",
             ),
             (
+                self.global_queue_aging_knee_ms,
+                "--global-queue-aging-knee-ms",
+            ),
+            (
+                self.global_queue_service_floor_ms,
+                "--global-queue-service-floor-ms",
+            ),
+            (
+                self.global_queue_service_cap_ms,
+                "--global-queue-service-cap-ms",
+            ),
+            (
                 self.global_queue_max_wait_ms,
                 "--global-queue-max-wait-ms",
             ),
@@ -2379,6 +2466,23 @@ impl Cli {
         ] {
             if val == Some(0) {
                 return Err(anyhow!("{flag} must be greater than 0"));
+            }
+        }
+        if let Some(p) = self.global_queue_aging_power {
+            if !p.is_finite() || p <= 0.0 || p > 10.0 {
+                return Err(anyhow!(
+                    "--global-queue-aging-power must be finite and in (0, 10]"
+                ));
+            }
+        }
+        if let (Some(floor), Some(cap)) = (
+            self.global_queue_service_floor_ms,
+            self.global_queue_service_cap_ms,
+        ) {
+            if cap < floor {
+                return Err(anyhow!(
+                    "--global-queue-service-cap-ms ({cap}) must be >= --global-queue-service-floor-ms ({floor})"
+                ));
             }
         }
         let cache_first_knobs = self.symmetric_pd_cache_threshold.is_some()
@@ -5656,5 +5760,73 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("must be greater than 0"), "{err}");
+
+        // Bounded-tail TieredSptf + Knee production flags parse & validate cleanly.
+        let cfg_knee = cost_function_config(
+            &[],
+            &[
+                "--global-queue",
+                "--global-queue-policy",
+                "tiered-sptf",
+                "--global-queue-hold-all",
+                "--global-queue-max-inflight-prefill-ms",
+                "2400",
+                "--global-queue-aging-tau-ms",
+                "3000",
+                "--global-queue-aging-knee-ms",
+                "12000",
+                "--global-queue-aging-power",
+                "1.5",
+                "--global-queue-service-floor-ms",
+                "20",
+                "--global-queue-service-cap-ms",
+                "400",
+                "--global-queue-cold-wave-fifo",
+                "false",
+                "--global-queue-work-stealing",
+            ],
+        )
+        .unwrap();
+        let gq_knee = cfg_knee
+            .model
+            .symmetric_pd
+            .unwrap()
+            .cost_function
+            .unwrap()
+            .global_queue
+            .unwrap();
+        assert_eq!(
+            gq_knee.policy,
+            crate::global_queue::GlobalQueuePolicy::TieredSptf
+        );
+        assert_eq!(gq_knee.max_inflight_prefill_ms, Some(2_400));
+        assert_eq!(gq_knee.aging_tau_ms, 3_000);
+        assert_eq!(gq_knee.aging_knee_ms, Some(12_000));
+        assert_eq!(gq_knee.aging_power, 1.5);
+        assert_eq!(gq_knee.service_floor_ms, Some(20));
+        assert_eq!(gq_knee.service_cap_ms, Some(400));
+        assert_eq!(gq_knee.cold_wave_fifo, Some(false));
+        let wopts = gq_knee.walk_options();
+        assert!(wopts.has_bounded_tail_aging());
+        assert!(!wopts.use_cold_wave_fifo());
+
+        // Invalid power / inverted floor>cap / zero knee fail fast.
+        for bad in [
+            vec!["--global-queue", "--global-queue-aging-knee-ms", "0"],
+            vec!["--global-queue", "--global-queue-aging-power", "0"],
+            vec![
+                "--global-queue",
+                "--global-queue-service-floor-ms",
+                "400",
+                "--global-queue-service-cap-ms",
+                "200",
+            ],
+            vec!["--global-queue-aging-knee-ms", "12000"],
+        ] {
+            assert!(
+                cost_function_config(&[], &bad).is_err(),
+                "expected CLI validation error for {bad:?}"
+            );
+        }
     }
 }

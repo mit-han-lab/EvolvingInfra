@@ -3691,9 +3691,9 @@ impl PrefillWorkBook {
         F: Fn(usize) -> QueueHeld<'a>,
     {
         use crate::global_queue::{
-            allow_starved_room_bypass, fifo_compute_share, pick_from_ranked, policy_key,
-            GlobalQueueWalkOptions, QueueRow, QueueTie, FIFO_CREDIT_MAX_S, FIFO_CREDIT_MIN_S,
-            MIN_NON_FIFO_CREDIT_S,
+            allow_starved_room_bypass, fifo_compute_share, pick_from_ranked,
+            policy_key_with_options, GlobalQueueWalkOptions, QueueRow, QueueTie, FIFO_CREDIT_MAX_S,
+            FIFO_CREDIT_MIN_S, MIN_NON_FIFO_CREDIT_S,
         };
         use std::collections::BinaryHeap;
 
@@ -3913,9 +3913,10 @@ impl PrefillWorkBook {
         let floor_s = 1.0 / rate;
         let model = ctx.params.prefill_time_model;
         let model_active = model.is_active();
-        let policy = args.walk_options.policy;
-        let aging_tau_s = args.walk_options.aging_tau_s;
+        let walk_opts = args.walk_options;
+        let aging_tau_s = walk_opts.aging_tau_s;
         let max_wait_s = args.max_wait.as_secs_f64();
+        let use_fifo_lane = !bypass_room && walk_opts.use_cold_wave_fifo();
 
         // Forecast room mode stays 1-release-per-step so forecast snapshots refresh.
         let effective_max_batch = if args.forecast.is_some() {
@@ -3939,7 +3940,7 @@ impl PrefillWorkBook {
             } else {
                 uncached as f64 / rate
             };
-            let key = policy_key(policy, waited_s, svc_s, floor_s, aging_tau_s);
+            let key = policy_key_with_options(walk_opts, waited_s, svc_s, floor_s);
             ScoredItem {
                 idx,
                 waited_s,
@@ -3952,12 +3953,12 @@ impl PrefillWorkBook {
         };
 
         // L1-resident top-K SPTF heap (+ tiny top-32 oldest-first heap when
-        // `!bypass_room`) in ONE single L2-cache pass over `meta` off `book.state`!
+        // `use_fifo_lane`) in ONE single L2-cache pass over `meta` off `book.state`!
         let mut heap: BinaryHeap<ScoredItem> = BinaryHeap::with_capacity(window + 1);
-        let mut oldest_heap: BinaryHeap<OldestItem> = if bypass_room {
-            BinaryHeap::new()
-        } else {
+        let mut oldest_heap: BinaryHeap<OldestItem> = if use_fifo_lane {
             BinaryHeap::with_capacity(oldest_window + 1)
+        } else {
+            BinaryHeap::new()
         };
         for (idx, m) in meta.iter().enumerate() {
             let item = score_one(idx, m);
@@ -3968,7 +3969,7 @@ impl PrefillWorkBook {
                     *worst = item;
                 }
             }
-            if !bypass_room {
+            if use_fifo_lane {
                 let oldest = OldestItem {
                     idx: item.idx,
                     waited_s: item.waited_s,
@@ -4063,9 +4064,7 @@ impl PrefillWorkBook {
                 m.input_tokens
                     .saturating_sub(m.max_expected_hit.min(m.input_tokens))
             });
-            let fifo_share = if bypass_room {
-                0.0
-            } else {
+            let fifo_share = if use_fifo_lane {
                 fifo_compute_share(
                     oldest_wait_s,
                     remaining_queue_tokens,
@@ -4073,11 +4072,13 @@ impl PrefillWorkBook {
                     aging_tau_s,
                     max_wait_s,
                 )
+            } else {
+                0.0
             };
-            if !bypass_room && fifo_share <= 0.0 {
+            if use_fifo_lane && fifo_share <= 0.0 {
                 *fifo_credit_s = (*fifo_credit_s).min(0.0);
             }
-            let want_fifo = !bypass_room
+            let want_fifo = use_fifo_lane
                 && !oldest_ranked.is_empty()
                 && fifo_share > 0.0
                 && *fifo_credit_s >= 0.0;
@@ -4402,7 +4403,7 @@ impl PrefillWorkBook {
                     .saturating_sub(h.max_expected_hit.min(h.input_tokens));
                 remaining_queue_tokens =
                     remaining_queue_tokens.saturating_sub(u128::from(released_uncached));
-                if !bypass_room {
+                if use_fifo_lane {
                     let share = fifo_compute_share(
                         oldest_wait_s,
                         remaining_queue_tokens,
@@ -7552,7 +7553,7 @@ mod tests {
                         policy: GlobalQueuePolicy::SptfAging,
                         aging_tau_s: 2.5,
                         work_stealing: true,
-                        fifo_turn: false,
+                        ..Default::default()
                     },
                     max_inflight_prefill_s: Some(0.001),
                     ..queue_args(&urls, &depth)
@@ -7581,7 +7582,7 @@ mod tests {
                         policy: GlobalQueuePolicy::SptfAging,
                         aging_tau_s: 2.5,
                         work_stealing: true,
-                        fifo_turn: false,
+                        ..Default::default()
                     },
                     max_inflight_prefill_s: Some(0.001),
                     ..queue_args(&urls, &depth)

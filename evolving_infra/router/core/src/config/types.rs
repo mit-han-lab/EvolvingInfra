@@ -754,7 +754,7 @@ impl PartialEq for SymmetricPdForecast {
 
 /// `--global-queue`: the settings of the symmetric_pd global waiting queue.
 /// The CLI sets only the default; tests build shorter guards in code.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GlobalQueueConfig {
     /// A request held this long (ms) goes to its cost argmin P, also
     /// without room: a safety bound (300000), not a tuned value.
@@ -775,11 +775,31 @@ pub struct GlobalQueueConfig {
     /// always remain work-conserving.
     pub max_inflight_tokens: Option<u64>,
     /// `--global-queue-max-inflight-prefill-ms`: optional per-DP-rank in-flight
-    /// predicted prefill compute-time quota in milliseconds (e.g., 400–800 ms).
+    /// predicted prefill compute-time quota in milliseconds (e.g., 2200–2500 ms
+    /// for 32K BCG saturation). Idle ranks (`active == 0`) stay work-conserving.
     pub max_inflight_prefill_ms: Option<u64>,
-    /// `--global-queue-aging-tau-ms` (default 2000): linear aging time constant
-    /// (ms) for `sptf-aging` and `tiered-sptf` (`(1 + waited / tau) / S`).
+    /// `--global-queue-aging-tau-ms` (default 2000): aging time constant
+    /// (ms) for `sptf-aging` and `tiered-sptf` (`(1 + (waited / tau)^p) / S`).
     pub aging_tau_ms: u64,
+    /// `--global-queue-aging-power` (default `1.0`): exponent `p` on
+    /// `(waited / tau)^p`. Values `> 1.0` enable superlinear bounded-tail aging.
+    pub aging_power: f64,
+    /// `--global-queue-aging-knee-ms`: optional piecewise quadratic tail-rescue
+    /// knee in milliseconds (e.g., `12000`). Preserves pure fast-path ordering
+    /// for `waited <= knee` while adding `((waited - knee) / 2)^2` above `knee`
+    /// to bound `TTFT p99` and drain cold waves smoothly without `95%` FIFO.
+    pub aging_knee_ms: Option<u64>,
+    /// `--global-queue-service-floor-ms`: optional lower clamp (ms) on
+    /// effective service time `S_eff` in `sptf-aging`.
+    pub service_floor_ms: Option<u64>,
+    /// `--global-queue-service-cap-ms`: optional upper clamp (ms) on effective
+    /// service time `S_eff` in `sptf-aging`.
+    pub service_cap_ms: Option<u64>,
+    /// `--global-queue-cold-wave-fifo`: optional explicit override for the
+    /// compute-time cold-wave FIFO fair-share lane. When `None` (default),
+    /// automatically disabled whenever bounded-tail aging (`aging_knee_ms`,
+    /// `aging_power > 1.0`, or `service_cap_ms`) is active.
+    pub cold_wave_fifo: Option<bool>,
     /// `--global-queue-work-stealing` (default `false`): allow under-quota P
     /// ranks to steal the highest-priority held request when its preferred rank
     /// is at quota.
@@ -792,6 +812,24 @@ pub struct GlobalQueueConfig {
     pub drop_budget_s: Option<u64>,
 }
 
+impl GlobalQueueConfig {
+    /// Build [`crate::global_queue::GlobalQueueWalkOptions`] from this config.
+    #[inline]
+    pub fn walk_options(&self) -> crate::global_queue::GlobalQueueWalkOptions {
+        crate::global_queue::GlobalQueueWalkOptions {
+            policy: self.policy,
+            aging_tau_s: self.aging_tau_ms as f64 / 1000.0,
+            aging_power: self.aging_power,
+            aging_knee_s: self.aging_knee_ms.map(|ms| ms as f64 / 1000.0),
+            service_floor_s: self.service_floor_ms.map(|ms| ms as f64 / 1000.0),
+            service_cap_s: self.service_cap_ms.map(|ms| ms as f64 / 1000.0),
+            cold_wave_fifo: self.cold_wave_fifo,
+            work_stealing: self.work_stealing,
+            fifo_turn: false,
+        }
+    }
+}
+
 impl Default for GlobalQueueConfig {
     fn default() -> Self {
         Self {
@@ -802,6 +840,11 @@ impl Default for GlobalQueueConfig {
             max_inflight_tokens: None,
             max_inflight_prefill_ms: None,
             aging_tau_ms: crate::global_queue::DEFAULT_AGING_TAU_MS,
+            aging_power: 1.0,
+            aging_knee_ms: None,
+            service_floor_ms: None,
+            service_cap_ms: None,
+            cold_wave_fifo: None,
             work_stealing: false,
             drop_budget_s: None,
         }

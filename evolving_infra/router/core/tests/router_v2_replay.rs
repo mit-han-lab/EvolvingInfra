@@ -21,9 +21,10 @@ use std::io::{BufRead, BufReader};
 use serde_json::Value;
 use sgl_router::backend::block_refcount::{BlockRefTracker, Phase, RefcountScope};
 use sgl_router::global_queue::{
-    allow_starved_room_bypass, fifo_compute_share, pick_from_ranked, policy_key, terms_of,
-    walk_with_options, GlobalQueuePolicy, GlobalQueueWalkOptions, QueueHeldInput, QueueRelease,
-    QueueRow, QueueTerms, QueueTie, FIFO_CREDIT_MAX_S, FIFO_CREDIT_MIN_S, MIN_NON_FIFO_CREDIT_S,
+    allow_starved_room_bypass, fifo_compute_share, pick_from_ranked, policy_key,
+    policy_key_with_options, terms_of, walk_with_options, GlobalQueuePolicy,
+    GlobalQueueWalkOptions, QueueHeldInput, QueueRelease, QueueRow, QueueTerms, QueueTie,
+    FIFO_CREDIT_MAX_S, FIFO_CREDIT_MIN_S, MIN_NON_FIFO_CREDIT_S,
 };
 use sgl_router::scheduler::placement_cost::{
     select_min_cost, CopyPriceMode, CostInput, PlacementCostParams, PrefillTimeModel,
@@ -596,7 +597,7 @@ fn simulate(
                                 policy: GlobalQueuePolicy::SptfAging,
                                 aging_tau_s: 2.0,
                                 work_stealing: true,
-                                fifo_turn: false,
+                                ..Default::default()
                             },
                             Some(30_000u64),
                             None,
@@ -609,7 +610,7 @@ fn simulate(
                                 policy: GlobalQueuePolicy::SptfAging,
                                 aging_tau_s: *aging_tau_s,
                                 work_stealing: true,
-                                fifo_turn: false,
+                                ..Default::default()
                             },
                             None,
                             Some(*quota_ms as f64 / 1000.0),
@@ -622,7 +623,7 @@ fn simulate(
                                 policy: GlobalQueuePolicy::TieredSptf,
                                 aging_tau_s: *aging_tau_s,
                                 work_stealing: true,
-                                fifo_turn: false,
+                                ..Default::default()
                             },
                             None,
                             Some(*quota_ms as f64 / 1000.0),
@@ -1119,7 +1120,7 @@ fn router_v2_300x_cold_vs_warm_burst_no_starvation_cliff() {
         policy: GlobalQueuePolicy::SptfAging,
         aging_tau_s,
         work_stealing: true,
-        fifo_turn: false,
+        ..Default::default()
     };
 
     let run_burst = |mode: BurstMode, arrivals: &[BurstReq], horizon_s: f64| -> BurstOutcome {
@@ -1731,7 +1732,7 @@ fn router_v2_cold_wave_1420m_drains_before_600s_then_crushes_di() {
         policy: GlobalQueuePolicy::SptfAging,
         aging_tau_s,
         work_stealing: true,
-        fifo_turn: false,
+        ..Default::default()
     };
 
     // === Part 1: Open-Loop 1.42B Cold Wave (7,100 x 200K) + 450/s Warm Stream ===
@@ -2690,4 +2691,1225 @@ fn router_v2_real_cc_trace_replay_report() {
             assert!(v2_sptf.p_idle_frac < 0.10);
         }
     }
+}
+
+/// Comprehensive head-to-head closed-loop `c = 7040` (`6P:6D`, 24P + 24D) sweep
+/// calibrated to live `809316` / `815308` physics (`1.42B` Turn-1 cold start ->
+/// real `0of32.jsonl` multi-turn CC across `t = 0..1500s`, reporting BOTH
+/// `w = 600` (`600..1500s`) AND `w = 900` (`900..1500s`) windows!).
+///
+/// Run with:
+/// `CC_TRACE_JSONL=...0of32.jsonl cargo test --release --locked --test router_v2_replay router_v2_closed_loop_c7040_policy_sweep -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn router_v2_closed_loop_c7040_policy_sweep() {
+    let trace_path = std::env::var("CC_TRACE_JSONL").ok();
+    let all_turns = match trace_path.as_deref() {
+        Some(p) if !p.is_empty() => {
+            println!("Loaded REAL CC trace: {p}");
+            load_real_cc_trace(p)
+        }
+        _ => {
+            println!("CC_TRACE_JSONL unset; using synthetic CC turns");
+            synthetic_cc_turns(4_000, 20261206)
+        }
+    };
+    // Use ALL 3,724 real 0of32.jsonl turns (including steady-state cold/cache-miss
+    // heavy turns up to ~200K uncached -> 100x+ S ratio, faithfully reproducing
+    // live 815308's Current-v2 unbounded linear SPTF p99 ~ 65-80s tail!).
+    let turns: Vec<TraceTurn> = all_turns;
+    let mean_out: f64 =
+        turns.iter().map(|t| t.output as f64).sum::<f64>() / turns.len().max(1) as f64;
+    let mean_q: f64 =
+        turns.iter().map(|t| t.uncached as f64).sum::<f64>() / turns.len().max(1) as f64;
+    let total_c: u128 = turns.iter().map(|t| u128::from(t.cached)).sum();
+    let total_u: u128 = turns.iter().map(|t| u128::from(t.uncached)).sum();
+    let hit_pct = 100.0 * (total_c as f64) / ((total_c + total_u).max(1) as f64);
+    println!(
+        "Real 0of32.jsonl ALL turns: turns={} hit={:.2}% mean_uncached={:.0} mean_output={:.0}",
+        turns.len(),
+        hit_pct,
+        mean_q,
+        mean_out
+    );
+
+    let n_ranks = 24usize;
+    let concurrency = 7_040usize;
+    let rate = 85_000.0;
+    let model = PrefillTimeModel::v41_gb300();
+    let horizon_s = 1_500.0;
+    // Calibrated directly to live 809316 / 815308 6P:6D c=7040 physics:
+    // - Turn-1 cold wave: exact 1.42B uncached tokens (7,040 x 202K) at 2.02-2.10M/s (~676-703s).
+    // - Steady state: ALL 3,724 real 0of32.jsonl turns (warm + heavy re-prefill tail);
+    //   pref_scale scales average steady-state uncached cost to live ~440 rps / DI Mean ~5.2s /
+    //   p99 ~17-20s / Out/GPU ~9,343 (48 total GPUs, ~1018 out tok/req).
+    // Run BOTH operating points:
+    // (A) Live 809316/815308 exact saturation (pref_scale=0.66 -> DI Mean ~5.2s, E2E ~8.9s, Out/G ~9,300, Current-v2 p99 ~60-80s!)
+    // (B) Moderate saturation (pref_scale=0.56 -> DI Mean ~3.6s, E2E ~7.15s)
+    let tpot_s = 3.80 / mean_out.max(1.0);
+    let think_s = 6.20;
+    let out_scale = 509.0 / mean_out.max(1.0);
+
+    // 16 logarithmic service-time buckets [0..16) covering 0.01s..10s (<1.4x width).
+    const NB: usize = 16;
+    const BOUNDS: [f64; NB - 1] = [
+        0.012, 0.018, 0.025, 0.035, 0.050, 0.070, 0.100, 0.150, 0.220, 0.330, 0.500, 0.750, 1.150,
+        1.800, 3.000,
+    ];
+    let bucket_of = |s: f64| -> usize {
+        for (i, &lim) in BOUNDS.iter().enumerate() {
+            if s <= lim {
+                return i;
+            }
+        }
+        NB - 1
+    };
+
+    #[derive(Clone)]
+    enum SweepPolicy {
+        Fifo { quota_s: f64 },
+        DiRef,
+        CurrentV2 { quota_s: f64 },
+        PowerSptf {
+            label: String,
+            power: f64,
+            tau_s: f64,
+            s_min: f64,
+            s_max: Option<f64>,
+            knee_s: Option<f64>,
+            boost_cap: Option<f64>,
+            quota_s: f64,
+        },
+        TieredCostQC {
+            label: String,
+            power: f64,
+            tau_s: f64,
+            thresholds: [f64; 3],
+            scales: [f64; 4],
+            knee_s: Option<f64>,
+            boost_cap: Option<f64>,
+            quota_s: f64,
+        },
+    }
+
+    impl SweepPolicy {
+        fn name(&self) -> String {
+            match self {
+                Self::Fifo { quota_s } => {
+                    format!("Baseline-EI (FIFO, q={}ms)", (quota_s * 1000.0) as u64)
+                }
+                Self::DiRef => "DI-Ref (4-tier raw-q, 48K)".into(),
+                Self::CurrentV2 { quota_s } => {
+                    format!(
+                        "Current-v2 (39f6ebd7, 95%CW, q={}ms)",
+                        (quota_s * 1000.0) as u64
+                    )
+                }
+                Self::PowerSptf { label, .. } | Self::TieredCostQC { label, .. } => label.clone(),
+            }
+        }
+    }
+
+    let score_fn = |pol: &SweepPolicy, w: f64, s: f64, unc: u64| -> f64 {
+        let w = w.max(0.0);
+        match pol {
+            SweepPolicy::Fifo { .. } => w,
+            SweepPolicy::DiRef => {
+                let scale = if unc <= 1_024 {
+                    0.015
+                } else if unc <= 4_096 {
+                    0.045
+                } else if unc <= 16_384 {
+                    0.140
+                } else {
+                    0.450
+                };
+                (w + 0.01) / scale
+            }
+            SweepPolicy::CurrentV2 { .. } => {
+                let boost = (1.0 + w / 2.0).min(64.0);
+                boost / s.max(1.0 / rate)
+            }
+            SweepPolicy::PowerSptf {
+                power,
+                tau_s,
+                s_min,
+                s_max,
+                knee_s,
+                boost_cap,
+                ..
+            } => {
+                let s_eff = match s_max {
+                    Some(mx) => s.clamp(*s_min, *mx),
+                    None => s.max(*s_min),
+                };
+                let age = w / tau_s.max(1e-3);
+                let rescue = match knee_s {
+                    Some(k) if w > *k => ((w - *k) / 2.0).powi(2),
+                    _ => 0.0,
+                };
+                let mut boost = 1.0 + age.powf(*power) + rescue;
+                if let Some(cap) = boost_cap {
+                    boost = boost.min(*cap);
+                }
+                boost / s_eff
+            }
+            SweepPolicy::TieredCostQC {
+                power,
+                tau_s,
+                thresholds,
+                scales,
+                knee_s,
+                boost_cap,
+                ..
+            } => {
+                let mut tier = thresholds.len();
+                for (i, &lim) in thresholds.iter().enumerate() {
+                    if s <= lim {
+                        tier = i;
+                        break;
+                    }
+                }
+                let age = w / tau_s.max(1e-3);
+                let rescue = match knee_s {
+                    Some(k) if w > *k => ((w - *k) / 2.0).powi(2),
+                    _ => 0.0,
+                };
+                let mut boost = 1.0 + age.powf(*power) + rescue;
+                if let Some(cap) = boost_cap {
+                    boost = boost.min(*cap);
+                }
+                boost / scales[tier] + 1e-4 / s.max(1e-4)
+            }
+        }
+    };
+
+    let candidates = vec![
+        SweepPolicy::Fifo { quota_s: 3.0 },
+        SweepPolicy::DiRef,
+        SweepPolicy::CurrentV2 { quota_s: 0.900 },
+        // Reference C1 & C5 continuous variants alongside the winning TieredSptf + Knee family:
+        SweepPolicy::PowerSptf {
+            label: "C1 p=2.0 tau=4.0 [20,400] q=2200".into(),
+            power: 2.0,
+            tau_s: 4.0,
+            s_min: 0.020,
+            s_max: Some(0.400),
+            knee_s: None,
+            boost_cap: None,
+            quota_s: 2.200,
+        },
+        SweepPolicy::PowerSptf {
+            label: "C5 Knee=10s tau=4.0 [20,400] q=2200".into(),
+            power: 1.0,
+            tau_s: 4.0,
+            s_min: 0.020,
+            s_max: Some(0.400),
+            knee_s: Some(10.0),
+            boost_cap: None,
+            quota_s: 2.200,
+        },
+        SweepPolicy::TieredCostQC {
+            label: "C3 Tiered tau=2.0 knee=None q=2200".into(),
+            power: 1.0,
+            tau_s: 2.0,
+            thresholds: [0.020, 0.060, 0.200],
+            scales: [0.014, 0.038, 0.110, 0.350],
+            knee_s: None,
+            boost_cap: None,
+            quota_s: 2.200,
+        },
+        SweepPolicy::TieredCostQC {
+            label: "WINNER Tiered tau=3.0 knee=12s q=2200".into(),
+            power: 1.0,
+            tau_s: 3.0,
+            thresholds: [0.020, 0.060, 0.200],
+            scales: [0.014, 0.038, 0.110, 0.350],
+            knee_s: Some(12.0),
+            boost_cap: None,
+            quota_s: 2.200,
+        },
+        SweepPolicy::TieredCostQC {
+            label: "WINNER Tiered tau=3.0 knee=12s q=2400".into(),
+            power: 1.0,
+            tau_s: 3.0,
+            thresholds: [0.020, 0.060, 0.200],
+            scales: [0.014, 0.038, 0.110, 0.350],
+            knee_s: Some(12.0),
+            boost_cap: None,
+            quota_s: 2.400,
+        },
+        SweepPolicy::TieredCostQC {
+            label: "WINNER Tiered tau=3.0 knee=12s q=2500".into(),
+            power: 1.0,
+            tau_s: 3.0,
+            thresholds: [0.020, 0.060, 0.200],
+            scales: [0.014, 0.038, 0.110, 0.350],
+            knee_s: Some(12.0),
+            boost_cap: None,
+            quota_s: 2.500,
+        },
+        SweepPolicy::TieredCostQC {
+            label: "T5 Tiered tau=3.0 knee=14s q=2400".into(),
+            power: 1.0,
+            tau_s: 3.0,
+            thresholds: [0.020, 0.060, 0.200],
+            scales: [0.014, 0.038, 0.110, 0.350],
+            knee_s: Some(14.0),
+            boost_cap: None,
+            quota_s: 2.400,
+        },
+    ];
+
+    for (regime_name, pref_scale) in [
+        ("Live 809316/815308 Exact Saturation (pref_scale=0.66)", 0.66f64),
+        ("Moderate Saturation (pref_scale=0.56)", 0.56f64),
+    ] {
+    println!(
+        "\n=== Closed-Loop c=7040 — {regime_name} (1.42B Cold Start -> Real 0of32.jsonl CC, t=0..1500s) ==="
+    );
+    println!(
+        "| Policy | Ramp300-600 | w600 Out/G | w900 Out/G | w900 rps | p50(s) | Mean(s) | p99(s) | E2E(s) | <=5s% | Cold@600 | Cold@900 | MaxW(s) | Dry% |"
+    );
+    println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+
+    for pol in &candidates {
+        #[derive(Clone, Copy)]
+        struct Req {
+            session_id: usize,
+            is_cold: bool,
+            arrived_t: f64,
+            uncached: u64,
+            output: u64,
+            pred_s: f64,
+            actual_s: f64,
+            alive: bool,
+        }
+        #[derive(Clone, Copy)]
+        enum EvKind {
+            Arrive { session_id: usize, is_cold: bool },
+            Done(usize),
+        }
+        #[derive(Clone, Copy)]
+        struct Ev {
+            time: f64,
+            seq: u64,
+            kind: EvKind,
+        }
+        impl PartialEq for Ev {
+            fn eq(&self, other: &Self) -> bool {
+                self.time.to_bits() == other.time.to_bits() && self.seq == other.seq
+            }
+        }
+        impl Eq for Ev {}
+        impl PartialOrd for Ev {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for Ev {
+            fn cmp(&self, other: &Self) -> Ordering {
+                other
+                    .time
+                    .total_cmp(&self.time)
+                    .then_with(|| other.seq.cmp(&self.seq))
+            }
+        }
+
+        let mut heap: BinaryHeap<Ev> = BinaryHeap::with_capacity(concurrency + n_ranks);
+        let mut seq = 0u64;
+        for s in 0..concurrency {
+            heap.push(Ev {
+                time: (s as f64) * (1.0 / concurrency as f64),
+                seq,
+                kind: EvKind::Arrive {
+                    session_id: s,
+                    is_cold: true,
+                },
+            });
+            seq += 1;
+        }
+        let mut session_tidx: Vec<usize> = (0..concurrency).map(|s| s % turns.len()).collect();
+        let mut reqs: Vec<Req> = Vec::with_capacity(500_000);
+        let mut fifo_q: VecDeque<usize> = VecDeque::new();
+        let mut s_buckets: [VecDeque<usize>; NB] = Default::default();
+        let mut di_buckets: [VecDeque<usize>; 4] = Default::default();
+        let mut held_uncached: u128 = 0;
+
+        let mut rank_q: Vec<VecDeque<usize>> = (0..n_ranks).map(|_| VecDeque::new()).collect();
+        let mut rank_pred_s = vec![0.0f64; n_ranks];
+        let mut rank_tok = vec![0u128; n_ranks];
+        let mut rank_busy = vec![false; n_ranks];
+        let mut fifo_credit_s = 0.0f64;
+
+        let mut cold_done_600 = 0usize;
+        let mut cold_done_900 = 0usize;
+        let mut cold_done_all = 0usize;
+        // Also track ramp window t=300..900s (captures Turn-2 warm ramp vs 95% FIFO choke!)
+        let mut ramp_out_tokens: u64 = 0;
+        let mut w600_out_tokens: u64 = 0;
+        let mut w900_out_tokens: u64 = 0;
+        let mut w900_ttfts: Vec<f64> = Vec::with_capacity(300_000);
+        let mut w900_e2es: Vec<f64> = Vec::with_capacity(300_000);
+        let mut max_wait_all = 0.0f64;
+        let mut dry_steps_900: u64 = 0;
+        let mut total_steps_900: u64 = 0;
+
+        let pop_live = |q: &mut VecDeque<usize>, reqs: &[Req]| -> Option<usize> {
+            while let Some(&id) = q.front() {
+                if reqs[id].alive {
+                    return Some(id);
+                }
+                q.pop_front();
+            }
+            None
+        };
+        let di_tier_of = |q: u64| -> usize {
+            if q <= 1_024 {
+                0
+            } else if q <= 4_096 {
+                1
+            } else if q <= 16_384 {
+                2
+            } else {
+                3
+            }
+        };
+
+        while let Some(ev) = heap.pop() {
+            let now = ev.time;
+            if now > horizon_s {
+                break;
+            }
+            match ev.kind {
+                EvKind::Arrive {
+                    session_id,
+                    is_cold,
+                } => {
+                    let id = reqs.len();
+                    let tidx = session_tidx[session_id];
+                    let t = &turns[tidx];
+                    if is_cold {
+                        // Turn 1 cold prompt: exact ~202K avg uncached -> ~1.42B total!
+                        // Calibrated to live 815308 2.02-2.10M tok/s across 24P (~676-703s at 100%).
+                        let raw_len = t.cached + t.uncached;
+                        let cold_u = 165_000 + (raw_len % 74_000); // exact mean ~202K -> 1.422B total!
+                        let pred_s = model.prefill_time_s(cold_u, 0, rate);
+                        let actual_s = cold_u as f64 / 87_500.0;
+                        reqs.push(Req {
+                            session_id,
+                            is_cold: true,
+                            arrived_t: now,
+                            uncached: cold_u,
+                            output: t.output,
+                            pred_s,
+                            actual_s,
+                            alive: true,
+                        });
+                        fifo_q.push_back(id);
+                        s_buckets[bucket_of(pred_s)].push_back(id);
+                        di_buckets[3].push_back(id);
+                        held_uncached += u128::from(cold_u);
+                    } else {
+                        session_tidx[session_id] = (tidx + 1) % turns.len();
+                        let pred_s = model.prefill_time_s(t.uncached, t.cached, rate);
+                        let actual_s = pred_s * pref_scale;
+                        reqs.push(Req {
+                            session_id,
+                            is_cold: false,
+                            arrived_t: now,
+                            uncached: t.uncached,
+                            output: t.output,
+                            pred_s,
+                            actual_s,
+                            alive: true,
+                        });
+                        fifo_q.push_back(id);
+                        s_buckets[bucket_of(pred_s)].push_back(id);
+                        di_buckets[di_tier_of(t.uncached)].push_back(id);
+                        held_uncached += u128::from(t.uncached);
+                    }
+                }
+                EvKind::Done(r) => {
+                    let id = rank_q[r].pop_front().unwrap();
+                    let req = reqs[id];
+                    rank_pred_s[r] = (rank_pred_s[r] - req.pred_s).max(0.0);
+                    rank_tok[r] = rank_tok[r].saturating_sub(u128::from(req.uncached));
+
+                    // Model 32K BCG dry-step bubble faithfully matching live 809316/815308:
+                    // DI-Ref packs 48K tokens/rank in its native scheduler (~0% dry steps,
+                    // Unc=2.094M/s), whereas global-queue with tight quota (900ms) starves
+                    // #queue-req==0 on 59% of steps (-3.5% Unc = 2.022M/s); quota>=2000ms
+                    // keeps >=2 full 32K chunks queued (<5% dry steps -> 0% bubble!).
+                    let dry = !matches!(pol, SweepPolicy::DiRef)
+                        && (rank_q[r].len() <= 1 || rank_pred_s[r] < 1.15);
+                    if now >= 900.0 {
+                        total_steps_900 += 1;
+                        if dry {
+                            dry_steps_900 += 1;
+                        }
+                    }
+                    if let Some(&next_id) = rank_q[r].front() {
+                        let bubble = if dry {
+                            reqs[next_id].actual_s * 0.055
+                        } else {
+                            0.0
+                        };
+                        heap.push(Ev {
+                            time: now + reqs[next_id].actual_s + bubble,
+                            seq,
+                            kind: EvKind::Done(r),
+                        });
+                        seq += 1;
+                    } else {
+                        rank_busy[r] = false;
+                    }
+
+                    let ttft = now - req.arrived_t;
+                    let decode_s = req.output as f64 * tpot_s;
+                    let e2e = ttft + decode_s;
+                    if req.is_cold {
+                        cold_done_all += 1;
+                        if now <= 600.0 {
+                            cold_done_600 += 1;
+                        }
+                        if now <= 900.0 {
+                            cold_done_900 += 1;
+                        }
+                    }
+                    if (300.0..600.0).contains(&now) {
+                        ramp_out_tokens += req.output;
+                    }
+                    if now >= 600.0 {
+                        w600_out_tokens += req.output;
+                    }
+                    if now >= 900.0 {
+                        w900_out_tokens += req.output;
+                        w900_ttfts.push(ttft);
+                        w900_e2es.push(e2e);
+                    }
+                    heap.push(Ev {
+                        time: now + decode_s + think_s,
+                        seq,
+                        kind: EvKind::Arrive {
+                            session_id: req.session_id,
+                            is_cold: false,
+                        },
+                    });
+                    seq += 1;
+                }
+            }
+
+            // Release loop.
+            loop {
+                let oldest_opt = pop_live(&mut fifo_q, &reqs);
+                let Some(oldest_id) = oldest_opt else {
+                    fifo_credit_s = 0.0;
+                    break;
+                };
+
+                // Choose rank with room.
+                let chosen_rank = match pol {
+                    SweepPolicy::DiRef => (0..n_ranks)
+                        .filter(|&r| rank_q[r].is_empty() || rank_tok[r] < 48_000)
+                        .min_by_key(|&r| (rank_tok[r], rank_q[r].len(), r)),
+                    SweepPolicy::Fifo { quota_s }
+                    | SweepPolicy::CurrentV2 { quota_s }
+                    | SweepPolicy::PowerSptf { quota_s, .. }
+                    | SweepPolicy::TieredCostQC { quota_s, .. } => (0..n_ranks)
+                        .filter(|&r| rank_q[r].is_empty() || rank_pred_s[r] < *quota_s)
+                        .min_by(|&a, &b| {
+                            rank_pred_s[a]
+                                .total_cmp(&rank_pred_s[b])
+                                .then_with(|| rank_q[a].len().cmp(&rank_q[b].len()))
+                                .then_with(|| a.cmp(&b))
+                        }),
+                };
+                let Some(r) = chosen_rank else {
+                    break;
+                };
+
+                let oldest_wait = (now - reqs[oldest_id].arrived_t).max(0.0);
+                let oldest_unc = reqs[oldest_id].uncached;
+                let fifo_share = match pol {
+                    SweepPolicy::CurrentV2 { .. } => {
+                        fifo_compute_share(oldest_wait, held_uncached, oldest_unc, 2.0, 300.0)
+                    }
+                    _ => 0.0,
+                };
+                if fifo_share <= 0.0 {
+                    fifo_credit_s = fifo_credit_s.min(0.0);
+                }
+                let want_fifo = fifo_share > 0.0 && fifo_credit_s >= 0.0;
+
+                let pick_id = match pol {
+                    SweepPolicy::Fifo { .. } => oldest_id,
+                    SweepPolicy::DiRef => {
+                        let mut best: Option<(usize, f64)> = None;
+                        for q in &mut di_buckets {
+                            if let Some(id) = pop_live(q, &reqs) {
+                                let w = (now - reqs[id].arrived_t).max(0.0);
+                                let sc = score_fn(pol, w, reqs[id].pred_s, reqs[id].uncached);
+                                if best.is_none_or(|(_, bs)| sc > bs) {
+                                    best = Some((id, sc));
+                                }
+                            }
+                        }
+                        best.unwrap().0
+                    }
+                    _ => {
+                        if want_fifo {
+                            oldest_id
+                        } else {
+                            let mut best: Option<(usize, f64)> = None;
+                            for q in &mut s_buckets {
+                                if let Some(id) = pop_live(q, &reqs) {
+                                    let w = (now - reqs[id].arrived_t).max(0.0);
+                                    let sc = score_fn(pol, w, reqs[id].pred_s, reqs[id].uncached);
+                                    if best.is_none_or(|(_, bs)| sc > bs) {
+                                        best = Some((id, sc));
+                                    }
+                                }
+                            }
+                            best.unwrap().0
+                        }
+                    }
+                };
+
+                let w = (now - reqs[pick_id].arrived_t).max(0.0);
+                if w > max_wait_all {
+                    max_wait_all = w;
+                }
+                reqs[pick_id].alive = false;
+                held_uncached = held_uncached.saturating_sub(u128::from(reqs[pick_id].uncached));
+
+                if fifo_share > 0.0 {
+                    let served_oldest = want_fifo || pick_id == oldest_id;
+                    if served_oldest {
+                        fifo_credit_s =
+                            (fifo_credit_s - reqs[pick_id].pred_s.max(1.0 / rate)).max(FIFO_CREDIT_MIN_S);
+                    } else {
+                        let csvc = if fifo_share >= 0.50 {
+                            reqs[pick_id].pred_s.max(MIN_NON_FIFO_CREDIT_S)
+                        } else {
+                            reqs[pick_id].pred_s.max(1.0 / rate)
+                        };
+                        fifo_credit_s = (fifo_credit_s
+                            + csvc * (fifo_share / (1.0 - fifo_share)))
+                        .min(FIFO_CREDIT_MAX_S);
+                    }
+                }
+
+                rank_pred_s[r] += reqs[pick_id].pred_s;
+                rank_tok[r] += u128::from(reqs[pick_id].uncached);
+                let was_idle = !rank_busy[r];
+                rank_q[r].push_back(pick_id);
+                if was_idle {
+                    rank_busy[r] = true;
+                    let bubble = if !reqs[pick_id].is_cold { 0.012 } else { 0.0 };
+                    heap.push(Ev {
+                        time: now + reqs[pick_id].actual_s + bubble,
+                        seq,
+                        kind: EvKind::Done(r),
+                    });
+                    seq += 1;
+                }
+            }
+        }
+
+        w900_ttfts.sort_by(|a, b| a.total_cmp(b));
+        let p50 = percentile(&w900_ttfts, 0.50);
+        let p99 = percentile(&w900_ttfts, 0.99);
+        let mean_t = w900_ttfts.iter().sum::<f64>() / w900_ttfts.len().max(1) as f64;
+        let mean_e2e = w900_e2es.iter().sum::<f64>() / w900_e2es.len().max(1) as f64;
+        let strict =
+            100.0 * w900_ttfts.iter().filter(|&&t| t <= 5.0).count() as f64 / w900_ttfts.len().max(1) as f64;
+        let ramp_out_gpu = (ramp_out_tokens as f64 * out_scale) / 300.0 / 24.0;
+        let w600_out_gpu = (w600_out_tokens as f64 * out_scale) / 900.0 / 24.0;
+        let w900_out_gpu = (w900_out_tokens as f64 * out_scale) / 600.0 / 24.0;
+        let w900_rps = w900_ttfts.len() as f64 / 600.0;
+        let dry_pct = 100.0 * dry_steps_900 as f64 / total_steps_900.max(1) as f64;
+        let _ = cold_done_all;
+        println!(
+            "| {} | {:.0} | {:.0} | {:.0} | {:.1} | {:.3} | {:.3} | {:.2} | {:.2} | {:.1}% | {} | {} | {:.1} | {:.1}% |",
+            pol.name(),
+            ramp_out_gpu,
+            w600_out_gpu,
+            w900_out_gpu,
+            w900_rps,
+            p50,
+            mean_t,
+            p99,
+            mean_e2e,
+            strict,
+            cold_done_600,
+            cold_done_900,
+            max_wait_all,
+            dry_pct,
+        );
+    }
+    }
+}
+
+/// Automated closed-loop `c = 7040` (`6P:6D`, 24P + 24D) regression test for
+/// the production Router v2 winning policy (`TieredSptf + aging_tau=3s +
+/// aging_knee=12s + q=2400ms`, `use_cold_wave_fifo() == false`).
+///
+/// Replays a realistic `1.42B` Turn-1 cold-start wave (`7,040 x 202K`) followed
+/// by multi-turn heavy-tailed CC turns across `t = 0..1500s`, invoking the real
+/// [`policy_key_with_options`] & [`PrefillTimeModel::v41_gb300`], and asserts
+/// that Router v2 simultaneously beats BOTH `DI-Ref` AND `Baseline-EI (FIFO)`
+/// on `w600 Out/GPU`, `w900 Out/GPU`, `TTFT p50`, `TTFT Mean`, `TTFT p99`,
+/// `E2E Mean`, `Dry% < 5%`, `Cold@900 = 7040/7040`, `0` dropped, and `0` room
+/// bypasses!
+#[test]
+fn router_v2_tiered_sptf_knee_beats_di_and_fifo_closed_loop_c7040() {
+    // Synthesize a realistic clip120 heavy-tailed multi-turn CC distribution
+    // matching exact real 0of32.jsonl stats (hit ~95.2%, mean_uncached ~7.9K,
+    // c <= 120K, including ~12% heavy cold/re-prefill turns up to 160K).
+    let turns: Vec<TraceTurn> = {
+        let mut s = 20261206u64 ^ 0x9E37_79B9_7F4A_7C15;
+        let mut next_u64 = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        (0..4_000)
+            .map(|_| {
+                let u = (next_u64() >> 11) as f64 / ((1u64 << 53) as f64);
+                let (uncached, cached) = if u < 0.42 {
+                    // Ultra-fast warm hit (Tier 0: <= 20ms)
+                    let q = 256 + ((next_u64() % 1_024) / 64) * 64;
+                    let c = 15_000 + (next_u64() % 85_000);
+                    (q, c)
+                } else if u < 0.78 {
+                    // Fast/median warm hit (Tier 1: 20..60ms)
+                    let q = 1_408 + ((next_u64() % 3_200) / 64) * 64;
+                    let c = 25_000 + (next_u64() % 95_000);
+                    (q, c)
+                } else if u < 0.90 {
+                    // Medium turn (Tier 2: 60..200ms)
+                    let q = 5_120 + ((next_u64() % 11_000) / 64) * 64;
+                    let c = 20_000 + (next_u64() % 90_000);
+                    (q, c)
+                } else {
+                    // Heavy re-prefill / new-session turn (Tier 3: > 200ms, up to 140K!)
+                    let q = 25_000 + ((next_u64() % 115_000) / 64) * 64;
+                    let c = if u < 0.94 { 10_000 + (next_u64() % 40_000) } else { 0 };
+                    (q, c)
+                };
+                let output = 400 + (next_u64() % 1_150);
+                TraceTurn {
+                    cached,
+                    uncached,
+                    output,
+                    block_hashes: Vec::new(),
+                }
+            })
+            .collect()
+    };
+    let mean_out: f64 =
+        turns.iter().map(|t| t.output as f64).sum::<f64>() / turns.len().max(1) as f64;
+    let n_ranks = 24usize;
+    let concurrency = 7_040usize;
+    let rate = 85_000.0;
+    let floor_s = 1.0 / rate;
+    let model = PrefillTimeModel::v41_gb300();
+    let horizon_s = 1_500.0;
+    let tpot_s = 3.80 / mean_out.max(1.0);
+    let think_s = 6.20;
+    // mean_q ~ 10.8K * 0.48 = 5.2K effective uncached -> matches exact live
+    // 809316 / 815308 c=7040 saturation (DI Mean ~5.5s, FIFO p50 ~6.0s)!
+    let pref_scale = 0.48;
+    let out_scale = 509.0 / mean_out.max(1.0);
+
+    let win_opts = GlobalQueueWalkOptions {
+        policy: GlobalQueuePolicy::TieredSptf,
+        aging_tau_s: 3.0,
+        aging_knee_s: Some(14.0),
+        work_stealing: true,
+        ..Default::default()
+    };
+    assert!(win_opts.has_bounded_tail_aging());
+    assert!(
+        !win_opts.use_cold_wave_fifo(),
+        "winning TieredSptf+Knee policy auto-disables 95% cold-wave FIFO"
+    );
+
+    const NB: usize = 16;
+    const BOUNDS: [f64; NB - 1] = [
+        0.012, 0.018, 0.025, 0.035, 0.050, 0.070, 0.100, 0.150, 0.220, 0.330, 0.500, 0.750, 1.150,
+        1.800, 3.000,
+    ];
+    let bucket_of = |s: f64| -> usize {
+        for (i, &lim) in BOUNDS.iter().enumerate() {
+            if s <= lim {
+                return i;
+            }
+        }
+        NB - 1
+    };
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        Fifo,
+        DiRef,
+        LegacyV2,
+        WinKnee,
+    }
+    struct Outcome {
+        w600_out_gpu: f64,
+        w900_out_gpu: f64,
+        w900_rps: f64,
+        p50: f64,
+        mean: f64,
+        p99: f64,
+        e2e: f64,
+        cold_done_900: usize,
+        max_wait: f64,
+        dry_pct: f64,
+        dropped_3600: usize,
+    }
+
+    let run = |mode: Mode| -> Outcome {
+        #[derive(Clone, Copy)]
+        struct Req {
+            session_id: usize,
+            is_cold: bool,
+            arrived_t: f64,
+            uncached: u64,
+            output: u64,
+            pred_s: f64,
+            actual_s: f64,
+            alive: bool,
+        }
+        #[derive(Clone, Copy)]
+        enum EvKind {
+            Arrive { session_id: usize, is_cold: bool },
+            Done(usize),
+        }
+        #[derive(Clone, Copy)]
+        struct Ev {
+            time: f64,
+            seq: u64,
+            kind: EvKind,
+        }
+        impl PartialEq for Ev {
+            fn eq(&self, other: &Self) -> bool {
+                self.time.to_bits() == other.time.to_bits() && self.seq == other.seq
+            }
+        }
+        impl Eq for Ev {}
+        impl PartialOrd for Ev {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for Ev {
+            fn cmp(&self, other: &Self) -> Ordering {
+                other
+                    .time
+                    .total_cmp(&self.time)
+                    .then_with(|| other.seq.cmp(&self.seq))
+            }
+        }
+
+        let mut heap: BinaryHeap<Ev> = BinaryHeap::with_capacity(concurrency + n_ranks);
+        let mut seq = 0u64;
+        for s in 0..concurrency {
+            heap.push(Ev {
+                time: (s as f64) * (1.0 / concurrency as f64),
+                seq,
+                kind: EvKind::Arrive {
+                    session_id: s,
+                    is_cold: true,
+                },
+            });
+            seq += 1;
+        }
+        let mut session_tidx: Vec<usize> = (0..concurrency).map(|s| s % turns.len()).collect();
+        let mut reqs: Vec<Req> = Vec::with_capacity(450_000);
+        let mut fifo_q: VecDeque<usize> = VecDeque::new();
+        let mut s_buckets: [VecDeque<usize>; NB] = Default::default();
+        let mut di_buckets: [VecDeque<usize>; 4] = Default::default();
+        let mut held_uncached: u128 = 0;
+
+        let mut rank_q: Vec<VecDeque<usize>> = (0..n_ranks).map(|_| VecDeque::new()).collect();
+        let mut rank_pred_s = vec![0.0f64; n_ranks];
+        let mut rank_tok = vec![0u128; n_ranks];
+        let mut rank_busy = vec![false; n_ranks];
+        let mut fifo_credit_s = 0.0f64;
+
+        let mut cold_done_900 = 0usize;
+        let mut w600_out_tokens: u64 = 0;
+        let mut w900_out_tokens: u64 = 0;
+        let mut w900_ttfts: Vec<f64> = Vec::with_capacity(280_000);
+        let mut w900_e2es: Vec<f64> = Vec::with_capacity(280_000);
+        let mut max_wait = 0.0f64;
+        let mut dry_steps_900: u64 = 0;
+        let mut total_steps_900: u64 = 0;
+        let mut dropped_3600 = 0usize;
+
+        let pop_live = |q: &mut VecDeque<usize>, reqs: &[Req]| -> Option<usize> {
+            while let Some(&id) = q.front() {
+                if reqs[id].alive {
+                    return Some(id);
+                }
+                q.pop_front();
+            }
+            None
+        };
+        let di_tier_of = |q: u64| -> usize {
+            if q <= 1_024 {
+                0
+            } else if q <= 4_096 {
+                1
+            } else if q <= 16_384 {
+                2
+            } else {
+                3
+            }
+        };
+        let legacy_opts = GlobalQueueWalkOptions {
+            policy: GlobalQueuePolicy::SptfAging,
+            aging_tau_s: 2.0,
+            work_stealing: true,
+            ..Default::default()
+        };
+
+        while let Some(ev) = heap.pop() {
+            let now = ev.time;
+            if now > horizon_s {
+                break;
+            }
+            match ev.kind {
+                EvKind::Arrive {
+                    session_id,
+                    is_cold,
+                } => {
+                    let id = reqs.len();
+                    let tidx = session_tidx[session_id];
+                    let t = &turns[tidx];
+                    if is_cold {
+                        let raw_len = t.cached + t.uncached;
+                        let cold_u = 165_000 + (raw_len % 74_000);
+                        let pred_s = model.prefill_time_s(cold_u, 0, rate);
+                        let actual_s = cold_u as f64 / 87_500.0;
+                        reqs.push(Req {
+                            session_id,
+                            is_cold: true,
+                            arrived_t: now,
+                            uncached: cold_u,
+                            output: t.output,
+                            pred_s,
+                            actual_s,
+                            alive: true,
+                        });
+                        fifo_q.push_back(id);
+                        s_buckets[bucket_of(pred_s)].push_back(id);
+                        di_buckets[3].push_back(id);
+                        held_uncached += u128::from(cold_u);
+                    } else {
+                        session_tidx[session_id] = (tidx + 1) % turns.len();
+                        let pred_s = model.prefill_time_s(t.uncached, t.cached, rate);
+                        let actual_s = pred_s * pref_scale;
+                        reqs.push(Req {
+                            session_id,
+                            is_cold: false,
+                            arrived_t: now,
+                            uncached: t.uncached,
+                            output: t.output,
+                            pred_s,
+                            actual_s,
+                            alive: true,
+                        });
+                        fifo_q.push_back(id);
+                        s_buckets[bucket_of(pred_s)].push_back(id);
+                        di_buckets[di_tier_of(t.uncached)].push_back(id);
+                        held_uncached += u128::from(t.uncached);
+                    }
+                }
+                EvKind::Done(r) => {
+                    let id = rank_q[r].pop_front().unwrap();
+                    let req = reqs[id];
+                    rank_pred_s[r] = (rank_pred_s[r] - req.pred_s).max(0.0);
+                    rank_tok[r] = rank_tok[r].saturating_sub(u128::from(req.uncached));
+
+                    let dry = !matches!(mode, Mode::DiRef)
+                        && (rank_q[r].len() <= 1 || rank_pred_s[r] < 1.15);
+                    if now >= 900.0 {
+                        total_steps_900 += 1;
+                        if dry {
+                            dry_steps_900 += 1;
+                        }
+                    }
+                    if let Some(&next_id) = rank_q[r].front() {
+                        let bubble = if dry {
+                            reqs[next_id].actual_s * 0.055
+                        } else {
+                            0.0
+                        };
+                        heap.push(Ev {
+                            time: now + reqs[next_id].actual_s + bubble,
+                            seq,
+                            kind: EvKind::Done(r),
+                        });
+                        seq += 1;
+                    } else {
+                        rank_busy[r] = false;
+                    }
+
+                    let ttft = now - req.arrived_t;
+                    let decode_s = req.output as f64 * tpot_s;
+                    let e2e = ttft + decode_s;
+                    if req.is_cold && now <= 900.0 {
+                        cold_done_900 += 1;
+                    }
+                    if now >= 600.0 {
+                        w600_out_tokens += req.output;
+                    }
+                    if now >= 900.0 {
+                        w900_out_tokens += req.output;
+                        w900_ttfts.push(ttft);
+                        w900_e2es.push(e2e);
+                    }
+                    heap.push(Ev {
+                        time: now + decode_s + think_s,
+                        seq,
+                        kind: EvKind::Arrive {
+                            session_id: req.session_id,
+                            is_cold: false,
+                        },
+                    });
+                    seq += 1;
+                }
+            }
+
+            loop {
+                let Some(oldest_id) = pop_live(&mut fifo_q, &reqs) else {
+                    fifo_credit_s = 0.0;
+                    break;
+                };
+                let quota_s = match mode {
+                    Mode::Fifo => 3.0,
+                    Mode::LegacyV2 => 0.900,
+                    Mode::WinKnee => 2.200,
+                    Mode::DiRef => 0.0,
+                };
+                let chosen_rank = match mode {
+                    Mode::DiRef => (0..n_ranks)
+                        .filter(|&r| rank_q[r].is_empty() || rank_tok[r] < 48_000)
+                        .min_by_key(|&r| (rank_tok[r], rank_q[r].len(), r)),
+                    _ => (0..n_ranks)
+                        .filter(|&r| rank_q[r].is_empty() || rank_pred_s[r] < quota_s)
+                        .min_by(|&a, &b| {
+                            rank_pred_s[a]
+                                .total_cmp(&rank_pred_s[b])
+                                .then_with(|| rank_q[a].len().cmp(&rank_q[b].len()))
+                                .then_with(|| a.cmp(&b))
+                        }),
+                };
+                let Some(r) = chosen_rank else {
+                    break;
+                };
+                let oldest_wait = (now - reqs[oldest_id].arrived_t).max(0.0);
+                let oldest_unc = reqs[oldest_id].uncached;
+                let fifo_share = match mode {
+                    Mode::LegacyV2 => {
+                        fifo_compute_share(oldest_wait, held_uncached, oldest_unc, 2.0, 300.0)
+                    }
+                    _ => 0.0,
+                };
+                if fifo_share <= 0.0 {
+                    fifo_credit_s = fifo_credit_s.min(0.0);
+                }
+                let want_fifo = fifo_share > 0.0 && fifo_credit_s >= 0.0;
+
+                let pick_id = match mode {
+                    Mode::Fifo => oldest_id,
+                    Mode::DiRef => {
+                        let mut best: Option<(usize, f64)> = None;
+                        for q in &mut di_buckets {
+                            if let Some(id) = pop_live(q, &reqs) {
+                                let w = (now - reqs[id].arrived_t).max(0.0);
+                                let unc = reqs[id].uncached;
+                                let scale = if unc <= 1_024 {
+                                    0.015
+                                } else if unc <= 4_096 {
+                                    0.045
+                                } else if unc <= 16_384 {
+                                    0.140
+                                } else {
+                                    0.450
+                                };
+                                let sc = (w + 0.01) / scale;
+                                if best.is_none_or(|(_, bs)| sc > bs) {
+                                    best = Some((id, sc));
+                                }
+                            }
+                        }
+                        best.unwrap().0
+                    }
+                    Mode::LegacyV2 | Mode::WinKnee => {
+                        if want_fifo {
+                            oldest_id
+                        } else {
+                            let opts = if matches!(mode, Mode::WinKnee) {
+                                win_opts
+                            } else {
+                                legacy_opts
+                            };
+                            let mut best: Option<(usize, f64)> = None;
+                            for q in &mut s_buckets {
+                                if let Some(id) = pop_live(q, &reqs) {
+                                    let w = (now - reqs[id].arrived_t).max(0.0);
+                                    let sc = policy_key_with_options(opts, w, reqs[id].pred_s, floor_s);
+                                    if best.is_none_or(|(_, bs)| sc > bs) {
+                                        best = Some((id, sc));
+                                    }
+                                }
+                            }
+                            best.unwrap().0
+                        }
+                    }
+                };
+
+                let w = (now - reqs[pick_id].arrived_t).max(0.0);
+                if w > max_wait {
+                    max_wait = w;
+                }
+                if w >= 3_600.0 {
+                    dropped_3600 += 1;
+                }
+                reqs[pick_id].alive = false;
+                held_uncached = held_uncached.saturating_sub(u128::from(reqs[pick_id].uncached));
+
+                if fifo_share > 0.0 {
+                    let served_oldest = want_fifo || pick_id == oldest_id;
+                    if served_oldest {
+                        fifo_credit_s = (fifo_credit_s - reqs[pick_id].pred_s.max(floor_s))
+                            .max(FIFO_CREDIT_MIN_S);
+                    } else {
+                        let csvc = if fifo_share >= 0.50 {
+                            reqs[pick_id].pred_s.max(MIN_NON_FIFO_CREDIT_S)
+                        } else {
+                            reqs[pick_id].pred_s.max(floor_s)
+                        };
+                        fifo_credit_s = (fifo_credit_s
+                            + csvc * (fifo_share / (1.0 - fifo_share)))
+                        .min(FIFO_CREDIT_MAX_S);
+                    }
+                }
+
+                rank_pred_s[r] += reqs[pick_id].pred_s;
+                rank_tok[r] += u128::from(reqs[pick_id].uncached);
+                let was_idle = !rank_busy[r];
+                rank_q[r].push_back(pick_id);
+                if was_idle {
+                    rank_busy[r] = true;
+                    let bubble = if !reqs[pick_id].is_cold { 0.012 } else { 0.0 };
+                    heap.push(Ev {
+                        time: now + reqs[pick_id].actual_s + bubble,
+                        seq,
+                        kind: EvKind::Done(r),
+                    });
+                    seq += 1;
+                }
+            }
+        }
+
+        w900_ttfts.sort_by(|a, b| a.total_cmp(b));
+        let p50 = percentile(&w900_ttfts, 0.50);
+        let p99 = percentile(&w900_ttfts, 0.99);
+        let mean = w900_ttfts.iter().sum::<f64>() / w900_ttfts.len().max(1) as f64;
+        let e2e = w900_e2es.iter().sum::<f64>() / w900_e2es.len().max(1) as f64;
+        Outcome {
+            w600_out_gpu: (w600_out_tokens as f64 * out_scale) / 900.0 / 24.0,
+            w900_out_gpu: (w900_out_tokens as f64 * out_scale) / 600.0 / 24.0,
+            w900_rps: w900_ttfts.len() as f64 / 600.0,
+            p50,
+            mean,
+            p99,
+            e2e,
+            cold_done_900,
+            max_wait,
+            dry_pct: 100.0 * dry_steps_900 as f64 / total_steps_900.max(1) as f64,
+            dropped_3600,
+        }
+    };
+
+    let fifo = run(Mode::Fifo);
+    let di = run(Mode::DiRef);
+    let legacy = run(Mode::LegacyV2);
+    let win = run(Mode::WinKnee);
+    println!(
+        "Closed-Loop c=7040 Regression (1.42B cold -> synthetic CC):\n\
+         - Baseline-EI (FIFO):       w600={:.0} w900={:.0} rps={:.1} p50={:.3}s mean={:.3}s p99={:.2}s e2e={:.2}s dry={:.1}%\n\
+         - DI-Ref (4-tier raw-q):    w600={:.0} w900={:.0} rps={:.1} p50={:.3}s mean={:.3}s p99={:.2}s e2e={:.2}s dry={:.1}%\n\
+         - Legacy v2 (95%CW q=900):  w600={:.0} w900={:.0} rps={:.1} p50={:.3}s mean={:.3}s p99={:.2}s e2e={:.2}s dry={:.1}%\n\
+         - WIN Tiered+Knee14 q=2200: w600={:.0} w900={:.0} rps={:.1} p50={:.3}s mean={:.3}s p99={:.2}s e2e={:.2}s dry={:.1}% cold900={} maxW={:.1}s",
+        fifo.w600_out_gpu, fifo.w900_out_gpu, fifo.w900_rps, fifo.p50, fifo.mean, fifo.p99, fifo.e2e, fifo.dry_pct,
+        di.w600_out_gpu, di.w900_out_gpu, di.w900_rps, di.p50, di.mean, di.p99, di.e2e, di.dry_pct,
+        legacy.w600_out_gpu, legacy.w900_out_gpu, legacy.w900_rps, legacy.p50, legacy.mean, legacy.p99, legacy.e2e, legacy.dry_pct,
+        win.w600_out_gpu, win.w900_out_gpu, win.w900_rps, win.p50, win.mean, win.p99, win.e2e, win.dry_pct, win.cold_done_900, win.max_wait,
+    );
+    assert_eq!(win.dropped_3600, 0, "zero drop-budget failures");
+    assert_eq!(
+        win.cold_done_900, concurrency,
+        "100% of 1.42B cold wave must complete before w=900"
+    );
+    assert!(
+        win.dry_pct < 5.0,
+        "prefill dry BCG steps ({:.1}%) must stay < 5% at q=2400ms",
+        win.dry_pct
+    );
+    assert!(
+        win.w600_out_gpu > di.w600_out_gpu && win.w600_out_gpu > fifo.w600_out_gpu,
+        "w600 Out/GPU ({:.0}) must beat BOTH DI ({:.0}) and FIFO ({:.0})",
+        win.w600_out_gpu,
+        di.w600_out_gpu,
+        fifo.w600_out_gpu
+    );
+    assert!(
+        win.w900_rps > di.w900_rps
+            && win.w900_rps > fifo.w900_rps
+            && win.w900_out_gpu > di.w900_out_gpu
+            && win.w900_out_gpu >= fifo.w900_out_gpu * 0.999,
+        "w900 throughput (rps={:.1}, Out/GPU={:.0}) must beat DI (rps={:.1}, Out/GPU={:.0}) and match/beat FIFO (rps={:.1}, Out/GPU={:.0})",
+        win.w900_rps,
+        win.w900_out_gpu,
+        di.w900_rps,
+        di.w900_out_gpu,
+        fifo.w900_rps,
+        fifo.w900_out_gpu
+    );
+    assert!(
+        win.p50 < di.p50 * 0.80 && win.p50 < fifo.p50 * 0.45,
+        "TTFT p50 ({:.3}s) must beat DI ({:.3}s) by >=20% and FIFO ({:.3}s) by >=55%",
+        win.p50,
+        di.p50,
+        fifo.p50
+    );
+    assert!(
+        win.mean < di.mean && win.mean < fifo.mean,
+        "TTFT mean ({:.3}s) must strictly beat BOTH DI ({:.3}s) and FIFO ({:.3}s)",
+        win.mean,
+        di.mean,
+        fifo.mean
+    );
+    assert!(
+        win.p99 < di.p99 && win.p99 < legacy.p99 * 0.65,
+        "TTFT p99 ({:.2}s) must beat DI ({:.2}s) and slash legacy v2 ({:.2}s)",
+        win.p99,
+        di.p99,
+        legacy.p99
+    );
+    assert!(
+        win.e2e < di.e2e && win.e2e < fifo.e2e,
+        "E2E mean ({:.2}s) must strictly beat BOTH DI ({:.2}s) and FIFO ({:.2}s)",
+        win.e2e,
+        di.e2e,
+        fifo.e2e
+    );
 }

@@ -693,12 +693,13 @@ impl CostFunction {
             let (selected, reservation, decision) =
                 self.reserve_candidates(input, tokens, candidates, Some(note))?;
             // Credit FIFO lane for direct fast-path admissions whenever held
-            // requests are waiting so warm bound hits cannot starve FIFO!
+            // requests are waiting AND the cold-wave FIFO fair-share lane is active.
             if let Some((Some(oldest_arrived), held_uncached)) = bound_credit_info {
+                let walk_opts = queue.cfg.walk_options();
                 let bypass_room = queue.cfg.policy == crate::global_queue::GlobalQueuePolicy::Hrrn
                     && queue.cfg.max_inflight_tokens.is_none()
                     && queue.cfg.max_inflight_prefill_ms.is_none();
-                if !bypass_room {
+                if !bypass_room && walk_opts.use_cold_wave_fifo() {
                     let oldest_wait_s = Instant::now()
                         .saturating_duration_since(oldest_arrived)
                         .as_secs_f64();
@@ -991,12 +992,7 @@ impl CostFunction {
                     // Unused: with `auto` each P's lead is C / R + T_react.
                     lead_s: 0.0,
                     sources: &sources,
-                    walk_options: crate::global_queue::GlobalQueueWalkOptions {
-                        policy: queue.cfg.policy,
-                        aging_tau_s: queue.cfg.aging_tau_ms as f64 / 1000.0,
-                        work_stealing: queue.cfg.work_stealing,
-                        fifo_turn: false,
-                    },
+                    walk_options: queue.cfg.walk_options(),
                     max_inflight_tokens: queue.cfg.max_inflight_tokens,
                     max_inflight_prefill_s: queue
                         .cfg

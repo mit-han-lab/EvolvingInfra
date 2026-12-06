@@ -200,6 +200,27 @@ pub struct GlobalQueueWalkOptions {
     pub policy: GlobalQueuePolicy,
     /// Aging time constant in seconds for `SptfAging` and `TieredSptf`.
     pub aging_tau_s: f64,
+    /// Exponent `p` on `(waited / tau)^p` (`1.0` = linear aging; `> 1.0` =
+    /// superlinear bounded-tail aging).
+    pub aging_power: f64,
+    /// Optional piecewise quadratic tail-rescue knee in seconds: for
+    /// `waited <= knee`, aging follows pure `(1 + (waited / tau)^p)`; for
+    /// `waited > knee`, adds `((waited - knee) / 2.0)^2`, preserving maximum
+    /// `TTFT p50` gains on fast/median requests while hard-bounding steady-state
+    /// `TTFT p99` and smoothly draining cold-start waves without `95%` FIFO!
+    pub aging_knee_s: Option<f64>,
+    /// Optional lower floor (seconds) on effective service time `S_eff` in
+    /// `SptfAging`.
+    pub service_floor_s: Option<f64>,
+    /// Optional upper cap (seconds) on effective service time `S_eff` in
+    /// `SptfAging` (bounds `S_max / S_min` ratio).
+    pub service_cap_s: Option<f64>,
+    /// Optional explicit override for the compute-time cold-wave FIFO
+    /// fair-share lane. `None` (auto) disables the `95%` FIFO hammer whenever
+    /// bounded-tail aging (`aging_knee_s`, `aging_power > 1.0`, or
+    /// `service_cap_s`) is active, and keeps it on for legacy unbounded linear
+    /// `SptfAging` / `TieredSptf`.
+    pub cold_wave_fifo: Option<bool>,
     /// Work-stealing across all P ranks: if Pass 1 finds no held request whose
     /// preferred rank has room while at least one P rank DOES have room,
     /// release the highest-priority eligible held request to the lowest-cost P
@@ -211,11 +232,34 @@ pub struct GlobalQueueWalkOptions {
     pub fifo_turn: bool,
 }
 
+impl GlobalQueueWalkOptions {
+    /// True when any bounded-tail aging upgrade is active (`aging_knee_s`,
+    /// superlinear `aging_power > 1.0`, or `service_cap_s`).
+    #[inline]
+    pub fn has_bounded_tail_aging(self) -> bool {
+        self.aging_knee_s.is_some()
+            || self.aging_power > 1.0 + 1e-9
+            || self.service_cap_s.is_some()
+    }
+
+    /// Whether the compute-time cold-wave / wait FIFO fair-share lane is active.
+    #[inline]
+    pub fn use_cold_wave_fifo(self) -> bool {
+        self.cold_wave_fifo
+            .unwrap_or(!self.has_bounded_tail_aging())
+    }
+}
+
 impl Default for GlobalQueueWalkOptions {
     fn default() -> Self {
         Self {
             policy: GlobalQueuePolicy::Hrrn,
             aging_tau_s: DEFAULT_AGING_TAU_MS as f64 / 1000.0,
+            aging_power: 1.0,
+            aging_knee_s: None,
+            service_floor_s: None,
+            service_cap_s: None,
+            cold_wave_fifo: None,
             work_stealing: false,
             fifo_turn: false,
         }
@@ -516,18 +560,8 @@ pub fn service_tier(service_s: f64) -> usize {
     TIERED_SPTF_THRESHOLDS_S.len()
 }
 
-/// Priority score (larger goes first) for `policy`.
-///
-/// * `Hrrn`: legacy `(waited + S) / S`.
-/// * `SptfAging`: linear-aged SPTF, `(1 + waited / tau) / S` where
-///   `S = prefill_time_s(q, c)`. Pure `1 / S` on fresh arrivals (`w = 0`),
-///   with equilibrium wait scaling strictly linearly in `S` (preserving huge
-///   `p50` gains on CC workloads) while extreme `300x` cold-start outliers
-///   drain continuously via the compute-time FIFO fair-share lane once
-///   `oldest_wait >= FIFO_TRIGGER_TAU_MULT * tau`.
-/// * `TieredSptf`: 4-tier service-time separation (`<=20ms`, `<=60ms`,
-///   `<=200ms`, `>200ms`) with linear aging and fine `1 / S` tie-breaking
-///   inside each tier.
+/// Priority score (larger goes first) for `policy` with legacy default aging
+/// options (`aging_power = 1.0`, no knee, no service cap).
 pub fn policy_key(
     policy: GlobalQueuePolicy,
     waited_s: f64,
@@ -535,21 +569,80 @@ pub fn policy_key(
     floor_s: f64,
     aging_tau_s: f64,
 ) -> f64 {
+    policy_key_with_options(
+        GlobalQueueWalkOptions {
+            policy,
+            aging_tau_s,
+            ..Default::default()
+        },
+        waited_s,
+        service_s,
+        floor_s,
+    )
+}
+
+/// Priority score (larger goes first) parameterized by full
+/// [`GlobalQueueWalkOptions`]:
+///
+/// * `Hrrn`: legacy `(waited + S) / S`.
+/// * `SptfAging`: `(1 + (w / tau)^p + rescue(w)) / S_eff`, where
+///   `S_eff = S.clamp(service_floor, service_cap)`.
+/// * `TieredSptf`: 4-tier service-time separation (`<=20ms`, `<=60ms`,
+///   `<=200ms`, `>200ms`) keyed on true `prefill_time_s(q, c)` with
+///   `(1 + (w / tau)^p + rescue(w)) / tier_scale + 1e-4 / S`.
+///
+/// When `options.aging_knee_s = Some(k)` is configured, `rescue(w) = ((w - k) / 2)^2`
+/// for `w > k` (0 for `w <= k`), preserving pure fast-path `TTFT p50` gains
+/// while mathematically bounding steady-state `TTFT p99` and smoothly draining
+/// `1.42B`-token cold waves without a `95%` FIFO choke.
+#[inline]
+pub fn policy_key_with_options(
+    options: GlobalQueueWalkOptions,
+    waited_s: f64,
+    service_s: f64,
+    floor_s: f64,
+) -> f64 {
     let w = waited_s.max(0.0);
-    let s = service_s.max(floor_s);
-    match policy {
-        GlobalQueuePolicy::Hrrn => (w + s) / s,
-        GlobalQueuePolicy::SptfAging => {
-            let tau = aging_tau_s.max(1e-3);
-            let boost = (1.0 + w / tau).min(MAX_SPTF_AGE_BOOST);
-            boost / s
-        }
-        GlobalQueuePolicy::TieredSptf => {
-            let tau = aging_tau_s.max(1e-3);
-            let boost = (1.0 + w / tau).min(MAX_SPTF_AGE_BOOST);
-            let tier = service_tier(s);
-            let scale = TIERED_SPTF_SCALES_S[tier];
-            boost / scale + 1e-4 / s
+    let s_raw = service_s.max(floor_s);
+    match options.policy {
+        GlobalQueuePolicy::Hrrn => (w + s_raw) / s_raw,
+        GlobalQueuePolicy::SptfAging | GlobalQueuePolicy::TieredSptf => {
+            let tau = options.aging_tau_s.max(1e-3);
+            let age = w / tau;
+            let age_term = if (options.aging_power - 1.0).abs() <= 1e-9 {
+                age
+            } else {
+                age.powf(options.aging_power.max(1e-3)).min(1e30)
+            };
+            let rescue = match options.aging_knee_s {
+                Some(knee) if w > knee => {
+                    let over = (w - knee) * 0.5;
+                    (over * over).min(1e30)
+                }
+                _ => 0.0,
+            };
+            let raw_boost = 1.0 + age_term + rescue;
+            let boost = if options.has_bounded_tail_aging() {
+                raw_boost.min(1e30)
+            } else {
+                raw_boost.min(MAX_SPTF_AGE_BOOST)
+            };
+            match options.policy {
+                GlobalQueuePolicy::SptfAging => {
+                    let min_s = options.service_floor_s.map_or(floor_s, |f| f.max(floor_s));
+                    let s_eff = match options.service_cap_s {
+                        Some(cap) => service_s.clamp(min_s, cap.max(min_s)),
+                        None => service_s.max(min_s),
+                    };
+                    boost / s_eff
+                }
+                GlobalQueuePolicy::TieredSptf => {
+                    let tier = service_tier(s_raw);
+                    let scale = TIERED_SPTF_SCALES_S[tier];
+                    boost / scale + 1e-4 / s_raw
+                }
+                GlobalQueuePolicy::Hrrn => unreachable!(),
+            }
         }
     }
 }
@@ -711,7 +804,7 @@ pub fn walk_with_options(
     let keys: Vec<f64> = held
         .iter()
         .zip(&service_s)
-        .map(|(h, s)| policy_key(options.policy, h.waited_s, *s, floor_s, options.aging_tau_s))
+        .map(|(h, s)| policy_key_with_options(options, h.waited_s, *s, floor_s))
         .collect();
     let mut order: Vec<usize> = (0..held.len()).collect();
     if options.fifo_turn {
@@ -1406,7 +1499,7 @@ mod tests {
             policy: GlobalQueuePolicy::SptfAging,
             aging_tau_s: 2.0,
             work_stealing: false,
-            fifo_turn: false,
+            ..Default::default()
         };
         // Heavy cold miss (60K uncached, ~506ms) waited 5s vs fresh short high-hit (~11ms):
         // heavy score = (1 + 2.5 + 3.125)/0.506 = 13.1 < short score = 1/0.011 = 91 -> short wins!
@@ -1449,7 +1542,7 @@ mod tests {
             policy: GlobalQueuePolicy::TieredSptf,
             aging_tau_s: 2.0,
             work_stealing: false,
-            fifo_turn: false,
+            ..Default::default()
         };
         // Tier 3 (scale 0.350s) waited 4s -> (1+2)/0.350 = 8.6 < Tier 0 fresh (1/0.014 = 71.4).
         let tier3 = [terms_of(0, 0, 40_000)];
@@ -1649,7 +1742,7 @@ mod tests {
             policy: GlobalQueuePolicy::SptfAging,
             aging_tau_s: 2.0,
             work_stealing: true,
-            fifo_turn: false,
+            ..Default::default()
         };
         assert!(!allow_starved_room_bypass(&full_rows, sptf_opts));
         // Even with 400s starved huge prompts, NEVER bypass room()!
@@ -1733,7 +1826,7 @@ mod tests {
             policy: GlobalQueuePolicy::SptfAging,
             aging_tau_s: 2.5,
             work_stealing: false,
-            fifo_turn: false,
+            ..Default::default()
         };
         // Both have IDENTICAL uncached q = 2,000 tokens, but req0 has c = 500K cached
         // (~41ms) while req1 has c = 10K cached (~17ms). SPTF with prefill_time_s(q, c)
@@ -1795,5 +1888,89 @@ mod tests {
             fifo_compute_share(210.0, 20_000_000, 200_000, 2.0, 300.0),
             0.90
         );
+    }
+
+    #[test]
+    fn tiered_sptf_aging_knee_preserves_fast_path_and_bounds_heavy_tail() {
+        let urls = urls(1);
+        let rows = [row(0, 0, 100_000)];
+        let p = PlacementCostParams {
+            prefill_rate_tokens_per_s: 85_000.0,
+            l2_single_copy: true,
+            prefill_time_model: crate::scheduler::placement_cost::PrefillTimeModel::v41_gb300(),
+            ..PlacementCostParams::default()
+        };
+        let opts = GlobalQueueWalkOptions {
+            policy: GlobalQueuePolicy::TieredSptf,
+            aging_tau_s: 3.0,
+            aging_knee_s: Some(12.0),
+            work_stealing: true,
+            ..Default::default()
+        };
+        assert!(opts.has_bounded_tail_aging());
+        assert!(
+            !opts.use_cold_wave_fifo(),
+            "bounded-tail knee policy auto-disables 95% cold-wave FIFO"
+        );
+        // Huge 250K cold prompt (~3.0s Tier 3) vs fresh warm Tier 0 hit (~12ms):
+        let huge_cold = [terms_of(0, 0, 250_000)];
+        let warm_t0 = [terms_of(10_000, 10_000, 11_000)];
+        // Below knee (w = 10s): pure linear aging -> (1 + 10/3)/0.35 = 12.4 << 1/0.014 = 71.4 -> warm wins!
+        let w_below = walk_with_options(
+            &p,
+            &urls,
+            &rows,
+            &[held(&huge_cold, 10.0), held(&warm_t0, 0.0)],
+            None,
+            opts,
+        );
+        assert_eq!(
+            w_below.pick.unwrap().index,
+            1,
+            "below 12s knee, warm Tier 0 strictly jumps ahead of heavy Tier 3"
+        );
+        // Past knee (w = 21s): quadratic rescue (1 + 7 + 4.5^2)/0.35 = 80.7 > 71.4 -> heavy rescued!
+        let w_above = walk_with_options(
+            &p,
+            &urls,
+            &rows,
+            &[held(&huge_cold, 21.0), held(&warm_t0, 0.0)],
+            None,
+            opts,
+        );
+        assert_eq!(
+            w_above.pick.unwrap().index,
+            0,
+            "above 12s knee, even a 250K 3.0s cold prompt overtakes fresh Tier 0 by ~21s"
+        );
+    }
+
+    #[test]
+    fn sptf_aging_power_service_clamp_and_fifo_override() {
+        let floor_s = 1.0 / 85_000.0;
+        let opts = GlobalQueueWalkOptions {
+            policy: GlobalQueuePolicy::SptfAging,
+            aging_tau_s: 4.0,
+            aging_power: 2.0,
+            service_floor_s: Some(0.020),
+            service_cap_s: Some(0.400),
+            ..Default::default()
+        };
+        assert!(opts.has_bounded_tail_aging());
+        assert!(!opts.use_cold_wave_fifo());
+        // Explicit override restores cold-wave FIFO when requested.
+        let with_fifo = GlobalQueueWalkOptions {
+            cold_wave_fifo: Some(true),
+            ..opts
+        };
+        assert!(with_fifo.use_cold_wave_fifo());
+        // Service clamp caps S=3.0s to 0.400s and floors S=0.005s to 0.020s (20x max ratio).
+        let k_tiny = policy_key_with_options(opts, 0.0, 0.005, floor_s);
+        let k_heavy_0 = policy_key_with_options(opts, 0.0, 3.0, floor_s);
+        assert!((k_tiny - 50.0).abs() < 1e-6);
+        assert!((k_heavy_0 - 2.5).abs() < 1e-6);
+        // At w = 18s: boost = 1 + (18/4)^2 = 21.25 -> score = 21.25 / 0.400 = 53.125 > 50.0!
+        let k_heavy_18 = policy_key_with_options(opts, 18.0, 3.0, floor_s);
+        assert!(k_heavy_18 > k_tiny, "power-law + service cap rescues heavy prompt by 18s");
     }
 }
