@@ -314,6 +314,19 @@ class Stack:
         busy = []
         mine = [(port, w.name) for w in self.mine for port in w.ports(self.rank - w.host)]
         mine += [(port, f"remote frontend of {w.name}") for w, h, port, _ in self.remote if h == self.rank]
+        if self.rank == 0 and self.mooncake_l2 is not None:
+            mc = self.mooncake_l2
+            mc_ports = [
+                (int(mc.get("master_port", MOONCAKE_MASTER_PORT)), "mooncake_master rpc"),
+                (int(mc.get("metrics_port", MOONCAKE_METRICS_PORT)), "mooncake_master metrics"),
+            ]
+            engine_ports = {p: owner for p, owner in mine}
+            for port, owner in mc_ports:
+                if port in engine_ports:
+                    raise RuntimeError(
+                        f"port {port} ({owner}) conflicts with {engine_ports[port]} on head host"
+                    )
+            mine += mc_ports
         for port, owner in mine:
             with socket.socket() as sock:
                 try:

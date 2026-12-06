@@ -9,7 +9,7 @@
 base: v41-flash-6p1d-ep24.yaml
 mooncake_l2:
   master_port: 50051
-  metrics_port: 9003
+  metrics_port: 50052
   # 280 GiB on head node 0 (co-hosting router + mooncake_master + indexer + w0)
   # + 410 GiB/node on nodes 1..11 = 4.79 TiB (~4.68 TB) Shared L2 across all 12 hosts,
   # keeping >= 120-260 GiB MemAvailable on every 929 GiB GB300 node even at c=7040.
