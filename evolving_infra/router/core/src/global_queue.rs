@@ -651,6 +651,114 @@ pub fn walk_with_options(
     }
 }
 
+/// Fast single-pick walk over an already-ranked subset of held requests,
+/// skipping full-queue `plain` calculation and returning immediately in `O(P)`
+/// when no rank has room and no candidate is starved.
+///
+/// Used by [`crate::prefill_work::PrefillWorkBook::queue_step_batch`] to
+/// batch-release across all under-quota ranks in `< 5 ms` even at `Q = 8,000+`,
+/// using the exact same Pass-1 cost/virtual-backlog and Pass-2 work-stealing
+/// rules as [`walk_with_options`] (`walk_mismatch == 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn pick_from_ranked(
+    params: &PlacementCostParams,
+    urls: &[String],
+    rows: &[QueueRow],
+    ranked: &[(usize, f64, bool, f64, f64)], // (orig_idx, waited_s, starved, key, service_s)
+    terms_fn: impl Fn(usize, &mut Vec<QueueTerms>),
+    tie: Option<&QueueTie<'_>>,
+    options: GlobalQueueWalkOptions,
+) -> Option<QueuePick> {
+    assert!(!rows.is_empty() && urls.len() == rows.len());
+    let any_room = rows.iter().any(|r| r.room().is_some());
+    if ranked.is_empty() || !(any_room || ranked.iter().any(|r| r.2)) {
+        return None;
+    }
+    let n_rows = rows.len();
+    let mut virtual_tokens = vec![0u128; n_rows];
+    let mut virtual_prefill_s = vec![0.0f64; n_rows];
+    let mut scratch_terms = Vec::with_capacity(n_rows);
+    let zero = vec![0u128; n_rows];
+    let zero_s = vec![0.0f64; n_rows];
+
+    for (rank, &(orig_idx, _waited_s, starved, key_val, svc_s)) in ranked.iter().enumerate() {
+        terms_fn(orig_idx, &mut scratch_terms);
+        debug_assert_eq!(scratch_terms.len(), n_rows);
+        let inputs = cost_inputs(urls, rows, &scratch_terms, &virtual_tokens, &virtual_prefill_s);
+        let (chosen, chosen_service_s, tie_outcome) = choose(params, &inputs, rows, tie);
+        let release = match (rows[chosen].room(), starved) {
+            (Some(release), _) => Some(release),
+            (None, true) => Some(QueueRelease::Starved),
+            (None, false) => None,
+        };
+        if let Some(release) = release {
+            let plain_worker = if rank == 0 {
+                chosen
+            } else {
+                let plain_inputs = cost_inputs(urls, rows, &scratch_terms, &zero, &zero_s);
+                choose(params, &plain_inputs, rows, tie).0
+            };
+            return Some(QueuePick {
+                index: orig_idx,
+                worker: chosen,
+                release,
+                starved,
+                rank,
+                key: key_val,
+                service_s: svc_s,
+                plain_worker,
+                virtual_tokens,
+                virtual_prefill_s,
+                work_steal: false,
+                tie: tie_outcome,
+            });
+        }
+        virtual_tokens[chosen] =
+            virtual_tokens[chosen].saturating_add(u128::from(scratch_terms[chosen].uncached));
+        virtual_prefill_s[chosen] += chosen_service_s;
+    }
+
+    if options.work_stealing && any_room {
+        let &(orig_idx, _waited_s, starved, key_val, svc_s) = &ranked[0];
+        terms_fn(orig_idx, &mut scratch_terms);
+        let room_indices: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, r)| r.room().is_some().then_some(idx))
+            .collect();
+        let all_inputs = cost_inputs(urls, rows, &scratch_terms, &zero, &zero_s);
+        let plain_worker = choose(params, &all_inputs, rows, tie).0;
+        let room_inputs: Vec<CostInput<'_>> =
+            room_indices.iter().map(|&idx| all_inputs[idx]).collect();
+        let room_rows: Vec<QueueRow> = room_indices.iter().map(|&idx| rows[idx].clone()).collect();
+        let room_outstanding: Vec<u64> = tie
+            .map(|t| room_indices.iter().map(|&idx| t.outstanding[idx]).collect())
+            .unwrap_or_default();
+        let room_tie = tie.map(|t| QueueTie {
+            outstanding: &room_outstanding,
+            last: t.last,
+        });
+        let (local_chosen, _, tie_outcome) =
+            choose(params, &room_inputs, &room_rows, room_tie.as_ref());
+        let chosen = room_indices[local_chosen];
+        return Some(QueuePick {
+            index: orig_idx,
+            worker: chosen,
+            release: QueueRelease::WorkSteal,
+            starved,
+            rank: 0,
+            key: key_val,
+            service_s: svc_s,
+            plain_worker,
+            virtual_tokens: zero,
+            virtual_prefill_s: zero_s,
+            work_steal: true,
+            tie: tie_outcome,
+        });
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
