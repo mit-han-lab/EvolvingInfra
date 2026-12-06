@@ -216,6 +216,9 @@ struct QueueState {
     /// The step pool of the last pass (URLs): a P that is not in it joined
     /// the pool (role switch, drain end, breaker close).
     pool_urls: Vec<String>,
+    /// Compute-time deficit credit (seconds) for oldest-first FIFO fair-share
+    /// draining under Router v2 SPTF / explicit-quota policies.
+    fifo_credit_s: f64,
 }
 
 impl QueueState {
@@ -263,6 +266,7 @@ impl QueueState {
         let was_oldest = self.oldest_arrived == Some(removed.arrived);
         if self.entries.is_empty() {
             self.oldest_arrived = None;
+            self.fifo_credit_s = 0.0;
         }
         (removed, was_oldest)
     }
@@ -287,6 +291,7 @@ impl QueueState {
         self.held_uncached_tokens = 0;
         self.oldest_arrived = None;
         self.last_queue_tokens = 0;
+        self.fifo_credit_s = 0.0;
         std::mem::take(&mut self.entries)
     }
 
@@ -892,6 +897,7 @@ impl CostFunction {
             let seen_through_id = st.seen_through_id;
             let oldest_arrived = st.oldest_arrived.unwrap_or(now);
             let held_uncached = st.held_uncached_tokens;
+            let mut fifo_credit_s = st.fifo_credit_s;
             let step = self.book.queue_step_batch(
                 walk_params,
                 &st.meta,
@@ -933,6 +939,7 @@ impl CostFunction {
                         policy: queue.cfg.policy,
                         aging_tau_s: queue.cfg.aging_tau_ms as f64 / 1000.0,
                         work_stealing: queue.cfg.work_stealing,
+                        fifo_turn: false,
                     },
                     max_inflight_tokens: queue.cfg.max_inflight_tokens,
                     max_inflight_prefill_s: queue
@@ -942,7 +949,9 @@ impl CostFunction {
                 },
                 held_uncached,
                 effective_cap,
+                &mut fifo_credit_s,
             );
+            st.fifo_credit_s = fifo_credit_s;
             let releases = match step {
                 Ok(releases) => releases,
                 Err(error) => {

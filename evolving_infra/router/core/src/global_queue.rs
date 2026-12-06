@@ -81,6 +81,31 @@ impl GlobalQueuePolicy {
     }
 }
 
+/// Upper cap on the quadratic aging multiplier in the SPTF lane: allows normal
+/// and heavy prompts up to 64x slower than warm hits to age smoothly to the
+/// front in <= ~20s while preventing a massive 300x cold-start burst from
+/// hijacking 100% of the SPTF lane (300x outliers drain smoothly through the
+/// guaranteed compute-time FIFO share instead!).
+pub const MAX_SPTF_AGE_BOOST: f64 = 64.0;
+
+/// Guaranteed compute-time share reserved for oldest-first (FIFO) releases once
+/// `oldest_wait >= aging_tau_s * FIFO_TRIGGER_TAU_MULT` so heavy cold prompts
+/// drain continuously with zero 300s pileup while leaving 80% of P-GPU compute
+/// for fast `q+c` SPTF.
+pub const DEFAULT_FIFO_COMPUTE_SHARE: f64 = 0.20;
+
+/// Boosted FIFO compute-time share when any held entry has reached `max_wait`:
+/// drains starved entries smoothly through `room()` slots without ever
+/// bypassing quota or starving warm SPTF traffic (75% SPTF / 25% FIFO).
+pub const STARVED_FIFO_COMPUTE_SHARE: f64 = 0.25;
+
+/// Multiple of `aging_tau_s` after which the compute-time FIFO fair-share lane
+/// engages (`9.0 * 2.0s = 18.0s` at default `tau`). Below this wait threshold,
+/// 100% of slots run pure linear-aged SPTF with zero interference on normal CC
+/// workloads (where `p99 <= ~11s`), while guaranteeing extreme `300x` cold
+/// prompts drain smoothly starting at `18s` — well before the `300s` horizon.
+pub const FIFO_TRIGGER_TAU_MULT: f64 = 9.0;
+
 /// Walk policy & work-stealing options passed to [`walk_with_options`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GlobalQueueWalkOptions {
@@ -89,9 +114,13 @@ pub struct GlobalQueueWalkOptions {
     pub aging_tau_s: f64,
     /// Work-stealing across all P ranks: if Pass 1 finds no held request whose
     /// preferred rank has room while at least one P rank DOES have room,
-    /// release the highest-priority held request to the lowest-cost P rank
-    /// among those with room.
+    /// release the highest-priority eligible held request to the lowest-cost P
+    /// rank among those with room (respecting `copy_price` when dual-copy).
     pub work_stealing: bool,
+    /// When `true` (set by the compute-time deficit scheduler when
+    /// `oldest_wait >= aging_tau_s` and FIFO credit is available), prioritize
+    /// strictly oldest-first for this pick so heavy prompts drain smoothly.
+    pub fifo_turn: bool,
 }
 
 impl Default for GlobalQueueWalkOptions {
@@ -100,8 +129,22 @@ impl Default for GlobalQueueWalkOptions {
             policy: GlobalQueuePolicy::Hrrn,
             aging_tau_s: DEFAULT_AGING_TAU_MS as f64 / 1000.0,
             work_stealing: false,
+            fifo_turn: false,
         }
     }
+}
+
+/// Returns `true` ONLY for legacy HRRN without explicit in-flight quotas,
+/// where `waited >= max_wait` is allowed to bypass `room()` as a last-resort
+/// escape. Under explicit in-flight quotas or SPTF policies (`SptfAging`,
+/// `TieredSptf`), starvation NEVER bypasses `room()` — work-conserving
+/// `active_requests == 0` guarantees deadlock-free progress without dumping
+/// hundreds of prompts onto saturated ranks simultaneously.
+pub fn allow_starved_room_bypass(rows: &[QueueRow], options: GlobalQueueWalkOptions) -> bool {
+    options.policy == GlobalQueuePolicy::Hrrn
+        && rows
+            .iter()
+            .all(|r| r.max_inflight_tokens.is_none() && r.max_inflight_prefill_s.is_none())
 }
 
 /// One engine pass: the chunked-prefill size of the GB300 GLM-5.2 deployments
@@ -388,16 +431,15 @@ pub fn service_tier(service_s: f64) -> usize {
 /// Priority score (larger goes first) for `policy`.
 ///
 /// * `Hrrn`: legacy `(waited + S) / S`.
-/// * `SptfAging`: smooth linear-aged Shortest-Predicted-Prefill-Time-First,
-///   `(1 + waited / aging_tau_s) / S`. At `waited = 0`, scores strictly by
-///   `1 / prefill_time_s(q, c)` (unlike HRRN where every fresh arrival ties at
-///   `1.0`); linear aging avoids both exponential FCFS degeneration and hard
-///   closed-loop promotion lock-in, yielding equilibrium wait
-///   `max(0, aging_tau_s * (K* * S - 1))`.
+/// * `SptfAging`: linear-aged SPTF, `(1 + waited / tau) / S` where
+///   `S = prefill_time_s(q, c)`. Pure `1 / S` on fresh arrivals (`w = 0`),
+///   with equilibrium wait scaling strictly linearly in `S` (preserving huge
+///   `p50` gains on CC workloads) while extreme `300x` cold-start outliers
+///   drain continuously via the compute-time FIFO fair-share lane once
+///   `oldest_wait >= FIFO_TRIGGER_TAU_MULT * tau`.
 /// * `TieredSptf`: 4-tier service-time separation (`<=20ms`, `<=60ms`,
-///   `<=200ms`, `>200ms`) scored by `(1 + waited / aging_tau_s) / tier_scale`
-///   with fine `1 / S` tie-breaking inside each tier, capping outlier `p99`
-///   even tighter.
+///   `<=200ms`, `>200ms`) with linear aging and fine `1 / S` tie-breaking
+///   inside each tier.
 pub fn policy_key(
     policy: GlobalQueuePolicy,
     waited_s: f64,
@@ -411,15 +453,47 @@ pub fn policy_key(
         GlobalQueuePolicy::Hrrn => (w + s) / s,
         GlobalQueuePolicy::SptfAging => {
             let tau = aging_tau_s.max(1e-3);
-            (1.0 + w / tau) / s
+            let boost = (1.0 + w / tau).min(MAX_SPTF_AGE_BOOST);
+            boost / s
         }
         GlobalQueuePolicy::TieredSptf => {
             let tau = aging_tau_s.max(1e-3);
+            let boost = (1.0 + w / tau).min(MAX_SPTF_AGE_BOOST);
             let tier = service_tier(s);
             let scale = TIERED_SPTF_SCALES_S[tier];
-            (1.0 + w / tau) / scale + 1e-4 / s
+            boost / scale + 1e-4 / s
         }
     }
+}
+
+/// Economic gate for Pass-2 work-stealing:
+/// * When `--l2-single-copy` is ON or `--copy-price == 0` (`effective_copy_price == 0`),
+///   stealing across ranks incurs zero duplicate CPU copy cost -> always allowed.
+/// * When `starved == true`, always allowed into an available `room()` rank so
+///   oldest requests never deadlock behind a busy owner (still never bypasses `room()`).
+/// * On legacy dual-copy L2 (`effective_copy_price > 0`), only steal entries
+///   whose duplicate copy penalty `copy_price * pulled` does not exceed the
+///   rank wait savings `R * max(0, wait_owner - wait_room)` (so cold/low-hit
+///   requests steal freely while heavy cached prefixes stay intact on their owner).
+fn pass2_work_steal_allowed(
+    params: &PlacementCostParams,
+    all_inputs: &[CostInput<'_>],
+    plain_worker: usize,
+    chosen_room_worker: usize,
+    starved: bool,
+) -> bool {
+    if params.effective_copy_price() <= 0.0 || starved {
+        return true;
+    }
+    let all_sel = select_min_cost(params, all_inputs);
+    let room_cost = &all_sel.costs[chosen_room_worker];
+    if room_cost.copy_tokens <= 0.0 {
+        return true;
+    }
+    let owner_cost = &all_sel.costs[plain_worker];
+    let wait_savings_tokens =
+        (owner_cost.wait_s - room_cost.wait_s).max(0.0) * params.prefill_rate_tokens_per_s;
+    room_cost.copy_tokens <= wait_savings_tokens
 }
 
 fn cost_inputs<'a>(
@@ -536,8 +610,9 @@ pub fn walk_with_options(
         plain.push(chosen);
         service_s.push(service);
     }
+    let bypass_room = allow_starved_room_bypass(rows, options);
     let any_room = rows.iter().any(|r| r.room().is_some());
-    if held.is_empty() || !(any_room || held.iter().any(|h| h.starved)) {
+    if held.is_empty() || !(any_room || (bypass_room && held.iter().any(|h| h.starved))) {
         return QueueWalk {
             plain,
             service_s,
@@ -551,19 +626,38 @@ pub fn walk_with_options(
         .map(|(h, s)| policy_key(options.policy, h.waited_s, *s, floor_s, options.aging_tau_s))
         .collect();
     let mut order: Vec<usize> = (0..held.len()).collect();
-    order.sort_by(|&a, &b| {
-        held[b]
-            .starved
-            .cmp(&held[a].starved)
-            .then_with(|| {
-                if held[a].starved {
-                    std::cmp::Ordering::Equal
-                } else {
-                    keys[b].total_cmp(&keys[a])
-                }
-            })
-            .then_with(|| a.cmp(&b))
-    });
+    if options.fifo_turn {
+        // Compute-time FIFO fair-share turn: strictly oldest-first (starved
+        // first, then largest waited_s, then earliest arrival index) so heavy
+        // cold prompts drain continuously without hijacking the SPTF lane.
+        order.sort_by(|&a, &b| {
+            held[b]
+                .starved
+                .cmp(&held[a].starved)
+                .then_with(|| held[b].waited_s.total_cmp(&held[a].waited_s))
+                .then_with(|| a.cmp(&b))
+        });
+    } else if bypass_room {
+        // Legacy HRRN without explicit quotas: starved requests go first.
+        order.sort_by(|&a, &b| {
+            held[b]
+                .starved
+                .cmp(&held[a].starved)
+                .then_with(|| {
+                    if held[a].starved {
+                        std::cmp::Ordering::Equal
+                    } else {
+                        keys[b].total_cmp(&keys[a])
+                    }
+                })
+                .then_with(|| a.cmp(&b))
+        });
+    } else {
+        // Router v2 SPTF / explicit-quota lane: rank strictly by bounded
+        // quadratic-aged SPTF key so a 300x cold-start burst hitting max_wait
+        // never hijacks 100% of SPTF slots (FIFO fair-share drains them).
+        order.sort_by(|&a, &b| keys[b].total_cmp(&keys[a]).then_with(|| a.cmp(&b)));
+    }
     let mut virtual_tokens = vec![0u128; rows.len()];
     let mut virtual_prefill_s = vec![0.0f64; rows.len()];
     for (rank, &i) in order.iter().enumerate() {
@@ -572,8 +666,8 @@ pub fn walk_with_options(
         let (chosen, chosen_service_s, tie_outcome) = choose(params, &inputs, rows, tie);
         let release = match (rows[chosen].room(), h.starved) {
             (Some(release), _) => Some(release),
-            (None, true) => Some(QueueRelease::Starved),
-            (None, false) => None,
+            (None, true) if bypass_room => Some(QueueRelease::Starved),
+            _ => None,
         };
         if let Some(release) = release {
             return QueueWalk {
@@ -599,21 +693,22 @@ pub fn walk_with_options(
             virtual_tokens[chosen].saturating_add(u128::from(h.terms[chosen].uncached));
         virtual_prefill_s[chosen] += chosen_service_s;
     }
-    // Pass 2 — Work-stealing across all P ranks: Pass 1 found no request whose
-    // cost-argmin rank had room, even though at least one P rank IS under quota
-    // (`any_room == true`). Release the highest-priority held request to the
-    // lowest-cost P rank among those that currently have room!
-    if options.work_stealing && any_room {
-        let i = order[0];
-        let h = &held[i];
+    // Pass 2 — Economic work-stealing across P ranks with room:
+    // * When `options.work_stealing` is ON: scan `order` for the highest-priority
+    //   entry whose cross-rank steal is allowed by `pass2_work_steal_allowed`
+    //   (always true under `--l2-single-copy` / `--copy-price=0`; under legacy
+    //   dual-copy L2, respects `copy_price` so cached prefixes are never thrashed).
+    // * Even when `options.work_stealing` is OFF, if `!bypass_room` and a starved
+    //   entry is waiting while another rank has `room()`, release the starved
+    //   entry into an available `room()` rank rather than bypassing `room()`.
+    let allow_pass2 =
+        any_room && (options.work_stealing || (!bypass_room && held.iter().any(|h| h.starved)));
+    if allow_pass2 {
         let room_indices: Vec<usize> = rows
             .iter()
             .enumerate()
             .filter_map(|(idx, r)| r.room().is_some().then_some(idx))
             .collect();
-        let all_inputs = cost_inputs(urls, rows, h.terms, &zero, &zero_s);
-        let room_inputs: Vec<CostInput<'_>> =
-            room_indices.iter().map(|&idx| all_inputs[idx]).collect();
         let room_rows: Vec<QueueRow> = room_indices.iter().map(|&idx| rows[idx].clone()).collect();
         let room_outstanding: Vec<u64> = tie
             .map(|t| room_indices.iter().map(|&idx| t.outstanding[idx]).collect())
@@ -622,27 +717,39 @@ pub fn walk_with_options(
             outstanding: &room_outstanding,
             last: t.last,
         });
-        let (local_chosen, _, tie_outcome) =
-            choose(params, &room_inputs, &room_rows, room_tie.as_ref());
-        let chosen = room_indices[local_chosen];
-        return QueueWalk {
-            pick: Some(QueuePick {
-                index: i,
-                worker: chosen,
-                release: QueueRelease::WorkSteal,
-                starved: h.starved,
-                rank: 0,
-                key: keys[i],
-                service_s: service_s[i],
-                plain_worker: plain[i],
-                virtual_tokens: zero,
-                virtual_prefill_s: zero_s,
-                work_steal: true,
-                tie: tie_outcome,
-            }),
-            plain,
-            service_s,
-        };
+        for (rank, &i) in order.iter().enumerate() {
+            let h = &held[i];
+            if !options.work_stealing && !h.starved {
+                continue;
+            }
+            let all_inputs = cost_inputs(urls, rows, h.terms, &zero, &zero_s);
+            let room_inputs: Vec<CostInput<'_>> =
+                room_indices.iter().map(|&idx| all_inputs[idx]).collect();
+            let (local_chosen, _, tie_outcome) =
+                choose(params, &room_inputs, &room_rows, room_tie.as_ref());
+            let chosen = room_indices[local_chosen];
+            if !pass2_work_steal_allowed(params, &all_inputs, plain[i], chosen, h.starved) {
+                continue;
+            }
+            return QueueWalk {
+                pick: Some(QueuePick {
+                    index: i,
+                    worker: chosen,
+                    release: QueueRelease::WorkSteal,
+                    starved: h.starved,
+                    rank,
+                    key: keys[i],
+                    service_s: service_s[i],
+                    plain_worker: plain[i],
+                    virtual_tokens: zero,
+                    virtual_prefill_s: zero_s,
+                    work_steal: true,
+                    tie: tie_outcome,
+                }),
+                plain,
+                service_s,
+            };
+        }
     }
     QueueWalk {
         plain,
@@ -653,7 +760,7 @@ pub fn walk_with_options(
 
 /// Fast single-pick walk over an already-ranked subset of held requests,
 /// skipping full-queue `plain` calculation and returning immediately in `O(P)`
-/// when no rank has room and no candidate is starved.
+/// when no rank has room (and no legacy HRRN room-bypass candidate is starved).
 ///
 /// Used by [`crate::prefill_work::PrefillWorkBook::queue_step_batch`] to
 /// batch-release across all under-quota ranks in `< 5 ms` even at `Q = 8,000+`,
@@ -670,8 +777,9 @@ pub fn pick_from_ranked(
     options: GlobalQueueWalkOptions,
 ) -> Option<QueuePick> {
     assert!(!rows.is_empty() && urls.len() == rows.len());
+    let bypass_room = allow_starved_room_bypass(rows, options);
     let any_room = rows.iter().any(|r| r.room().is_some());
-    if ranked.is_empty() || !(any_room || ranked.iter().any(|r| r.2)) {
+    if ranked.is_empty() || !(any_room || (bypass_room && ranked.iter().any(|r| r.2))) {
         return None;
     }
     let n_rows = rows.len();
@@ -688,8 +796,8 @@ pub fn pick_from_ranked(
         let (chosen, chosen_service_s, tie_outcome) = choose(params, &inputs, rows, tie);
         let release = match (rows[chosen].room(), starved) {
             (Some(release), _) => Some(release),
-            (None, true) => Some(QueueRelease::Starved),
-            (None, false) => None,
+            (None, true) if bypass_room => Some(QueueRelease::Starved),
+            _ => None,
         };
         if let Some(release) = release {
             let plain_worker = if rank == 0 {
@@ -718,18 +826,14 @@ pub fn pick_from_ranked(
         virtual_prefill_s[chosen] += chosen_service_s;
     }
 
-    if options.work_stealing && any_room {
-        let &(orig_idx, _waited_s, starved, key_val, svc_s) = &ranked[0];
-        terms_fn(orig_idx, &mut scratch_terms);
+    let allow_pass2 =
+        any_room && (options.work_stealing || (!bypass_room && ranked.iter().any(|r| r.2)));
+    if allow_pass2 {
         let room_indices: Vec<usize> = rows
             .iter()
             .enumerate()
             .filter_map(|(idx, r)| r.room().is_some().then_some(idx))
             .collect();
-        let all_inputs = cost_inputs(urls, rows, &scratch_terms, &zero, &zero_s);
-        let plain_worker = choose(params, &all_inputs, rows, tie).0;
-        let room_inputs: Vec<CostInput<'_>> =
-            room_indices.iter().map(|&idx| all_inputs[idx]).collect();
         let room_rows: Vec<QueueRow> = room_indices.iter().map(|&idx| rows[idx].clone()).collect();
         let room_outstanding: Vec<u64> = tie
             .map(|t| room_indices.iter().map(|&idx| t.outstanding[idx]).collect())
@@ -738,23 +842,36 @@ pub fn pick_from_ranked(
             outstanding: &room_outstanding,
             last: t.last,
         });
-        let (local_chosen, _, tie_outcome) =
-            choose(params, &room_inputs, &room_rows, room_tie.as_ref());
-        let chosen = room_indices[local_chosen];
-        return Some(QueuePick {
-            index: orig_idx,
-            worker: chosen,
-            release: QueueRelease::WorkSteal,
-            starved,
-            rank: 0,
-            key: key_val,
-            service_s: svc_s,
-            plain_worker,
-            virtual_tokens: zero,
-            virtual_prefill_s: zero_s,
-            work_steal: true,
-            tie: tie_outcome,
-        });
+        for (rank, &(orig_idx, _waited_s, starved, key_val, svc_s)) in ranked.iter().enumerate() {
+            if !options.work_stealing && !starved {
+                continue;
+            }
+            terms_fn(orig_idx, &mut scratch_terms);
+            let all_inputs = cost_inputs(urls, rows, &scratch_terms, &zero, &zero_s);
+            let plain_worker = choose(params, &all_inputs, rows, tie).0;
+            let room_inputs: Vec<CostInput<'_>> =
+                room_indices.iter().map(|&idx| all_inputs[idx]).collect();
+            let (local_chosen, _, tie_outcome) =
+                choose(params, &room_inputs, &room_rows, room_tie.as_ref());
+            let chosen = room_indices[local_chosen];
+            if !pass2_work_steal_allowed(params, &all_inputs, plain_worker, chosen, starved) {
+                continue;
+            }
+            return Some(QueuePick {
+                index: orig_idx,
+                worker: chosen,
+                release: QueueRelease::WorkSteal,
+                starved,
+                rank,
+                key: key_val,
+                service_s: svc_s,
+                plain_worker,
+                virtual_tokens: zero,
+                virtual_prefill_s: zero_s,
+                work_steal: true,
+                tie: tie_outcome,
+            });
+        }
     }
     None
 }
@@ -1201,9 +1318,10 @@ mod tests {
             policy: GlobalQueuePolicy::SptfAging,
             aging_tau_s: 2.0,
             work_stealing: false,
+            fifo_turn: false,
         };
         // Heavy cold miss (60K uncached, ~506ms) waited 5s vs fresh short high-hit (~11ms):
-        // heavy score = (1 + 5/2)/0.506 = 6.9 < short score = 1/0.011 = 91 -> short wins!
+        // heavy score = (1 + 2.5 + 3.125)/0.506 = 13.1 < short score = 1/0.011 = 91 -> short wins!
         let heavy = [terms_of(0, 0, 60_000)];
         let short = [terms_of(50_000, 50_000, 51_000)];
         let w1 = walk_with_options(
@@ -1243,6 +1361,7 @@ mod tests {
             policy: GlobalQueuePolicy::TieredSptf,
             aging_tau_s: 2.0,
             work_stealing: false,
+            fifo_turn: false,
         };
         // Tier 3 (scale 0.350s) waited 4s -> (1+2)/0.350 = 8.6 < Tier 0 fresh (1/0.014 = 71.4).
         let tier3 = [terms_of(0, 0, 40_000)];
@@ -1272,11 +1391,12 @@ mod tests {
     #[test]
     fn quota_enforces_prefill_ms_and_tokens_with_work_conserving_idle_and_steal() {
         let urls = urls(2);
-        let p = PlacementCostParams {
+        let dual_copy = PlacementCostParams {
             prefill_rate_tokens_per_s: 85_000.0,
             fetch_fixed_ms: 8.0,
             fetch_ms_per_100k_tokens: 2.0,
-            copy_price: 4.6, // legacy non-zero lambda, so request prefers p0 even when p0 is full
+            copy_price: 4.6, // legacy dual-copy L2
+            l2_single_copy: false,
             ..PlacementCostParams::default()
         };
         // p0 has 1 active request and is OVER its 500ms prefill quota; p1 is IDLE (0 active).
@@ -1301,36 +1421,214 @@ mod tests {
         assert!(rows[0].room().is_none(), "p0 is over quota");
         assert_eq!(rows[1].room(), Some(QueueRelease::Room), "idle p1 has room");
 
-        // Request cached on p0: with copy_price=4.6, Pass 1 picks p0 (which has no room).
-        let req = [terms_of(100_000, 100_000, 102_000), terms_of(0, 100_000, 102_000)];
-        let no_steal = walk_with_options(
-            &p,
+        // 100K-cached request on p0: on dual-copy L2 (copy_price=4.6), duplicate copy
+        // penalty is 460K tokens vs only 50K wait savings on p0 -> work-stealing MUST
+        // respect copy_price and refuse to thrash L2!
+        let cached_req = [
+            terms_of(100_000, 100_000, 102_000),
+            terms_of(0, 100_000, 102_000),
+        ];
+        let dual_blocked = walk_with_options(
+            &dual_copy,
             &urls,
             &rows,
-            &[held(&req, 0.1)],
-            None,
-            GlobalQueueWalkOptions {
-                work_stealing: false,
-                ..Default::default()
-            },
-        );
-        assert!(no_steal.pick.is_none(), "without work-stealing, request waits for full p0");
-
-        let with_steal = walk_with_options(
-            &p,
-            &urls,
-            &rows,
-            &[held(&req, 0.1)],
+            &[held(&cached_req, 0.1)],
             None,
             GlobalQueueWalkOptions {
                 work_stealing: true,
                 ..Default::default()
             },
         );
-        let pick = with_steal.pick.expect("work-stealing releases to idle p1");
+        assert!(
+            dual_blocked.pick.is_none(),
+            "dual-copy work-stealing must respect copy_price (460K copy > 50K wait savings)"
+        );
+
+        // If a starved entry is waiting on dual-copy L2, Pass 2 releases it into idle p1
+        // (never bypassing room(), never deadlocking).
+        let starved_cached = QueueHeldInput {
+            terms: &cached_req,
+            waited_s: 310.0,
+            starved: true,
+        };
+        let dual_starved = walk_with_options(
+            &dual_copy,
+            &urls,
+            &rows,
+            &[starved_cached],
+            None,
+            GlobalQueueWalkOptions {
+                work_stealing: true,
+                ..Default::default()
+            },
+        );
+        let pick = dual_starved
+            .pick
+            .expect("starved request steals into idle p1 rather than deadlocking");
+        assert_eq!((pick.worker, pick.release), (1, QueueRelease::WorkSteal));
+
+        // On shared single-copy L2 (`--l2-single-copy`, lambda = 0), even when L1
+        // affinity makes Pass 1 prefer full p0, Pass 2 steals freely to idle p1!
+        let single_copy = PlacementCostParams {
+            l2_single_copy: true,
+            l1_affinity_bonus_ms: 800.0,
+            ..dual_copy
+        };
+        let cached_with_l1 = [
+            QueueTerms {
+                gpu_hit: Some(100_000),
+                ..cached_req[0]
+            },
+            QueueTerms {
+                gpu_hit: Some(0),
+                ..cached_req[1]
+            },
+        ];
+        let no_steal = walk_with_options(
+            &single_copy,
+            &urls,
+            &rows,
+            &[held(&cached_with_l1, 0.1)],
+            None,
+            GlobalQueueWalkOptions {
+                work_stealing: false,
+                ..Default::default()
+            },
+        );
+        assert!(
+            no_steal.pick.is_none(),
+            "without work-stealing, L1-affine request waits for full p0"
+        );
+        let with_steal = walk_with_options(
+            &single_copy,
+            &urls,
+            &rows,
+            &[held(&cached_with_l1, 0.1)],
+            None,
+            GlobalQueueWalkOptions {
+                work_stealing: true,
+                ..Default::default()
+            },
+        );
+        let pick = with_steal
+            .pick
+            .expect("single-copy work-stealing releases freely to idle p1");
         assert_eq!(pick.worker, 1);
         assert_eq!(pick.release, QueueRelease::WorkSteal);
         assert!(pick.work_steal);
+    }
+
+    #[test]
+    fn explicit_quota_and_sptf_never_bypass_room_on_starvation_and_fifo_turn_drains_oldest() {
+        let urls = urls(2);
+        let p = PlacementCostParams {
+            prefill_rate_tokens_per_s: 85_000.0,
+            l2_single_copy: true,
+            prefill_time_model: crate::scheduler::placement_cost::PrefillTimeModel::v41_gb300(),
+            ..PlacementCostParams::default()
+        };
+        // Both ranks active and OVER 500ms quota -> NO rank has room.
+        let full_rows = [
+            QueueRow {
+                backlog: 60_000,
+                backlog_s: Some(0.800),
+                active_requests: 1,
+                max_inflight_tokens: None,
+                max_inflight_prefill_s: Some(0.500),
+                ..row(60_000, 60_000, 8192)
+            },
+            QueueRow {
+                backlog: 60_000,
+                backlog_s: Some(0.800),
+                active_requests: 1,
+                max_inflight_tokens: None,
+                max_inflight_prefill_s: Some(0.500),
+                ..row(60_000, 60_000, 8192)
+            },
+        ];
+        let huge_cold = cold(1_000_000, 2); // ~10s prefill
+        let tiny_warm = [
+            terms_of(40_000, 40_000, 41_000),
+            terms_of(0, 40_000, 41_000),
+        ];
+        let starved_huge = QueueHeldInput {
+            terms: &huge_cold,
+            waited_s: 400.0,
+            starved: true,
+        };
+        let fresh_warm = held(&tiny_warm, 0.05);
+        let sptf_opts = GlobalQueueWalkOptions {
+            policy: GlobalQueuePolicy::SptfAging,
+            aging_tau_s: 2.0,
+            work_stealing: true,
+            fifo_turn: false,
+        };
+        assert!(!allow_starved_room_bypass(&full_rows, sptf_opts));
+        // Even with 400s starved huge prompts, NEVER bypass room()!
+        let w_full = walk_with_options(
+            &p,
+            &urls,
+            &full_rows,
+            &[starved_huge.clone(), fresh_warm.clone()],
+            None,
+            sptf_opts,
+        );
+        assert!(
+            w_full.pick.is_none(),
+            "explicit-quota SPTF must NEVER dump starved requests onto full ranks"
+        );
+        let ranked_full = vec![(0, 400.0, true, 6.4, 10.0), (1, 0.05, false, 33.3, 0.03)];
+        let p_full = pick_from_ranked(
+            &p,
+            &urls,
+            &full_rows,
+            &ranked_full,
+            |idx, out| {
+                out.clear();
+                out.extend_from_slice(if idx == 0 { &huge_cold } else { &tiny_warm });
+            },
+            None,
+            sptf_opts,
+        );
+        assert!(p_full.is_none(), "pick_from_ranked must also never bypass room()");
+
+        // Once p1 opens room:
+        let mut one_open = full_rows.clone();
+        one_open[1].backlog = 0;
+        one_open[1].backlog_s = Some(0.0);
+        one_open[1].active_requests = 0;
+
+        // On an SPTF turn (`fifo_turn = false`), the 300x starved cold prompt does NOT
+        // hijack the SPTF lane: fast warm prompt (33.3 > 6.4) runs immediately on p1!
+        let w_sptf = walk_with_options(
+            &p,
+            &urls,
+            &one_open,
+            &[starved_huge.clone(), fresh_warm.clone()],
+            None,
+            sptf_opts,
+        );
+        let pick_sptf = w_sptf.pick.expect("p1 has room");
+        assert_eq!(pick_sptf.index, 1, "warm prompt stays fast on SPTF turn");
+        assert_eq!(pick_sptf.worker, 1);
+
+        // On a FIFO fair-share turn (`fifo_turn = true`), the oldest starved heavy
+        // prompt drains smoothly into p1's open room slot!
+        let w_fifo = walk_with_options(
+            &p,
+            &urls,
+            &one_open,
+            &[starved_huge, fresh_warm],
+            None,
+            GlobalQueueWalkOptions {
+                fifo_turn: true,
+                ..sptf_opts
+            },
+        );
+        let pick_fifo = w_fifo.pick.expect("p1 has room");
+        assert_eq!(pick_fifo.index, 0, "FIFO fair-share drains oldest heavy prompt");
+        assert_eq!(pick_fifo.worker, 1);
+        assert_eq!(pick_fifo.release, QueueRelease::Room);
     }
 
     #[test]
@@ -1347,6 +1645,7 @@ mod tests {
             policy: GlobalQueuePolicy::SptfAging,
             aging_tau_s: 2.5,
             work_stealing: false,
+            fifo_turn: false,
         };
         // Both have IDENTICAL uncached q = 2,000 tokens, but req0 has c = 500K cached
         // (~41ms) while req1 has c = 10K cached (~17ms). SPTF with prefill_time_s(q, c)

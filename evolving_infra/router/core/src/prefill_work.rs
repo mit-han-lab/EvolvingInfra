@@ -3685,11 +3685,16 @@ impl PrefillWorkBook {
         args: &QueueStepArgs<'_>,
         held_uncached_tokens: u128,
         max_batch: usize,
+        fifo_credit_s: &mut f64,
     ) -> Result<Vec<(usize, Result<QueueReleased, String>)>, String>
     where
         F: Fn(usize) -> QueueHeld<'a>,
     {
-        use crate::global_queue::{pick_from_ranked, policy_key, QueueRow, QueueTie};
+        use crate::global_queue::{
+            allow_starved_room_bypass, pick_from_ranked, policy_key, GlobalQueueWalkOptions,
+            QueueRow, QueueTie, DEFAULT_FIFO_COMPUTE_SHARE, FIFO_TRIGGER_TAU_MULT,
+            STARVED_FIFO_COMPUTE_SHARE,
+        };
         use std::collections::BinaryHeap;
 
         #[derive(Clone, Copy)]
@@ -3697,6 +3702,7 @@ impl PrefillWorkBook {
             idx: usize,
             waited_s: f64,
             starved: bool,
+            starved_priority: bool,
             key: f64,
             svc_s: f64,
             arrival_id: u64,
@@ -3705,10 +3711,10 @@ impl PrefillWorkBook {
             #[inline]
             fn cmp_best_first(&self, other: &Self) -> std::cmp::Ordering {
                 other
-                    .starved
-                    .cmp(&self.starved)
+                    .starved_priority
+                    .cmp(&self.starved_priority)
                     .then_with(|| {
-                        if self.starved {
+                        if self.starved_priority {
                             std::cmp::Ordering::Equal
                         } else {
                             other.key.total_cmp(&self.key)
@@ -3734,6 +3740,35 @@ impl PrefillWorkBook {
         impl Ord for ScoredItem {
             fn cmp(&self, other: &Self) -> std::cmp::Ordering {
                 self.cmp_best_first(other)
+            }
+        }
+
+        // L1-resident top-32 oldest-first heap (smallest `arrival_id` first)
+        // populated in the exact same single scan over `meta` for compute-time
+        // FIFO fair-share draining.
+        #[derive(Clone, Copy)]
+        struct OldestItem {
+            idx: usize,
+            waited_s: f64,
+            starved: bool,
+            key: f64,
+            svc_s: f64,
+            arrival_id: u64,
+        }
+        impl PartialEq for OldestItem {
+            fn eq(&self, other: &Self) -> bool {
+                self.arrival_id == other.arrival_id
+            }
+        }
+        impl Eq for OldestItem {}
+        impl PartialOrd for OldestItem {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for OldestItem {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                self.arrival_id.cmp(&other.arrival_id)
             }
         }
 
@@ -3853,12 +3888,13 @@ impl PrefillWorkBook {
             })
             .collect();
 
-        // FAST O(P) + O(1) EARLY EXIT: when no rank has room and the oldest
-        // held request has not reached max_wait, exit immediately WITHOUT
-        // scanning Q entries or allocating!
+        // FAST O(P) + O(1) EARLY EXIT: when no rank has room (and legacy HRRN
+        // room-bypass is either disabled or no entry has hit max_wait), exit
+        // immediately WITHOUT scanning Q entries or allocating!
+        let bypass_room = allow_starved_room_bypass(&rows, args.walk_options);
         let any_room = rows.iter().any(|r| r.room().is_some());
         let any_starved = args.now.saturating_duration_since(oldest_arrived) >= args.max_wait;
-        if !any_room && !any_starved {
+        if !any_room && !(bypass_room && any_starved) {
             return Ok(Vec::new());
         }
 
@@ -3879,6 +3915,7 @@ impl PrefillWorkBook {
         let model_active = model.is_active();
         let policy = args.walk_options.policy;
         let aging_tau_s = args.walk_options.aging_tau_s;
+        let fifo_trigger_s = (aging_tau_s * FIFO_TRIGGER_TAU_MULT).max(1e-3);
 
         // Forecast room mode stays 1-release-per-step so forecast snapshots refresh.
         let effective_max_batch = if args.forecast.is_some() {
@@ -3889,6 +3926,7 @@ impl PrefillWorkBook {
         let window = (effective_max_batch.max(room_count * 2) * 2)
             .max(64)
             .min(meta.len());
+        let oldest_window = 32usize.min(meta.len());
 
         let score_one = |idx: usize, m: &QueueScoreMeta| -> ScoredItem {
             let waited = args.now.saturating_duration_since(m.arrived);
@@ -3906,15 +3944,21 @@ impl PrefillWorkBook {
                 idx,
                 waited_s,
                 starved,
+                starved_priority: bypass_room && starved,
                 key,
                 svc_s,
                 arrival_id: m.arrival_id,
             }
         };
 
-        // L1-resident top-K binary heap over compact L2-resident `meta`
-        // (zero large heap allocations / zero page faults, and off `book.state`!).
+        // L1-resident top-K SPTF heap (+ tiny top-32 oldest-first heap when
+        // `!bypass_room`) in ONE single L2-cache pass over `meta` off `book.state`!
         let mut heap: BinaryHeap<ScoredItem> = BinaryHeap::with_capacity(window + 1);
+        let mut oldest_heap: BinaryHeap<OldestItem> = if bypass_room {
+            BinaryHeap::new()
+        } else {
+            BinaryHeap::with_capacity(oldest_window + 1)
+        };
         for (idx, m) in meta.iter().enumerate() {
             let item = score_one(idx, m);
             if heap.len() < window {
@@ -3924,8 +3968,30 @@ impl PrefillWorkBook {
                     *worst = item;
                 }
             }
+            if !bypass_room {
+                let oldest = OldestItem {
+                    idx: item.idx,
+                    waited_s: item.waited_s,
+                    starved: item.starved,
+                    key: item.key,
+                    svc_s: item.svc_s,
+                    arrival_id: item.arrival_id,
+                };
+                if oldest_heap.len() < oldest_window {
+                    oldest_heap.push(oldest);
+                } else if let Some(mut newest) = oldest_heap.peek_mut() {
+                    if oldest < *newest {
+                        *newest = oldest;
+                    }
+                }
+            }
         }
         let mut active_ranked: Vec<(usize, f64, bool, f64, f64)> = heap
+            .into_sorted_vec()
+            .into_iter()
+            .map(|it| (it.idx, it.waited_s, it.starved, it.key, it.svc_s))
+            .collect();
+        let mut oldest_ranked: Vec<(usize, f64, bool, f64, f64)> = oldest_heap
             .into_sorted_vec()
             .into_iter()
             .map(|it| (it.idx, it.waited_s, it.starved, it.key, it.svc_s))
@@ -3977,9 +4043,11 @@ impl PrefillWorkBook {
         let mut remaining_queue_len = meta.len();
         let mut remaining_queue_tokens = held_uncached_tokens;
 
-        while releases.len() < effective_max_batch && !active_ranked.is_empty() {
+        while releases.len() < effective_max_batch
+            && (!active_ranked.is_empty() || !oldest_ranked.is_empty())
+        {
             let still_room = rows.iter().any(|r| r.room().is_some());
-            let still_starved = active_ranked.iter().any(|r| r.2);
+            let still_starved = bypass_room && active_ranked.iter().any(|r| r.2);
             if !still_room && !still_starved {
                 break;
             }
@@ -3988,24 +4056,70 @@ impl PrefillWorkBook {
                 outstanding: &outstanding,
                 last: tie_last.as_deref(),
             });
-            let mut pick = pick_from_ranked(
-                &ctx.params,
-                args.urls,
-                &rows,
-                &active_ranked,
-                |orig_idx, out| {
-                    let h = get_held(orig_idx);
-                    queue_terms_into(
-                        h.candidates,
-                        args.urls,
-                        &present_workers,
-                        h.input_tokens,
-                        out,
-                    )
-                },
-                tie.as_ref(),
-                args.walk_options,
-            );
+            let oldest_idx = oldest_ranked.first().map(|r| r.0);
+            let oldest_wait_s = oldest_ranked.first().map_or(0.0, |r| r.1);
+            if !bypass_room && oldest_wait_s < fifo_trigger_s {
+                *fifo_credit_s = (*fifo_credit_s).min(0.0);
+            }
+            let want_fifo = !bypass_room
+                && !oldest_ranked.is_empty()
+                && oldest_wait_s >= fifo_trigger_s
+                && *fifo_credit_s >= 0.0;
+            let mut used_fifo = false;
+            let mut pick = if want_fifo {
+                let fifo_pick = pick_from_ranked(
+                    &ctx.params,
+                    args.urls,
+                    &rows,
+                    &oldest_ranked,
+                    |orig_idx, out| {
+                        let h = get_held(orig_idx);
+                        queue_terms_into(
+                            h.candidates,
+                            args.urls,
+                            &present_workers,
+                            h.input_tokens,
+                            out,
+                        )
+                    },
+                    tie.as_ref(),
+                    GlobalQueueWalkOptions {
+                        fifo_turn: true,
+                        ..args.walk_options
+                    },
+                );
+                if fifo_pick.is_some() {
+                    used_fifo = true;
+                    fifo_pick
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if pick.is_none() && !active_ranked.is_empty() {
+                pick = pick_from_ranked(
+                    &ctx.params,
+                    args.urls,
+                    &rows,
+                    &active_ranked,
+                    |orig_idx, out| {
+                        let h = get_held(orig_idx);
+                        queue_terms_into(
+                            h.candidates,
+                            args.urls,
+                            &present_workers,
+                            h.input_tokens,
+                            out,
+                        )
+                    },
+                    tie.as_ref(),
+                    GlobalQueueWalkOptions {
+                        fifo_turn: false,
+                        ..args.walk_options
+                    },
+                );
+            }
             if pick.is_none() && !expanded_all {
                 // Rare non-work-stealing pinned case: score full remaining queue.
                 let mut picked_set = std::collections::HashSet::with_capacity(releases.len());
@@ -4040,15 +4154,21 @@ impl PrefillWorkBook {
                         )
                     },
                     tie.as_ref(),
-                    args.walk_options,
+                    GlobalQueueWalkOptions {
+                        fifo_turn: false,
+                        ..args.walk_options
+                    },
                 );
             }
             let Some(pick) = pick else {
                 break;
             };
-            // Remove picked entry from active_ranked so it cannot be re-picked.
+            // Remove picked entry from BOTH ranked lists so it cannot be re-picked.
             if let Some(pos) = active_ranked.iter().position(|r| r.0 == pick.index) {
                 active_ranked.remove(pos);
+            }
+            if let Some(pos) = oldest_ranked.iter().position(|r| r.0 == pick.index) {
+                oldest_ranked.remove(pos);
             }
 
             let h = get_held(pick.index);
@@ -4266,6 +4386,30 @@ impl PrefillWorkBook {
                     .saturating_sub(h.max_expected_hit.min(h.input_tokens));
                 remaining_queue_tokens =
                     remaining_queue_tokens.saturating_sub(u128::from(released_uncached));
+                if !bypass_room {
+                    let svc = pick.service_s.max(floor_s);
+                    let share = if any_starved || pick.starved {
+                        STARVED_FIFO_COMPUTE_SHARE
+                    } else {
+                        DEFAULT_FIFO_COMPUTE_SHARE
+                    };
+                    // Count BOTH explicit FIFO picks AND SPTF picks that
+                    // naturally drained the oldest held entry (e.g., onto idle
+                    // GPUs when the warm queue is empty) so we never
+                    // double-credit FIFO for draining heavy cold prompts!
+                    let served_oldest = used_fifo || oldest_idx == Some(pick.index);
+                    if served_oldest {
+                        *fifo_credit_s = (*fifo_credit_s - svc).max(-60.0);
+                    } else {
+                        let cap = if oldest_wait_s >= fifo_trigger_s {
+                            20.0
+                        } else {
+                            0.0
+                        };
+                        *fifo_credit_s =
+                            (*fifo_credit_s + svc * (share / (1.0 - share))).min(cap);
+                    }
+                }
             }
             remaining_queue_len = remaining_queue_len.saturating_sub(1);
             releases.push((pick.index, result));
@@ -7362,13 +7506,43 @@ mod tests {
                 pull_queued: 0,
             },
         ];
-        // Use non-zero copy price so Pass 1 prefers full p0 and Pass 2 steals to idle p1.
-        let steal_params = PlacementCostParams {
+        // First verify dual-copy L2 (`copy_price = 4.6`) respects copy_price and
+        // refuses to blindly steal a 50K-cached request off p0 (protecting L2 hit rate).
+        let dual_copy_params = PlacementCostParams {
             l2_single_copy: false,
             copy_price: 4.6,
             ..params
         };
         let held = [queue_held("r2", 52_000, &cands, None, false)];
+        let dual_step = book
+            .queue_step(
+                dual_copy_params,
+                &held,
+                &QueueStepArgs {
+                    walk_options: GlobalQueueWalkOptions {
+                        policy: GlobalQueuePolicy::SptfAging,
+                        aging_tau_s: 2.5,
+                        work_stealing: true,
+                        fifo_turn: false,
+                    },
+                    max_inflight_prefill_s: Some(0.001),
+                    ..queue_args(&urls, &depth)
+                },
+            )
+            .unwrap();
+        assert!(
+            dual_step.release.is_none(),
+            "dual-copy work-stealing must not thrash a 50K cached prefix"
+        );
+
+        // Under shared single-copy L2 (`--l2-single-copy`, lambda = 0) with L1
+        // affinity preferring full p0, Pass 2 steals freely to idle p1 with ZERO
+        // walk_mismatch!
+        let steal_params = PlacementCostParams {
+            l2_single_copy: true,
+            l1_affinity_bonus_ms: 200.0,
+            ..params
+        };
         let step = book
             .queue_step(
                 steal_params,
@@ -7378,6 +7552,7 @@ mod tests {
                         policy: GlobalQueuePolicy::SptfAging,
                         aging_tau_s: 2.5,
                         work_stealing: true,
+                        fifo_turn: false,
                     },
                     max_inflight_prefill_s: Some(0.001),
                     ..queue_args(&urls, &depth)
