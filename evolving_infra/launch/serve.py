@@ -337,7 +337,7 @@ class Stack:
             master_bin = shutil.which("mooncake_master") or "/opt/sglang/bin/mooncake_master"
             master_argv = [
                 master_bin,
-                f"--port={mc_port}",
+                f"--rpc_port={mc_port}",
                 f"--metrics_port={mc_metrics}",
                 f"--allocation_strategy={mc.get('allocation_strategy', 'local_first')}",
                 f"--eviction_high_watermark_ratio={mc.get('eviction_high_watermark_ratio', 0.92)}",

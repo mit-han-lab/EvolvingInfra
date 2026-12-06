@@ -127,6 +127,7 @@ class DeferredWriteSubmit:
         finish_releases: Any = None,
         slack_probe: Optional[Callable[[], bool]] = None,
         budget: Any = None,
+        kv_events_publisher: Any = None,
     ):
         from decoupled_engine.srt.managers.scheduler_components.m2_lockstep_stats import (
             LockstepStats,
@@ -138,7 +139,7 @@ class DeferredWriteSubmit:
         # Host-tier headroom kept by every flush (0: off); tree: the cache
         # whose top_up_host_headroom() evicts toward it.
         self.tree = tree
-        self.host_headroom = host_headroom if tree is not None else 0
+        self.host_headroom = host_headroom if (tree is not None and cc is not None) else 0
         self.host_headroom_per_pass = host_headroom_per_pass
         self._last_log = time.monotonic()
         # M2_LOCKSTEP hazard counters; .fix = SGLANG_M2_WRITE_MERGE_LOCKSTEP.
@@ -150,12 +151,18 @@ class DeferredWriteSubmit:
         # finished requests queued before the launch block.
         self.finish_releases = finish_releases
         self._pre_launch_finishes: Optional[int] = None
+        self._pre_launch_armed: bool = False
         # SGLANG_FLUSH_SLACK_MAX_HOLD: True while the forward the loop processes
         # next still runs (forward_in_flight). None: the optional work always runs.
         self.slack_probe = slack_probe
         # SGLANG_POST_LAUNCH_BUDGET_MS: PostLaunchBudget (post_launch_budget.py)
         # or None; with it, the optional work also fits a per-pass time budget.
         self.budget = budget
+        # Immediate post-shadow KV-event publication so deferred export/finish
+        # releases become visible to the router while the GPU forward is still
+        # running (eliminating both pre-launch poll_released stalls and the
+        # extra-pass KV-event delay).
+        self.kv_events_publisher = kv_events_publisher
 
     @classmethod
     def for_loop(cls, scheduler: Any, loop: str) -> DeferredWriteSubmit:
@@ -166,8 +173,13 @@ class DeferredWriteSubmit:
 
         if not PrefillUnserializeConfig.from_env().defer_write_submit:
             return cls()
-        cc = write_controller_for_deferral(getattr(scheduler, "tree_cache", None))
-        if cc is None:
+        tree_raw = getattr(scheduler, "tree_cache", None)
+        cc = write_controller_for_deferral(tree_raw)
+        finish_releases = getattr(
+            getattr(scheduler, "batch_result_processor", None), "finish_releases", None
+        )
+        has_external_linker = getattr(tree_raw, "linker", None) is not None
+        if cc is None and not (finish_releases is not None and has_external_linker):
             return cls()
         try:
             tp_rank = get_parallel().tp_rank
@@ -175,33 +187,37 @@ class DeferredWriteSubmit:
             # CPU stand-ins publish no runtime context: the old tolerant read.
             tp_rank = getattr(getattr(scheduler, "ps", None), "tp_rank", 0)
         if tp_rank == 0:
-            logger.info(
-                "%s loop=%s on (6h deferred write submit; io_backend=%s layout=%s)",
-                LOG_TAG,
-                loop,
-                getattr(cc, "io_backend", None),
-                getattr(getattr(cc, "mem_pool_host", None), "layout", None),
-            )
+            if cc is not None:
+                logger.info(
+                    "%s loop=%s on (6h deferred write submit; io_backend=%s layout=%s)",
+                    LOG_TAG,
+                    loop,
+                    getattr(cc, "io_backend", None),
+                    getattr(getattr(cc, "mem_pool_host", None), "layout", None),
+                )
+            else:
+                logger.info(
+                    "%s loop=%s on (external-linker shadow finish release + immediate KV events)",
+                    LOG_TAG,
+                    loop,
+                )
         from decoupled_engine.srt.environ import envs
         from decoupled_engine.srt.managers.scheduler_components.m2_lockstep_stats import (
             LockstepStats,
         )
 
-        pace_bytes = envs.SGLANG_HICACHE_WRITE_PACE_BYTES.get()
-        if not hasattr(cc, "enable_write_pacing"):
+        pace_bytes = envs.SGLANG_HICACHE_WRITE_PACE_BYTES.get() if cc is not None else 0
+        if cc is None or not hasattr(cc, "enable_write_pacing"):
             pace_bytes = 0
         if pace_bytes > 0 and getattr(cc, "write_pacer", None) is None:
             # Only this loop pumps the pacer (flush), so only it turns it on.
             cc.enable_write_pacing(
                 pace_bytes, envs.SGLANG_HICACHE_WRITE_PACE_BACKLOG_BYTES.get()
             )
-        tree = getattr(scheduler, "tree_cache", None)
+        tree = tree_raw if cc is not None else None
         if not hasattr(tree, "top_up_host_headroom"):
             tree = None
         # Only a loop with this flush releases them, so only it turns it on.
-        finish_releases = getattr(
-            getattr(scheduler, "batch_result_processor", None), "finish_releases", None
-        )
         if finish_releases is not None:
             finish_releases.enabled = True
             if tp_rank == 0:
@@ -284,11 +300,12 @@ class DeferredWriteSubmit:
             finish_releases=finish_releases,
             slack_probe=slack_probe,
             budget=budget,
+            kv_events_publisher=getattr(scheduler, "kv_events_publisher", None),
         )
 
     @property
     def active(self) -> bool:
-        return self.cc is not None
+        return self.cc is not None or self.finish_releases is not None
 
     def hold(self) -> None:
         """Hold write-through submissions until the next flush()."""
@@ -311,11 +328,13 @@ class DeferredWriteSubmit:
         must merge the same writes.
         SGLANG_M2_WRITE_MERGE_LOCKSTEP=0: only remember (the old merge)."""
         cc = self.cc
-        if cc is None:
+        if cc is None and self.finish_releases is None:
             return
-        if self.lockstep.fix:
-            cc.defer_start_writing = True
-        self._pre_launch_writes = len(cc.write_queue)
+        self._pre_launch_armed = True
+        if cc is not None:
+            if self.lockstep.fix:
+                cc.defer_start_writing = True
+            self._pre_launch_writes = len(cc.write_queue)
         if self.finish_releases is not None:
             self._pre_launch_finishes = len(self.finish_releases)
         if self.budget is not None:
@@ -327,72 +346,74 @@ class DeferredWriteSubmit:
         ``after_early_result`` (the launch just made followed an early result
         processing), only the writes queued before mark_pre_launch()."""
         cc = self.cc
-        if cc is None:
+        if cc is None and self.finish_releases is None:
             return
         if self.budget is not None:
             # The first post-launch step if the loop ran no walk after the launch.
             self.budget.open()
+        launched = self._pre_launch_armed
+        self._pre_launch_armed = False
         mark, self._pre_launch_writes = self._pre_launch_writes, None
         finish_mark, self._pre_launch_finishes = self._pre_launch_finishes, None
-        cc.defer_start_writing = False
-        queued = len(cc.write_queue)
-        limit = None
-        if after_early_result and mark is not None:
-            prefix = min(mark, queued)
-            if self.lockstep.fix:
-                limit = prefix
-            self.lockstep.early_flush(
-                queued, prefix, kept=0 if limit is None else queued - limit
-            )
-        n = queued if limit is None else limit
-        if n:
-            STATS[(self.loop, "flushes")] += 1
-            STATS[(self.loop, "writes")] += n
-            t0 = time.perf_counter()
-            # SGLANG_SCHED_PHASE_TIMERS: the held writes' submit (index move
-            # + copy launch) as phase write.flush_submit.
-            with phase("write.flush_submit"):
-                if limit is None:
-                    cc.start_writing()
+        if cc is not None:
+            cc.defer_start_writing = False
+            queued = len(cc.write_queue)
+            limit = None
+            if after_early_result and mark is not None:
+                prefix = min(mark, queued)
+                if self.lockstep.fix:
+                    limit = prefix
+                self.lockstep.early_flush(
+                    queued, prefix, kept=0 if limit is None else queued - limit
+                )
+            n = queued if limit is None else limit
+            if n:
+                STATS[(self.loop, "flushes")] += 1
+                STATS[(self.loop, "writes")] += n
+                t0 = time.perf_counter()
+                # SGLANG_SCHED_PHASE_TIMERS: the held writes' submit (index move
+                # + copy launch) as phase write.flush_submit.
+                with phase("write.flush_submit"):
+                    if limit is None:
+                        cc.start_writing()
+                    else:
+                        cc.start_writing(limit=n)
+                us = int((time.perf_counter() - t0) * 1e6)
+                STATS[(self.loop, "flush_us")] += us
+                key = (self.loop, "flush_us_max")
+                STATS[key] = max(STATS[key], us)
+            if limit is not None and cc.write_queue:
+                # The early result's writes: held for the next flush.
+                STATS[(self.loop, "early_result_held")] += len(cc.write_queue)
+            # SGLANG_FLUSH_SLACK_MAX_HOLD: after a launch (mark_pre_launch ran), the
+            # optional work below runs only while the forward the loop processes
+            # next still runs. Otherwise this rank is behind its GPU, and that work
+            # would delay its next launch.
+            pacer = getattr(cc, "write_pacer", None)
+            if pacer is not None:
+                # Every flush, new writes or not: this pass's share of the slices.
+                # Above the backlog bound the pump sends everything, slack or not.
+                if pacer.pending_bytes > pacer.backlog_bytes or self._may_run("pace", launched):
+                    t0 = self._clock()
+                    with phase("write.pace"):
+                        sent = cc.pump_writes()
+                    STATS[(self.loop, "paced_bytes")] += sent
+                    if sent:
+                        self._ran("pace", self._clock() - t0)
                 else:
-                    cc.start_writing(limit=n)
-            us = int((time.perf_counter() - t0) * 1e6)
-            STATS[(self.loop, "flush_us")] += us
-            key = (self.loop, "flush_us_max")
-            STATS[key] = max(STATS[key], us)
-        if limit is not None and cc.write_queue:
-            # The early result's writes: held for the next flush.
-            STATS[(self.loop, "early_result_held")] += len(cc.write_queue)
-        # SGLANG_FLUSH_SLACK_MAX_HOLD: after a launch (mark_pre_launch ran), the
-        # optional work below runs only while the forward the loop processes
-        # next still runs. Otherwise this rank is behind its GPU, and that work
-        # would delay its next launch.
-        launched = mark is not None
-        pacer = getattr(cc, "write_pacer", None)
-        if pacer is not None:
-            # Every flush, new writes or not: this pass's share of the slices.
-            # Above the backlog bound the pump sends everything, slack or not.
-            if pacer.pending_bytes > pacer.backlog_bytes or self._may_run("pace", launched):
-                t0 = self._clock()
-                with phase("write.pace"):
-                    sent = cc.pump_writes()
-                STATS[(self.loop, "paced_bytes")] += sent
-                if sent:
-                    self._ran("pace", self._clock() - t0)
-            else:
-                STATS[(self.loop, "slack_skips")] += 1
-        if self.host_headroom > 0:
-            if self._may_run("top_up", launched):
-                t0 = self._clock()
-                with phase("write.host_headroom"):
-                    freed = self.tree.top_up_host_headroom(
-                        self.host_headroom, self.host_headroom_per_pass
-                    )
-                STATS[(self.loop, "headroom_freed")] += freed
-                if freed:
-                    self._ran("top_up", self._clock() - t0)
-            else:
-                STATS[(self.loop, "slack_skips")] += 1
+                    STATS[(self.loop, "slack_skips")] += 1
+            if self.host_headroom > 0:
+                if self._may_run("top_up", launched):
+                    t0 = self._clock()
+                    with phase("write.host_headroom"):
+                        freed = self.tree.top_up_host_headroom(
+                            self.host_headroom, self.host_headroom_per_pass
+                        )
+                    STATS[(self.loop, "headroom_freed")] += freed
+                    if freed:
+                        self._ran("top_up", self._clock() - t0)
+                else:
+                    STATS[(self.loop, "slack_skips")] += 1
         if self.finish_releases is not None and len(self.finish_releases):
             # After an early result, what was queued before the launch: every
             # TP rank releases the same requests (and merges the same writes).
@@ -428,7 +449,10 @@ class DeferredWriteSubmit:
     def _release_finishes(self, cc: Any, limit: Optional[int], overdue_only: bool = False) -> None:
         """This flush's share of the finished requests' releases. The writes
         their checkpoints queue stay held for the next flush."""
-        held, cc.defer_start_writing = cc.defer_start_writing, True
+        if cc is not None:
+            held, cc.defer_start_writing = cc.defer_start_writing, True
+        else:
+            held = False
         may_continue = (
             (lambda: self.budget.allows("release", again=True))
             if self.budget is not None
@@ -446,12 +470,17 @@ class DeferredWriteSubmit:
                         limit, overdue_only=overdue_only
                     )
             if released:
+                # Immediately flush BlockStored KV events in the GPU forward shadow
+                # so the router sees newly checkpointed prefixes without a pass delay.
+                if self.kv_events_publisher is not None:
+                    self.kv_events_publisher.publish_kv_events(now=True)
                 self._ran("release", self._clock() - t0)
             STATS[(self.loop, "finish_releases")] += released
             if overdue_only and not released:
                 STATS[(self.loop, "slack_skips")] += 1
         finally:
-            cc.defer_start_writing = held
+            if cc is not None:
+                cc.defer_start_writing = held
 
     def stats_line(self) -> str:
         fields = (

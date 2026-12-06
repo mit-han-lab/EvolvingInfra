@@ -234,6 +234,9 @@ class _FakeMooncakeStorage:
             out[t.name] = res
         return out
 
+    def close(self):
+        pass
+
     def batch_get_v2(self, transfers, extra_info=None):
         self.get_calls += 1
         out = {}
@@ -251,6 +254,9 @@ class _FakeMooncakeStorage:
                     res.append(True)
             out[t.name] = res
         return out
+
+    def close(self):
+        pass
 
 
 def _make_direct_linker(page_size: int = 4, num_pages: int = 32):
@@ -284,6 +290,8 @@ def _make_direct_linker(page_size: int = 4, num_pages: int = 32):
         pp_size=1,
         attn_cp_rank=0,
         attn_cp_size=1,
+        attn_tp_cache_group=None,
+        tp_cache_group=None,
         token_to_kv_pool_allocator=types.SimpleNamespace(get_kvcache=lambda: None),
     )
     server_args = types.SimpleNamespace(enable_linker_mla_dedup=False)
@@ -295,7 +303,7 @@ def _make_direct_linker(page_size: int = 4, num_pages: int = 32):
         mock.patch(
             "decoupled_engine.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker.get_parallel",
             return_value=types.SimpleNamespace(
-                attn_tp_rank=0, attn_tp_size=1, dp_rank=0, gpu_id=0
+                tp_rank=0, tp_size=1, attn_tp_rank=0, attn_tp_size=1, dp_rank=0, gpu_id=0
             ),
         ),
         mock.patch(
@@ -364,6 +372,7 @@ def test_mooncake_direct_linker_whole_batch_load_and_lookahead_prefetch():
                     ),
                 ]
             )
+            linker.offload_queue.join()
             assert linker.pop_completed_offload() is True
             assert storage.put_calls == 1
 
@@ -615,17 +624,18 @@ def test_delta_r_checkpoint_detection_and_r_weighted_tree_core():
     )
 
     core = object.__new__(UnifiedTreeCore)
-    root = UnifiedTreeNode(id=0, num_components=2)
+    comps = (ComponentType.FULL, ComponentType.SWA)
+    root = UnifiedTreeNode(comps)
     core.root_node = root
     core.kv_session_retention = None
 
     # Chain root -> n1 -> n2 (unbranched interior n1 with same R as n2: ΔR == 0).
-    n1 = UnifiedTreeNode(id=1, num_components=2)
+    n1 = UnifiedTreeNode(comps)
     n1.parent = root
     n1.hit_count = 1
     n1.host_session_count = 2
 
-    n2 = UnifiedTreeNode(id=2, num_components=2)
+    n2 = UnifiedTreeNode(comps)
     n2.parent = n1
     n2.hit_count = 1
     n2.host_session_count = 2
@@ -640,7 +650,7 @@ def test_delta_r_checkpoint_detection_and_r_weighted_tree_core():
 
     # Structural fork (2 children) -> always ΔR != 0 checkpoint!
     n2.host_session_count = 2
-    n3 = UnifiedTreeNode(id=3, num_components=2)
+    n3 = UnifiedTreeNode(comps)
     n3.parent = n1
     n3.host_session_count = 1
     n1.children[(2,)] = n3
@@ -691,7 +701,7 @@ def test_symmetric_defaults_skips_hicache_and_servicer_under_external_linker():
 
 
 def test_v41_flash_memv2_yaml_and_stack_generation(tmp_path):
-    from evolving_infra.launch.layout import load_config
+    from evolving_infra.launch.__main__ import load as load_config
     from evolving_infra.launch.serve import Stack
 
     repo = Path(__file__).resolve().parents[2]
@@ -840,14 +850,17 @@ def test_swa_branch_replay_and_lookahead_prefetch_fast_path_zero_rpc():
                 swa_branching_seqlen=None,
             )
             base_match = MatchResult(
-                device_indices=torch.empty(0, dtype=torch.int64),
+                device_prefix_len=0,
                 last_device_node=0,
                 last_host_node=0,
+                best_match_node=0,
                 host_hit_length=0,
             )
-            staged_toks = wrapper.stage_prefetch(
-                RadixKey(prompt), req, base_match
-            )
+            m1 = wrapper.match(RadixKey(prompt), req, base_match)
+            assert m1.host_hit_length == 16
+            assert m1.swa_branch_replay is True
+            assert m1.swa_branching_seqlen == 20
+            staged_toks = wrapper.stage_prefetch(req)
             assert staged_toks == 16  # 4 FULL pages (backed off 1 page from 20)
             assert storage.exist_calls == 1
             assert wrapper.submit_prefetch(ready_event=_DummyEvent()) is True
@@ -889,28 +902,36 @@ def test_swa_branch_replay_and_lookahead_prefetch_fast_path_zero_rpc():
                 swa_branch_replay=False,
                 swa_branching_seqlen=None,
             )
-            assert wrapper.stage_prefetch(RadixKey(prompt), req2, base_match) == 16
+            wrapper.match(RadixKey(prompt), req2, base_match)
+            assert wrapper.stage_prefetch(req2) == 16
             assert wrapper.submit_prefetch(ready_event=_DummyEvent()) is True
             assert wrapper.finish_prefetch() == 16
             assert wrapper.release_unadmitted_prefetches(set()) == 1
             assert len(freed_full) == 1 and len(freed_full[0]) == 16
 
-            # 4) NextBatchHostPrefetch.build succeeds on V4.1 is_hybrid_swa with external linker!
+            # 4) NextBatchHostPrefetch succeeds on V4.1 is_hybrid_swa with external linker!
+            from decoupled_engine.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+            fake_tree = object.__new__(UnifiedRadixCache)
+            fake_tree.linker = wrapper
+            fake_tree.tree_core = types.SimpleNamespace(page_size=4)
             fake_sched = types.SimpleNamespace(
+                enable_overlap=True,
                 enable_hierarchical_cache=False,
                 enable_unified_cache_external_linker=True,
                 is_hybrid_swa=True,
                 is_hybrid_ssm=False,
-                tree_cache=types.SimpleNamespace(linker=wrapper, page_size=4),
+                enable_lora=False,
+                tree_cache=fake_tree,
                 chunked_prefill_size=16384,
                 max_prefill_tokens=32768,
             )
             with mock.patch(
-                "decoupled_engine.srt.managers.scheduler_components.next_batch_host_prefetch.envs.SGLANG_HICACHE_PREFETCH_NEXT_BATCH.get",
-                return_value=True,
+                "decoupled_engine.srt.managers.scheduler_components.next_batch_host_prefetch.get_parallel",
+                return_value=types.SimpleNamespace(pp_size=1, attn_cp_size=1),
             ):
-                pf = NextBatchHostPrefetch.build(fake_sched)
-                assert pf is not None and pf._is_external_linker is True
+                pf = NextBatchHostPrefetch(fake_sched)
+                assert pf.is_linker_mode is True
     finally:
         try:
             next(gen)
@@ -984,3 +1005,52 @@ def test_release_kv_cache_decode_delta_finish_vs_abort():
     assert off_a == []
     assert ckpts_a == []
     assert frees_a == [(0, 1050)]
+
+
+def test_deferred_write_submit_external_linker_shadow_release_and_immediate_kv_events():
+    from decoupled_engine.srt.managers.scheduler_components.deferred_write_submit import (
+        DeferredWriteSubmit,
+    )
+    from decoupled_engine.srt.managers.scheduler_components.finish_release_queue import (
+        FinishReleaseQueue,
+    )
+
+    released_rids = []
+    published_now = []
+
+    alloc = types.SimpleNamespace(
+        free_group_begin=lambda: None,
+        free_group_end=lambda: None,
+    )
+    fq = FinishReleaseQueue(
+        tree_cache=None,
+        allocator=alloc,
+        tokens_per_pass=131072,
+        release=lambda req, tc, checkpoint: released_rids.append((req.rid, checkpoint)),
+    )
+    pub = types.SimpleNamespace(
+        publish_kv_events=lambda now=False: published_now.append(now)
+    )
+    fake_sched = types.SimpleNamespace(
+        tree_cache=types.SimpleNamespace(linker=object(), cache_controller=None),
+        batch_result_processor=types.SimpleNamespace(finish_releases=fq),
+        kv_events_publisher=pub,
+        ps=types.SimpleNamespace(tp_rank=0),
+    )
+    with mock.patch(
+        "decoupled_engine.srt.disaggregation.prefill_loop_unserialize.PrefillUnserializeConfig.from_env",
+        return_value=types.SimpleNamespace(defer_write_submit=True),
+    ):
+        dws = DeferredWriteSubmit.for_loop(fake_sched, "overlap")
+    assert dws.active is True
+    assert fq.enabled is True
+    req = types.SimpleNamespace(
+        rid="exp-1",
+        kv=types.SimpleNamespace(cache_protected_len=0),
+        owned_kv_len=lambda: 8192,
+    )
+    assert fq.defer(req, checkpoint=True) is True
+    dws.mark_pre_launch()
+    dws.flush()
+    assert released_rids == [("exp-1", True)]
+    assert published_now == [True]
