@@ -609,6 +609,9 @@ class UnifiedRadixCache(BasePrefixCache):
         self.buffer_pipeline: Optional[BufferModePipeline] = None
         # Session of the insert whose actions are being applied (see ``insert``).
         self.insert_session_id: Optional[str] = None
+        # Prefix length already loaded from external linker for the active insert,
+        # used to suppress redundant re-offloads of pages just read from Shared L2.
+        self._insert_external_stored_len: int = 0
         # Write-side dedupe: beliefs about what storage already holds, so
         # re-inserts of hot prefixes skip the redundant backup.
         self.storage_existence_cache = StorageExistenceCache()
@@ -3273,7 +3276,16 @@ class UnifiedRadixCache(BasePrefixCache):
                     (end - shift) // page * page for end in chunk_ends
                 ]
                 req.release_insert_chunk_ends = None  # used once
-        result = self.insert(insert_params)
+        prev_ext_stored = self._insert_external_stored_len
+        self._insert_external_stored_len = (
+            self.linker.get_loaded_prefix_len(req.rid)
+            if self.linker is not None
+            else 0
+        )
+        try:
+            result = self.insert(insert_params)
+        finally:
+            self._insert_external_stored_len = prev_ext_stored
 
         if drops_incoming_swa:
             # The tree retains only FULL slots. Drop request-owned SWA
@@ -3513,7 +3525,10 @@ class UnifiedRadixCache(BasePrefixCache):
                 self.token_to_kv_pool_allocator.free_full_segment(indices, start_pos=0)
         elif isinstance(action, BackupKV):
             if self.linker is not None:
-                self.linker.offload_nodes(action.node_ids)
+                self.linker.offload_nodes(
+                    action.node_ids,
+                    external_stored_len=self._insert_external_stored_len,
+                )
             else:
                 self._execute_and_commit_kv_backup(action)
         else:

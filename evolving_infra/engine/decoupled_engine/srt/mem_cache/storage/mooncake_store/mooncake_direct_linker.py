@@ -224,6 +224,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.stats = {
             "lookup": 0,
             "lookup_ms": 0.0,
+            "exact_hits": 0,
+            "swa_branch_replays": 0,
             "load": 0,
             "load_tokens": 0,
             "load_ms": 0.0,
@@ -233,6 +235,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             "offload": 0,
             "offload_tokens": 0,
             "offload_ms": 0.0,
+            "skipped_reoffload_tokens": 0,
             "delta_offload": 0,
             "delta_offload_tokens": 0,
             "delta_offload_ms": 0.0,
@@ -632,8 +635,12 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         if not self.offload_owner:
             self.offload_results.put(True)
             return True
-        kv = next(transfer for transfer in transfers if transfer.name == PoolName.KV)
-        tokens = len(kv.keys) * self.page_size
+        kv = next((t for t in transfers if t.name == PoolName.KV), None)
+        tokens = (
+            len(kv.keys) * self.page_size
+            if kv is not None
+            else max((len(t.keys) for t in transfers), default=0) * self.page_size
+        )
         ready_events = self.record_offload_ready()
         self.offload_queue.put((expanded, tokens, ready_events, session_id))
         return True
@@ -763,18 +770,21 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.completed_delta_offloads.put((success, task.release_payload))
         self._maybe_log_stats()
 
-    def _maybe_log_stats(self) -> None:
+    def _maybe_log_stats(self, force: bool = False) -> None:
         now = time.monotonic()
-        if now - self._last_stats_log_t < 60.0:
+        if not force and now - self._last_stats_log_t < 60.0:
             return
         self._last_stats_log_t = now
         s = self.get_stats()
         logger.info(
-            "MOONCAKE_L2_STATS lookup=%d (%.2fms) load=%d (%dtok %.2fms) "
-            "prefetch=%d (%dtok %.2fms) offload=%d (%dtok %.2fms) "
+            "MOONCAKE_L2_STATS lookup=%d (%.2fms exact=%d swa_replay=%d) "
+            "load=%d (%dtok %.2fms) prefetch=%d (%dtok %.2fms) "
+            "offload=%d (%dtok %.2fms skip_reoffload=%dtok) "
             "delta_offload=%d (%dtok %.2fms)",
             s["lookup"],
             s["lookup_mean_ms"],
+            s["exact_hits"],
+            s["swa_branch_replays"],
             s["load"],
             s["load_tokens"],
             s["load_mean_ms"],
@@ -784,6 +794,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             s["offload"],
             s["offload_tokens"],
             s["offload_mean_ms"],
+            s["skipped_reoffload_tokens"],
             s["delta_offload"],
             s["delta_offload_tokens"],
             s["delta_offload_mean_ms"],
@@ -831,7 +842,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.load_thread.join()
         self.prefetch_thread.join()
         self.offload_thread.join()
-        logger.info("Mooncake direct linker stats: %s", self.get_stats())
+        self._maybe_log_stats(force=True)
         self.storage.close()
         if self.mla_broadcaster is not None:
             self.mla_broadcaster.destroy()

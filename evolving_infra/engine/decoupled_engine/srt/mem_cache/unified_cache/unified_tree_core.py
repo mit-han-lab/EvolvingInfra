@@ -4078,6 +4078,36 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         child_r = self.effective_ref_count(only_child)
         return parent_r != child_r
 
+    def needs_swa_checkpoint_coverage(
+        self, node: UnifiedTreeNode, cover_tokens: int
+    ) -> bool:
+        """Whether ``node`` needs SWA retained/offloaded for a ΔR != 0 checkpoint.
+
+        True when ``node`` itself is a ΔR != 0 checkpoint OR lies within
+        ``cover_tokens`` above a descendant ΔR != 0 checkpoint along single-child
+        links. This protects the 1-page parent split off by
+        ``_maybe_split_leaf_for_swa_lock`` so multi-page windows and
+        ``--enable-decoder-swa-bounded-replay`` (which caps matches ``W`` tokens
+        before prompt end) hit exact SWA instead of falling back to branch replay.
+        """
+        if node is self.root_node:
+            return False
+        if self.is_swa_delta_r_checkpoint(node):
+            return True
+        if cover_tokens <= 0:
+            return False
+        dist = 0
+        cur = node
+        while len(cur.children) == 1:
+            child = next(iter(cur.children.values()))
+            dist += len(child.key)
+            if dist > cover_tokens:
+                return False
+            if self.is_swa_delta_r_checkpoint(child):
+                return True
+            cur = child
+        return False
+
     def finish_external_linker_offload(
         self, node_ids: Sequence[NodeId], ack_id: NodeId, success: bool
     ) -> None:

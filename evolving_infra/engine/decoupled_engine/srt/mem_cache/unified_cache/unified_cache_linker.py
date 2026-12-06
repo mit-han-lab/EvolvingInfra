@@ -24,7 +24,7 @@ import logging
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
 import torch
@@ -302,6 +302,9 @@ class UnifiedCacheLinkerWrapper:
         self.prefetched_admitted_rids: list[str] = []
         # Loaded tails stay outside the tree until their forward completes.
         self.private_load_indices: dict[str, torch.Tensor] = {}
+        # rid -> page-aligned prefix length already loaded from the external store,
+        # used to suppress redundant re-offloads during checkpoint_into_tree.
+        self.loaded_prefix_lens: dict[str, int] = {}
         self.inflight_load_index = -1
         # Lookahead async prefetch state.
         self.staging_prefetches: dict[str, _PrefetchedEntry] = {}
@@ -320,6 +323,24 @@ class UnifiedCacheLinkerWrapper:
 
     def has_hit(self, rid: str) -> bool:
         return rid in self.hit_markers or rid in self.ready_prefetches
+
+    def get_loaded_prefix_len(self, rid: str) -> int:
+        return self.loaded_prefix_lens.get(rid, 0)
+
+    def _bump_linker_stat(self, key: str, delta: int) -> None:
+        stats = getattr(self.cache_linker, "stats", None)
+        if isinstance(stats, dict) and key in stats:
+            stats[key] += delta
+
+    def _node_token_span(self, node: Any) -> tuple[int, int]:
+        """Return ``(start_token, end_token)`` of ``node`` along the root path."""
+        end = 0
+        cur = node
+        root = self.cache.tree_core.root_node
+        while cur is not None and cur is not root:
+            end += len(cur.key)
+            cur = cur.parent
+        return end - len(node.key), end
 
     # ---- match: probe the remote store and report host_hit_length ----
 
@@ -401,6 +422,9 @@ class UnifiedCacheLinkerWrapper:
 
         if hit_pages == 0:
             return result
+        self._bump_linker_stat(
+            "swa_branch_replays" if use_swa_replay else "exact_hits", 1
+        )
         hit_tokens = hit_pages * page
 
         swa_transfer = by_pool.get(PoolName.SWA)
@@ -551,6 +575,7 @@ class UnifiedCacheLinkerWrapper:
                 swa_branch_seqlen=ready.swa_branch_seqlen,
             )
             self.private_load_indices[req.rid] = ready.full_indices
+            self.loaded_prefix_lens[req.rid] = ready.prefix_len
             self.prefetched_admitted_rids.append(req.rid)
             return len(ready.full_indices), req.last_node
 
@@ -588,6 +613,7 @@ class UnifiedCacheLinkerWrapper:
             swa_branch_seqlen=hit.swa_branch_seqlen,
         )
         self.private_load_indices[req.rid] = full_transfer.device_indices
+        self.loaded_prefix_lens[req.rid] = prefix_len
         self.inflight_load_rids.append(req.rid)
         return len(full_transfer.device_indices), req.last_node
 
@@ -738,22 +764,85 @@ class UnifiedCacheLinkerWrapper:
 
     # ---- offload: device -> remote, driven by the write-through chain ----
 
-    def offload_nodes(self, node_ids: Sequence[NodeId]) -> None:
-        """Persist a write-through chain, skipping nodes already in the store."""
+    def _swa_checkpoint_cover_tokens(self) -> int:
+        page = self.cache.page_size
+        swa = self._swa_component
+        if swa is None or not swa.sliding_window_size:
+            return 0
+        if getattr(self.cache, "decoder_swa_bounded_replay", False):
+            # Cover the 1-page split parent above a ΔR != 0 checkpoint so
+            # matches capped by decoder_swa_bounded_replay hit exact SWA.
+            return ((max(swa.sliding_window_size, page) + page - 1) // page) * page
+        return max(0, swa.sliding_window_size - page)
+
+    def offload_nodes(
+        self,
+        node_ids: Sequence[NodeId],
+        *,
+        external_stored_len: int = 0,
+    ) -> None:
+        """Persist a write-through chain, skipping nodes already in the store.
+
+        When ``external_stored_len > 0``, prefix pages already loaded from the
+        external store by this request are marked stored without re-offloading
+        (single-copy write-through).
+        """
         delta_r_swa = envs.SGLANG_SWA_DELTA_R_CHECKPOINT.get()
+        tree_core = self.cache.tree_core
+        page = self.cache.page_size
+        cover_tokens = self._swa_checkpoint_cover_tokens() if delta_r_swa else 0
+        needs_swa_fn = getattr(tree_core, "needs_swa_checkpoint_coverage", None)
+
         for node_id in node_ids:
-            transfers = self.cache.tree_core.build_external_linker_offload_transfers(
-                node_id
-            )
-            if transfers is not None:
-                skip_swa = self._skip_swa
-                if not skip_swa and delta_r_swa:
-                    node = self.cache.tree_core.node_by_id(node_id)
-                    if not self.cache.tree_core.is_swa_delta_r_checkpoint(node):
-                        skip_swa = True
-                if skip_swa:
-                    transfers = [t for t in transfers if t.name != PoolName.SWA]
-                self._offload_node(node_id, transfers)
+            transfers = tree_core.build_external_linker_offload_transfers(node_id)
+            if transfers is None:
+                continue
+            node = tree_core.node_by_id(node_id)
+            if external_stored_len > 0:
+                node_start, node_end = self._node_token_span(node)
+                if node_end <= external_stored_len:
+                    node.external_cache_stored = True
+                    self._bump_linker_stat("skipped_reoffload_tokens", len(node.key))
+                    continue
+                if node_start < external_stored_len < node_end:
+                    skip_tokens = external_stored_len - node_start
+                    skip_pages = skip_tokens // page
+                    if skip_pages > 0:
+                        trimmed = []
+                        for xfer in transfers:
+                            if xfer.name == PoolName.KV:
+                                if skip_pages < len(xfer.keys):
+                                    trimmed.append(
+                                        replace(
+                                            xfer,
+                                            keys=list(xfer.keys[skip_pages:]),
+                                            device_indices=xfer.device_indices[
+                                                skip_tokens:
+                                            ],
+                                        )
+                                    )
+                            else:
+                                trimmed.append(xfer)
+                        transfers = trimmed
+                        self._bump_linker_stat("skipped_reoffload_tokens", skip_tokens)
+                        if not transfers:
+                            node.external_cache_stored = True
+                            continue
+
+            skip_swa = self._skip_swa
+            if not skip_swa and delta_r_swa:
+                keep_swa = (
+                    needs_swa_fn(node, cover_tokens)
+                    if needs_swa_fn is not None
+                    else tree_core.is_swa_delta_r_checkpoint(node)
+                )
+                if not keep_swa:
+                    skip_swa = True
+            if skip_swa:
+                transfers = [t for t in transfers if t.name != PoolName.SWA]
+            if not transfers:
+                continue
+            self._offload_node(node_id, transfers)
 
     def _offload_node(self, node_id: NodeId, transfers: list[PoolTransfer]) -> None:
         cache = self.cache
@@ -832,8 +921,15 @@ class UnifiedCacheLinkerWrapper:
             and delta_end > swa_evicted
         ):
             # Include trailing SWA window pages covered by [delta_start, delta_end)
-            # that have live (non-evicted) SWA slots on Decode.
-            swa_start = max(delta_start, swa_evicted, delta_end - self._swa_replay_pages * page)
+            # that have live (non-evicted) SWA slots on Decode. Attach one extra
+            # trailing page under decoder_swa_bounded_replay so short Turn-2
+            # continuations still hit exact SWA without branch replay.
+            swa_cover_pages = self._swa_replay_pages + int(
+                bool(getattr(cache, "decoder_swa_bounded_replay", False))
+            )
+            swa_start = max(
+                delta_start, swa_evicted, delta_end - swa_cover_pages * page
+            )
             swa_start = (swa_start + page - 1) // page * page
             if swa_start < delta_end:
                 swa_tail_pages = (delta_end - swa_start) // page
@@ -1014,6 +1110,7 @@ class UnifiedCacheLinkerWrapper:
         self.inflight_load_rids.clear()
         self.prefetched_admitted_rids.clear()
         self.private_load_indices.clear()
+        self.loaded_prefix_lens.clear()
         self.inflight_load_index = -1
         self._release_pending_offloads()
 
@@ -1027,6 +1124,7 @@ class UnifiedCacheLinkerWrapper:
 
     def release_request(self, rid: str) -> None:
         self.hit_markers.pop(rid, None)
+        self.loaded_prefix_lens.pop(rid, None)
         if rid in self.ready_prefetches:
             self._abort_prefetched_entry(self.ready_prefetches.pop(rid))
         if rid in self.staging_prefetches:
@@ -1051,4 +1149,5 @@ class UnifiedCacheLinkerWrapper:
         self.inflight_load_rids.clear()
         self.prefetched_admitted_rids.clear()
         self.private_load_indices.clear()
+        self.loaded_prefix_lens.clear()
         self._release_pending_offloads()

@@ -710,6 +710,14 @@ class SWAComponent(TreeComponent):
             return False
         if core.is_swa_delta_r_checkpoint(node):
             return False
+        page = core.page_size
+        cover_tokens = (
+            ((max(self.sliding_window_size, page) + page - 1) // page) * page
+            if getattr(self.cache, "decoder_swa_bounded_replay", False)
+            else max(0, self.sliding_window_size - page)
+        )
+        if cover_tokens > 0 and core.needs_swa_checkpoint_coverage(node, cover_tokens):
+            return False
         ct = self.component_type
         cd = node.component_data[ct]
         full_cd = node.component_data[BASE_COMPONENT_TYPE]

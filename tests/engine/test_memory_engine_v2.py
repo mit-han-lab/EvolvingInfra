@@ -732,7 +732,8 @@ def test_v41_flash_memv2_yaml_and_stack_generation(tmp_path):
             cfg_idx = argv.index("--unified-cache-external-linker-config") + 1
             mc_cfg = json.loads(argv[cfg_idx])
             assert mc_cfg["global_segment_size"] == 0
-            assert mc_cfg["master_server_address"] == "10.0.0.1:50051"
+            expected_port = cfg["mooncake_l2"]["master_port"]
+            assert mc_cfg["master_server_address"] == f"10.0.0.1:{expected_port}"
             assert mc_cfg["whole_batch_load"] is True
         # P ranks advertise virtual pull entries in kv_worker_map; D ranks do not.
         wmap = stack.kv_worker_map()
@@ -1057,3 +1058,285 @@ def test_deferred_write_submit_external_linker_shadow_release_and_immediate_kv_e
     dws.flush()
     assert released_rids == [("exp-1", True)]
     assert published_now == [True]
+
+
+def test_swa_delta_r_checkpoint_coverage_preserves_bounded_replay_parent(monkeypatch):
+    from decoupled_engine.srt.mem_cache.base_prefix_cache import ComponentType
+    from decoupled_engine.srt.mem_cache.hicache_storage import (
+        PoolHitPolicy,
+        PoolName,
+        PoolTransfer,
+    )
+    from decoupled_engine.srt.mem_cache.unified_cache.unified_cache_linker import (
+        UnifiedCacheLinkerWrapper,
+    )
+    from decoupled_engine.srt.mem_cache.unified_cache.unified_tree_core import (
+        UnifiedTreeCore,
+    )
+
+    monkeypatch.setenv("SGLANG_SWA_DELTA_R_CHECKPOINT", "1")
+    page = 256
+
+    root = types.SimpleNamespace(id=0, parent=None, children={}, key=[], hit_count=0)
+    node_a = types.SimpleNamespace(
+        id=1,
+        parent=root,
+        children={},
+        key=[1] * (62 * page),
+        hit_count=1,
+        component_data=[types.SimpleNamespace(lock_ref=0), types.SimpleNamespace(lock_ref=0)],
+        external_cache_stored=False,
+        write_through_pending_id=None,
+    )
+    node_b = types.SimpleNamespace(
+        id=2,
+        parent=node_a,
+        children={},
+        key=[2] * page,
+        hit_count=1,
+        component_data=[types.SimpleNamespace(lock_ref=0), types.SimpleNamespace(lock_ref=0)],
+        external_cache_stored=False,
+        write_through_pending_id=None,
+    )
+    node_c = types.SimpleNamespace(
+        id=3,
+        parent=node_b,
+        children={},
+        key=[3] * page,
+        hit_count=1,
+        component_data=[types.SimpleNamespace(lock_ref=0), types.SimpleNamespace(lock_ref=0)],
+        external_cache_stored=False,
+        write_through_pending_id=None,
+    )
+    root.children = {1: node_a}
+    node_a.children = {2: node_b}
+    node_b.children = {3: node_c}
+
+    fake_core = types.SimpleNamespace(
+        root_node=root,
+        page_size=page,
+        enable_external_cache_linker=True,
+    )
+    fake_core.effective_ref_count = types.MethodType(
+        UnifiedTreeCore.effective_ref_count, fake_core
+    )
+    fake_core.is_swa_delta_r_checkpoint = types.MethodType(
+        UnifiedTreeCore.is_swa_delta_r_checkpoint, fake_core
+    )
+    fake_core.needs_swa_checkpoint_coverage = types.MethodType(
+        UnifiedTreeCore.needs_swa_checkpoint_coverage, fake_core
+    )
+    nodes = {0: root, 1: node_a, 2: node_b, 3: node_c}
+    fake_core.node_by_id = lambda nid: nodes[nid]
+
+    # Node B is 1 page (256 tokens) above leaf Node C -> covered for bounded replay!
+    assert fake_core.is_swa_delta_r_checkpoint(node_c) is True
+    assert fake_core.is_swa_delta_r_checkpoint(node_b) is False
+    assert fake_core.needs_swa_checkpoint_coverage(node_c, 256) is True
+    assert fake_core.needs_swa_checkpoint_coverage(node_b, 256) is True
+    assert fake_core.needs_swa_checkpoint_coverage(node_a, 256) is False
+
+    # Check offload_nodes sends SWA for BOTH Node B and Node C, NOT Node A.
+    offloaded: dict[int, list[PoolName]] = {}
+
+    def _build_xfers(nid):
+        n = nodes[nid]
+        npages = len(n.key) // page
+        xfers = [
+            PoolTransfer(
+                name=PoolName.KV,
+                device_indices=torch.arange(len(n.key), dtype=torch.int64),
+                keys=[f"k_{nid}_{i}" for i in range(npages)],
+            )
+        ]
+        if nid in (2, 3):
+            xfers.append(
+                PoolTransfer(
+                    name=PoolName.SWA,
+                    device_indices=torch.arange(page, dtype=torch.int64),
+                    keys=[f"k_{nid}_0"],
+                    hit_policy=PoolHitPolicy.TRAILING_PAGES,
+                )
+            )
+        return xfers
+
+    fake_core.build_external_linker_offload_transfers = _build_xfers
+    fake_core.mark_external_linker_offload_pending = lambda nid: None
+
+    fake_swa = types.SimpleNamespace(
+        component_type=ComponentType.SWA, sliding_window_size=128
+    )
+    fake_full = types.SimpleNamespace(component_type=ComponentType.FULL)
+    fake_cache = types.SimpleNamespace(
+        tree_components=(ComponentType.FULL, ComponentType.SWA),
+        components={ComponentType.FULL: fake_full, ComponentType.SWA: fake_swa},
+        _components_tuple=(fake_full, fake_swa),
+        page_size=page,
+        decoder_swa_bounded_replay=True,
+        tree_core=fake_core,
+        inc_lock_ref=lambda nid: types.SimpleNamespace(to_dec_params=lambda: None),
+        dec_lock_ref=lambda nid, p: None,
+    )
+    fake_linker = types.SimpleNamespace(
+        pools={PoolName.KV: object(), PoolName.SWA: object()},
+        layer_done_counter=None,
+        stats={"skipped_reoffload_tokens": 0},
+        offload=lambda xfers, session_id=None: (
+            offloaded.setdefault(len(offloaded) + 1, [t.name for t in xfers]) or True
+        ),
+    )
+    wrapper = UnifiedCacheLinkerWrapper(fake_cache, fake_linker)
+    wrapper.offload_nodes([1, 2, 3])
+    assert offloaded[1] == [PoolName.KV]
+    assert offloaded[2] == [PoolName.KV, PoolName.SWA]
+    assert offloaded[3] == [PoolName.KV, PoolName.SWA]
+
+    # Once a second chunk extends Node C, neither Node B nor Node C is covered.
+    node_d = types.SimpleNamespace(
+        id=4,
+        parent=node_c,
+        children={},
+        key=[4] * (62 * page),
+        hit_count=1,
+        component_data=[types.SimpleNamespace(lock_ref=0), types.SimpleNamespace(lock_ref=0)],
+    )
+    node_c.children = {4: node_d}
+    assert fake_core.needs_swa_checkpoint_coverage(node_c, 256) is False
+    assert fake_core.needs_swa_checkpoint_coverage(node_b, 256) is False
+
+
+def test_single_copy_write_through_skips_loaded_prefix_and_slices_straddler(monkeypatch):
+    from decoupled_engine.srt.mem_cache.base_prefix_cache import ComponentType
+    from decoupled_engine.srt.mem_cache.hicache_storage import (
+        PoolHitPolicy,
+        PoolName,
+        PoolTransfer,
+    )
+    from decoupled_engine.srt.mem_cache.unified_cache.unified_cache_linker import (
+        UnifiedCacheLinkerWrapper,
+    )
+    from decoupled_engine.srt.mem_cache.unified_cache.unified_tree_core import (
+        UnifiedTreeCore,
+    )
+
+    monkeypatch.setenv("SGLANG_SWA_DELTA_R_CHECKPOINT", "1")
+    page = 256
+
+    # Chain: root -> n1 [0, 512) -> n2 [512, 1280) (straddles loaded=768!) -> n3 [1280, 1536)
+    root = types.SimpleNamespace(id=0, parent=None, children={}, key=[], hit_count=0)
+    n1 = types.SimpleNamespace(
+        id=1,
+        parent=root,
+        children={},
+        key=[1] * (2 * page),
+        hit_count=1,
+        component_data=[types.SimpleNamespace(lock_ref=0), types.SimpleNamespace(lock_ref=0)],
+        external_cache_stored=False,
+        write_through_pending_id=None,
+    )
+    n2 = types.SimpleNamespace(
+        id=2,
+        parent=n1,
+        children={},
+        key=[2] * (3 * page),
+        hit_count=1,
+        component_data=[types.SimpleNamespace(lock_ref=0), types.SimpleNamespace(lock_ref=0)],
+        external_cache_stored=False,
+        write_through_pending_id=None,
+    )
+    n3 = types.SimpleNamespace(
+        id=3,
+        parent=n2,
+        children={},
+        key=[3] * page,
+        hit_count=1,
+        component_data=[types.SimpleNamespace(lock_ref=0), types.SimpleNamespace(lock_ref=0)],
+        external_cache_stored=False,
+        write_through_pending_id=None,
+    )
+    root.children = {1: n1}
+    n1.children = {2: n2}
+    n2.children = {3: n3}
+    nodes = {0: root, 1: n1, 2: n2, 3: n3}
+
+    fake_core = types.SimpleNamespace(
+        root_node=root,
+        page_size=page,
+        enable_external_cache_linker=True,
+        node_by_id=lambda nid: nodes[nid],
+        mark_external_linker_offload_pending=lambda nid: None,
+    )
+    fake_core.effective_ref_count = types.MethodType(
+        UnifiedTreeCore.effective_ref_count, fake_core
+    )
+    fake_core.is_swa_delta_r_checkpoint = types.MethodType(
+        UnifiedTreeCore.is_swa_delta_r_checkpoint, fake_core
+    )
+    fake_core.needs_swa_checkpoint_coverage = types.MethodType(
+        UnifiedTreeCore.needs_swa_checkpoint_coverage, fake_core
+    )
+
+    def _build_xfers(nid):
+        n = nodes[nid]
+        npages = len(n.key) // page
+        xfers = [
+            PoolTransfer(
+                name=PoolName.KV,
+                device_indices=torch.arange(len(n.key), dtype=torch.int64),
+                keys=[f"k_{nid}_{i}" for i in range(npages)],
+            )
+        ]
+        if nid == 3:
+            xfers.append(
+                PoolTransfer(
+                    name=PoolName.SWA,
+                    device_indices=torch.arange(page, dtype=torch.int64),
+                    keys=[f"k_{nid}_0"],
+                    hit_policy=PoolHitPolicy.TRAILING_PAGES,
+                )
+            )
+        return xfers
+
+    fake_core.build_external_linker_offload_transfers = _build_xfers
+
+    recorded: list[list[tuple[PoolName, list[str], int]]] = []
+    fake_swa = types.SimpleNamespace(
+        component_type=ComponentType.SWA, sliding_window_size=128
+    )
+    fake_full = types.SimpleNamespace(component_type=ComponentType.FULL)
+    fake_cache = types.SimpleNamespace(
+        tree_components=(ComponentType.FULL, ComponentType.SWA),
+        components={ComponentType.FULL: fake_full, ComponentType.SWA: fake_swa},
+        _components_tuple=(fake_full, fake_swa),
+        page_size=page,
+        decoder_swa_bounded_replay=True,
+        tree_core=fake_core,
+        inc_lock_ref=lambda nid: types.SimpleNamespace(to_dec_params=lambda: None),
+        dec_lock_ref=lambda nid, p: None,
+    )
+    fake_linker = types.SimpleNamespace(
+        pools={PoolName.KV: object(), PoolName.SWA: object()},
+        layer_done_counter=None,
+        stats={"skipped_reoffload_tokens": 0},
+        offload=lambda xfers, session_id=None: (
+            recorded.append(
+                [(t.name, list(t.keys), len(t.device_indices)) for t in xfers]
+            )
+            or True
+        ),
+    )
+    wrapper = UnifiedCacheLinkerWrapper(fake_cache, fake_linker)
+    # 768 tokens (3 pages) were just loaded from Mooncake Shared L2.
+    wrapper.offload_nodes([1, 2, 3], external_stored_len=3 * page)
+
+    # n1 [0, 512) completely skipped and marked external_cache_stored=True!
+    assert n1.external_cache_stored is True
+    # n2 [512, 1280) trimmed to ONLY [768, 1280) (pages 1 & 2, 512 tokens)!
+    # n3 [1280, 1536) offloaded intact (FULL + SWA)!
+    assert len(recorded) == 2
+    assert recorded[0] == [(PoolName.KV, ["k_2_1", "k_2_2"], 2 * page)]
+    assert recorded[1] == [
+        (PoolName.KV, ["k_3_0"], page),
+        (PoolName.SWA, ["k_3_0"], page),
+    ]
+    assert fake_linker.stats["skipped_reoffload_tokens"] == 3 * page
