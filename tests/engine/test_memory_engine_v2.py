@@ -1904,6 +1904,36 @@ def test_prelookup_waiting_requests_eliminates_sync_match_rpc():
         assert res.host_hit_length == 12
         assert len(lookup_calls) == 1
         assert backend.stats["lookup_prelookup_hits"] == 1
+
+        # Regression: non-page-aligned prompt matching a full page-aligned L1 node
+        # leaving a partial trailing page (< page_size) must NOT raise IndexError.
+        child_node = types.SimpleNamespace(
+            key=RadixKey([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]),
+            evicted=False,
+            children={},
+            component_data={
+                ComponentType.FULL: types.SimpleNamespace(value=torch.arange(12)),
+            },
+            hash_value=["h0", "h1", "h2"],
+            get_last_hash_value=lambda: "h2",
+        )
+        root.children[child_node.key.child_key_at(0, 4)] = child_node
+        req_unaligned = types.SimpleNamespace(
+            rid="wait-unaligned",
+            full_untruncated_fill_ids=[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+            extra_key=None,
+            cache_salt=None,
+            finished=lambda: False,
+            pending_bootstrap=False,
+            beam_group=None,
+            positional_embed_overrides=None,
+        )
+        # Should stop cleanly at offset=12 (2 trailing tokens < page=4) without raising!
+        dev_len, last_h = wrapper._peek_device_prefix(
+            RadixKey(req_unaligned.full_untruncated_fill_ids)
+        )
+        assert dev_len == 12 and last_h == "h2"
+        assert wrapper.prelookup_waiting_requests([req_unaligned]) == 0
     finally:
         wrapper.close()
 

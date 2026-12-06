@@ -612,7 +612,7 @@ class UnifiedCacheLinkerWrapper:
         key_offset = 0
         best_len = 0
         best_hash: Optional[str] = None
-        while key_offset < len(key):
+        while key_offset + page <= len(key):
             child_key = key.child_key_at(key_offset, page)
             child = node.children.get(child_key)
             if child is None or child.evicted:
@@ -713,17 +713,25 @@ class UnifiedCacheLinkerWrapper:
                 token_ids = getattr(req, "full_untruncated_fill_ids", None)
                 if not token_ids:
                     continue
-            max_prefix_len = (
-                req._compute_max_prefix_len(len(token_ids))
-                if hasattr(req, "_compute_max_prefix_len")
-                else None
-            )
-            key = _req_radix_key(self.cache, req, token_ids, max_prefix_len)
-            key, _ = key.maybe_to_bigram_view(is_eagle)
-            key_len = len(key)
-            if key_len < page:
+            try:
+                max_prefix_len = (
+                    req._compute_max_prefix_len(len(token_ids))
+                    if hasattr(req, "_compute_max_prefix_len")
+                    else None
+                )
+                key = _req_radix_key(self.cache, req, token_ids, max_prefix_len)
+                key, _ = key.maybe_to_bigram_view(is_eagle)
+                key_len = len(key)
+                if key_len < page:
+                    continue
+                device_hit_len, last_hash = self._peek_device_prefix(key)
+            except Exception:
+                logger.debug(
+                    "Skipping background prelookup for rid=%s due to peek error",
+                    rid,
+                    exc_info=True,
+                )
                 continue
-            device_hit_len, last_hash = self._peek_device_prefix(key)
             if device_hit_len >= key_len or (device_hit_len > 0 and last_hash is None):
                 continue
             tail_len = (key_len - device_hit_len) // page * page
