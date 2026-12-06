@@ -526,4 +526,143 @@ def test_target_verify_executor_resets_compact_state_on_non_compact():
     assert ex._last_compact_window_index is None
 
 
+@pytest.mark.parametrize("fast_prep", ["0", "1"])
+def test_dflash_prepare_for_decode_cpu_ring_no_overlap_clobber(monkeypatch, fast_prep):
+    from unittest.mock import patch
+
+    from decoupled_engine.srt.speculative.dflash_info_v2 import (
+        _PREPARE_CPU_RING_DEPTH,
+        DFlashDraftInputV2,
+    )
+
+    monkeypatch.setenv("SGLANG_OPT_DECODE_FAST_BATCH_PREP", fast_prep)
+    di = DFlashDraftInputV2.create_idle_input(device="cpu")
+
+    # Simulate consecutive overlapped decode steps with request-finish churn and
+    # growing batch sizes (32 -> 64 -> 48 -> 96) while retaining step k's CPU
+    # H2D source tensors and batch.seq_lens_cpu before step k+1 prepares.
+    step_specs = [
+        (32, 1024),
+        (64, 131072),
+        (48, 4096),
+        (96, 262144),
+    ]
+    assert len(step_specs) == _PREPARE_CPU_RING_DEPTH
+
+    retained = []
+    for step_idx, (bs, base_len) in enumerate(step_specs):
+        reqs = [
+            types.SimpleNamespace(
+                kv=types.SimpleNamespace(
+                    kv_allocated_len=base_len + 256 * (i + 1),
+                    kv_committed_len=base_len + 256 * (i + 1) - 4,
+                ),
+                sampling_params=types.SimpleNamespace(top_k=64),
+                decode_batch_idx=step_idx,
+            )
+            for i in range(bs)
+        ]
+        batch = types.SimpleNamespace(
+            device="cpu",
+            reqs=reqs,
+            batch_size=lambda r=reqs: len(r),
+            maybe_evict_swa=lambda: None,
+            token_to_kv_pool_allocator=types.SimpleNamespace(page_size=256),
+            tree_cache=types.SimpleNamespace(),
+            req_to_token_pool=types.SimpleNamespace(),
+            req_pool_indices=torch.arange(bs, dtype=torch.int64),
+            seq_lens_cpu=None,
+            seq_lens_sum=None,
+        )
+        captured = {}
+
+        def _fake_alloc(*args, **kwargs):
+            # Retain the live views (NOT clones!) to mirror an in-flight async H2D DMA.
+            captured["cur_view"] = kwargs["cur_kv_lens_cpu"]
+            captured["nxt_view"] = kwargs["nxt_kv_lens_cpu"]
+            captured["cur_snap"] = kwargs["cur_kv_lens_cpu"].clone()
+            captured["nxt_snap"] = kwargs["nxt_kv_lens_cpu"].clone()
+
+        with (
+            patch(
+                "decoupled_engine.srt.speculative.dflash_info_v2.get_spec",
+                return_value=types.SimpleNamespace(speculative_num_draft_tokens=5),
+            ),
+            patch(
+                "decoupled_engine.srt.speculative.dflash_info_v2.alloc_for_spec_decode",
+                side_effect=_fake_alloc,
+            ),
+        ):
+            di.prepare_for_decode(batch)
+
+        retained.append(
+            (
+                batch.seq_lens_cpu,
+                batch.seq_lens_cpu.clone(),
+                captured["cur_view"],
+                captured["cur_snap"],
+                captured["nxt_view"],
+                captured["nxt_snap"],
+            )
+        )
+
+    # All _PREPARE_CPU_RING_DEPTH consecutive steps must occupy distinct host buffers
+    # and none of the earlier steps' live views may be mutated by later steps or by
+    # per-slot capacity growth.
+    assert len({r[0].data_ptr() for r in retained}) == _PREPARE_CPU_RING_DEPTH
+    assert len({r[2].data_ptr() for r in retained}) == _PREPARE_CPU_RING_DEPTH
+    assert len({r[4].data_ptr() for r in retained}) == _PREPARE_CPU_RING_DEPTH
+    for seq_v, seq_s, cur_v, cur_s, nxt_v, nxt_s in retained:
+        assert torch.equal(seq_v, seq_s)
+        assert torch.equal(cur_v, cur_s)
+        assert torch.equal(nxt_v, nxt_s)
+
+    # Step _PREPARE_CPU_RING_DEPTH wraps cleanly back to slot 0 without reallocating
+    # once slot 0 has enough capacity.
+    reqs_wrap = [
+        types.SimpleNamespace(
+            kv=types.SimpleNamespace(kv_allocated_len=512, kv_committed_len=500),
+            sampling_params=types.SimpleNamespace(top_k=64),
+            decode_batch_idx=4,
+        )
+        for _ in range(16)
+    ]
+    batch_wrap = types.SimpleNamespace(
+        device="cpu",
+        reqs=reqs_wrap,
+        batch_size=lambda: len(reqs_wrap),
+        maybe_evict_swa=lambda: None,
+        token_to_kv_pool_allocator=types.SimpleNamespace(page_size=256),
+        tree_cache=types.SimpleNamespace(),
+        req_to_token_pool=types.SimpleNamespace(),
+        req_pool_indices=torch.arange(16, dtype=torch.int64),
+        seq_lens_cpu=None,
+        seq_lens_sum=None,
+    )
+    wrap_ptrs = {}
+
+    def _fake_alloc_wrap(*args, **kwargs):
+        wrap_ptrs["cur"] = kwargs["cur_kv_lens_cpu"].data_ptr()
+        wrap_ptrs["nxt"] = kwargs["nxt_kv_lens_cpu"].data_ptr()
+
+    with (
+        patch(
+            "decoupled_engine.srt.speculative.dflash_info_v2.get_spec",
+            return_value=types.SimpleNamespace(speculative_num_draft_tokens=5),
+        ),
+        patch(
+            "decoupled_engine.srt.speculative.dflash_info_v2.alloc_for_spec_decode",
+            side_effect=_fake_alloc_wrap,
+        ),
+    ):
+        di.prepare_for_decode(batch_wrap)
+
+    assert batch_wrap.seq_lens_cpu.data_ptr() == retained[0][0].data_ptr()
+    assert wrap_ptrs["cur"] == retained[0][2].data_ptr()
+    assert wrap_ptrs["nxt"] == retained[0][4].data_ptr()
+    # Slots 1..3 remain untouched during slot-0 reuse.
+    for seq_v, seq_s, cur_v, cur_s, nxt_v, nxt_s in retained[1:]:
+        assert torch.equal(seq_v, seq_s)
+        assert torch.equal(cur_v, cur_s)
+        assert torch.equal(nxt_v, nxt_s)
 
