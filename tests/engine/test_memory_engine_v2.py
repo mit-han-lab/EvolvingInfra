@@ -706,9 +706,10 @@ def test_v41_flash_memv2_yaml_and_stack_generation(tmp_path):
 
     repo = Path(__file__).resolve().parents[2]
     cfg = load_config(repo / "examples/gb300/v41-flash-memv2.yaml")
-    assert cfg["mooncake_l2"]["segment_gb_per_node"] == 360
-    assert cfg["mooncake_l2"]["head_segment_gb"] == 220
-    assert cfg["mooncake_l2"]["eviction_ratio"] == pytest.approx(0.005)
+    assert cfg["mooncake_l2"]["segment_gb_per_node"] == 410
+    assert cfg["mooncake_l2"]["head_segment_gb"] == 280
+    assert cfg["mooncake_l2"]["allocation_strategy"] == "free_ratio_first"
+    assert cfg["mooncake_l2"]["eviction_ratio"] == pytest.approx(0.08)
     assert cfg["mooncake_l2"]["rpc_enable_tcp_no_delay"] is True
     assert "--ep-placement-scope=node" in cfg["engine_args"]
     assert "--copy-price=auto" in cfg["router_args"]
@@ -1748,9 +1749,10 @@ def test_head_segment_gb_override_in_stack_start_mooncake_l2(tmp_path):
 
     head_segs, master_argv = _capture_started(0)
     worker_segs, _ = _capture_started(1)
-    assert len(head_segs) == 4 and sum(head_segs) == pytest.approx(220.0)
-    assert len(worker_segs) == 4 and sum(worker_segs) == pytest.approx(360.0)
-    assert "--eviction_ratio=0.005" in master_argv
+    assert len(head_segs) == 4 and sum(head_segs) == pytest.approx(280.0)
+    assert len(worker_segs) == 4 and sum(worker_segs) == pytest.approx(410.0)
+    assert "--allocation_strategy=free_ratio_first" in master_argv
+    assert "--eviction_ratio=0.08" in master_argv
     assert "--rpc_enable_tcp_no_delay=true" in master_argv
     assert "--drop_log_memory=true" in master_argv
 
@@ -1944,6 +1946,25 @@ def test_prelookup_waiting_requests_eliminates_sync_match_rpc():
         )
         assert dev_len == 12 and last_h == "h2"
         assert wrapper.prelookup_waiting_requests([req_unaligned]) == 0
+        # Regression (v2.5): once full-L1-hit, hit_markers, or miss_cache records
+        # a request, subsequent prelookup_waiting_requests() calls MUST skip it in
+        # O(1) before ever calling _peek_device_prefix or copying token_ids!
+        assert "wait-unaligned" in wrapper._prelookup_skip
+        wrapper.miss_cache["wait-miss"] = (0, 12)
+        req_miss = types.SimpleNamespace(
+            rid="wait-miss",
+            full_untruncated_fill_ids=[9] * 12,
+            finished=lambda: False,
+            pending_bootstrap=False,
+            beam_group=None,
+            positional_embed_overrides=None,
+        )
+        with mock.patch.object(
+            wrapper, "_peek_device_prefix", side_effect=AssertionError("must skip O(1)")
+        ):
+            assert wrapper.prelookup_waiting_requests([req, req_unaligned, req_miss]) == 0
+        wrapper.release_request("wait-unaligned")
+        assert "wait-unaligned" not in wrapper._prelookup_skip
     finally:
         wrapper.close()
 

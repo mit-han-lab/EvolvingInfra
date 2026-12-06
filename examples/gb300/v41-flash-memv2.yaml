@@ -10,17 +10,20 @@ base: v41-flash-6p1d-ep24.yaml
 mooncake_l2:
   master_port: 50051
   metrics_port: 9003
-  # 220 GiB on head node 0 (co-hosting router + mooncake_master + indexer + w0)
-  # + 360 GiB/node on nodes 1..11 = 4.18 TiB (~4.08 TB) Shared L2 across all 12 hosts,
-  # keeping >= 150-200 GiB MemAvailable on every 929 GiB GB300 node even at c=7040.
+  # 280 GiB on head node 0 (co-hosting router + mooncake_master + indexer + w0)
+  # + 410 GiB/node on nodes 1..11 = 4.79 TiB (~4.68 TB) Shared L2 across all 12 hosts,
+  # keeping >= 120-260 GiB MemAvailable on every 929 GiB GB300 node even at c=7040.
   # (On 1.8 TB GB300 nodes, can be raised to segment_gb_per_node: 640, head_segment_gb: 480.)
-  segment_gb_per_node: 360
-  head_segment_gb: 220
+  segment_gb_per_node: 410
+  head_segment_gb: 280
   per_nic_segments: true
-  allocation_strategy: local_first
+  # Balance allocations evenly across all 12 P+D host segments so no Prefill segment
+  # hits 100% early and triggers premature need_mem_eviction=1 loops.
+  allocation_strategy: free_ratio_first
   eviction_high_watermark_ratio: 0.94
-  # 0.5% incremental eviction avoids 16-24s multi-million-key BatchEvict lock holds.
-  eviction_ratio: 0.005
+  # 8% eviction frees ~375 GB per sweep (buying ~90-120s of zero-eviction breathing room)
+  # instead of small ratios whose fixed O(N) scan traps mooncake_master in a continuous loop.
+  eviction_ratio: 0.08
   rpc_thread_num: 64
   rpc_enable_tcp_no_delay: true
   drop_log_memory: true

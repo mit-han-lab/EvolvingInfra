@@ -311,6 +311,9 @@ class UnifiedCacheLinkerWrapper:
             Future[tuple[list[str], list[int], int]],
         ] = {}
         self._prelookup_rids: dict[str, tuple[str, int, int, Optional[str]]] = {}
+        # Requests already proven full-L1-hit (tail_len == 0) during prelookup scan:
+        # skipped in O(1) on subsequent steps without re-copying RadixKey token lists.
+        self._prelookup_skip: set[str] = set()
         # Requests loading in the batch being built, then its counter index once
         # the batch starts; finish_loads consumes both after its forward.
         self.inflight_load_rids: list[str] = []
@@ -763,8 +766,8 @@ class UnifiedCacheLinkerWrapper:
         self,
         waiting_queue: Sequence[Any],
         *,
-        max_scan: int = 48,
-        max_submit: int = 16,
+        max_scan: int = 24,
+        max_submit: int = 8,
     ) -> int:
         """Asynchronously pre-warm Mooncake ExistKey lookups for upcoming waiting
         requests in GPU forward shadow (0 ms scheduler-thread RPC wait).
@@ -786,18 +789,23 @@ class UnifiedCacheLinkerWrapper:
             rid = getattr(req, "rid", None)
             if not rid:
                 continue
+            # O(1) fast-skip before touching token_ids or constructing RadixKey:
+            # avoids copying 130K+ Python ints per waiting request on every step.
+            if (
+                rid in self._prelookup_rids
+                or rid in self._prelookup_skip
+                or rid in self.hit_markers
+                or rid in self.miss_cache
+                or rid in self.ready_prefetches
+                or rid in self.staging_prefetches
+                or rid in self.inflight_prefetches
+            ):
+                continue
             if (
                 req.finished()
                 or getattr(req, "pending_bootstrap", False)
                 or getattr(req, "beam_group", None) is not None
                 or getattr(req, "positional_embed_overrides", None) is not None
-            ):
-                continue
-            if (
-                rid in self.ready_prefetches
-                or rid in self.staging_prefetches
-                or rid in self.inflight_prefetches
-                or rid in self._prelookup_rids
             ):
                 continue
             token_ids = getattr(req, "full_untruncated_fill_ids", None)
@@ -819,6 +827,8 @@ class UnifiedCacheLinkerWrapper:
                 key, _ = key.maybe_to_bigram_view(is_eagle)
                 key_len = len(key)
                 if key_len < page:
+                    if len(self._prelookup_skip) < 8192:
+                        self._prelookup_skip.add(rid)
                     continue
                 device_hit_len, last_hash = self._peek_device_prefix(key)
             except Exception:
@@ -829,18 +839,13 @@ class UnifiedCacheLinkerWrapper:
                 )
                 continue
             if device_hit_len >= key_len or (device_hit_len > 0 and last_hash is None):
+                if len(self._prelookup_skip) < 8192:
+                    self._prelookup_skip.add(rid)
                 continue
             tail_len = (key_len - device_hit_len) // page * page
             if tail_len == 0:
-                continue
-            cached_hit = self.hit_markers.get(rid)
-            if (
-                cached_hit is not None
-                and cached_hit.device_hit_len == device_hit_len
-                and cached_hit.key_len == key_len
-            ):
-                continue
-            if self.miss_cache.get(rid) == (device_hit_len, key_len):
+                if len(self._prelookup_skip) < 8192:
+                    self._prelookup_skip.add(rid)
                 continue
             pre_key = (rid, device_hit_len, key_len, last_hash)
             if pre_key in self._prelookup_futures:
@@ -1528,6 +1533,7 @@ class UnifiedCacheLinkerWrapper:
         self.release_unadmitted_prefetches(set())
         self._prelookup_futures.clear()
         self._prelookup_rids.clear()
+        self._prelookup_skip.clear()
         self.cache_linker.reset()
         self.drain_completed_delta_offloads()
         self.hit_markers.clear()
@@ -1551,6 +1557,7 @@ class UnifiedCacheLinkerWrapper:
         self.hit_markers.pop(rid, None)
         self.miss_cache.pop(rid, None)
         self.loaded_prefix_lens.pop(rid, None)
+        self._prelookup_skip.discard(rid)
         pre_key = self._prelookup_rids.pop(rid, None)
         if pre_key is not None:
             self._prelookup_futures.pop(pre_key, None)
@@ -1575,6 +1582,7 @@ class UnifiedCacheLinkerWrapper:
         self.release_unadmitted_prefetches(set())
         self._prelookup_futures.clear()
         self._prelookup_rids.clear()
+        self._prelookup_skip.clear()
         if self._prelookup_executor is not None:
             self._prelookup_executor.shutdown(wait=True, cancel_futures=True)
             self._prelookup_executor = None

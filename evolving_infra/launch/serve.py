@@ -341,9 +341,9 @@ class Stack:
                 master_bin,
                 f"--rpc_port={mc_port}",
                 f"--metrics_port={mc_metrics}",
-                f"--allocation_strategy={mc.get('allocation_strategy', 'local_first')}",
+                f"--allocation_strategy={mc.get('allocation_strategy', 'free_ratio_first')}",
                 f"--eviction_high_watermark_ratio={mc.get('eviction_high_watermark_ratio', 0.94)}",
-                f"--eviction_ratio={mc.get('eviction_ratio', 0.005)}",
+                f"--eviction_ratio={mc.get('eviction_ratio', 0.08)}",
                 f"--rpc_thread_num={int(mc.get('rpc_thread_num', 64))}",
                 f"--default_kv_lease_ttl={mc.get('default_kv_lease_ttl', '5000')}",
             ]
