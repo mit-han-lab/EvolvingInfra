@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
 import torch
 
+from decoupled_engine.srt.environ import envs
 from decoupled_engine.srt.managers.scheduler_components.phase_timers import PHASES
 from decoupled_engine.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
@@ -233,7 +234,10 @@ class FullComponent(TreeComponent):
         self._evict_device_request_cnt = request_cnt
         self._evict_device_last_node = None
         core = self.tree_core
-        key = self.session_ref_eviction_strategy
+        if envs.SGLANG_KV_RETENTION_R_WEIGHTED.get() and not core.enable_session_radix_cache:
+            key = core.device_r_weighted_eviction_key
+        else:
+            key = self.session_ref_eviction_strategy
         if getattr(core, "peer_demote_gpu_order", False) and core._peer_demoted:
             # GPU_ORDER: class 2 first, then the configured
             # order. Without a class-2 node the plain key (same victims).

@@ -8,6 +8,8 @@ GATEWAY_PORT = 30800  # agent gateway: identities for coding-agent harnesses (ro
 FRONTEND_PORT = 28100
 INDEXER_PORT, INDEXER_QUERY_PORT = 8090, 8091
 TRACE_PORT = 18500
+MOONCAKE_MASTER_PORT = 50051
+MOONCAKE_METRICS_PORT = 9003
 
 
 EVENTS_STRIDE = 10  # KV-event ports per worker on a host (PUB and replay of every DP rank)

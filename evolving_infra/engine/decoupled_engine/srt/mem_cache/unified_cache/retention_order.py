@@ -415,3 +415,44 @@ STATS_TAUS = (0, 30, 60, 90, 110)
 def idle_age_bin(age_s: float) -> int:
     """Index into IDLE_AGE_NAMES for an idle age (s)."""
     return bisect.bisect_right(IDLE_AGE_EDGES_S, age_s)
+
+
+def r_weighted_eviction_key(
+    ref_count: int,
+    *,
+    idle_age_s: float,
+    predicted_active: bool,
+    m_of_age: Optional[float],
+    last_access_time: float,
+    node_id: int,
+    current_tick: Optional[float] = None,
+) -> Tuple[int, float, float, int]:
+    """Belady-optimal R-weighted eviction priority (min-heap: smallest evicted first).
+
+    - ``R == 0`` (class 0): always evicted BEFORE any ``R > 0`` node (and FULL +
+      SWA are evicted atomically), ordered by LRU ``(last_access_time, node_id)``.
+    - ``R > 0`` (class 1):
+      - Under ``predicted_return`` / ``predicted_return_fixed`` (``predicted_active``):
+        ``(1, -(m(tau) / R), last_access_time, node_id)`` — evicts the node with
+        the longest expected time until next reuse divided by its reference count ``R``.
+        When ``m(tau) == inf`` (idle past ``dead_after_s``), ``-inf`` goes first
+        even among ``R > 0`` nodes.
+      - Under ``lru`` (or before the online return-gap table is ready):
+        ``(1, -(tau / R), last_access_time, node_id)`` where ``tau`` is ``idle_age_s``
+        when the lockstep clock is running, or ``max(0.0, current_tick - last_access_time)``
+        in deterministic lockstep access ticks otherwise.
+
+    Always returns a uniform 4-tuple ``(int, float, float, int)`` so min-heap
+    comparisons across ``R == 0`` and ``R > 0`` never fail.
+    """
+    r = int(ref_count)
+    if r <= 0:
+        return (0, 0.0, float(last_access_time), int(node_id))
+    if predicted_active and m_of_age is not None:
+        score = -math.inf if math.isinf(m_of_age) else -(float(m_of_age) / float(r))
+    else:
+        tau = float(idle_age_s)
+        if tau <= 0.0 and current_tick is not None:
+            tau = max(0.0, float(current_tick) - float(last_access_time))
+        score = -math.inf if math.isinf(tau) else -(tau / float(r))
+    return (1, score, float(last_access_time), int(node_id))

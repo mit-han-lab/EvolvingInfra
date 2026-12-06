@@ -3694,6 +3694,33 @@ class Envs:
         "/tmp/sglang_weight_cache_{device_uuid}.ready"
     )
 
+    # ===================================================================
+    # Memory Engine v2 (Mooncake Shared L2, Lookahead Prefetch,
+    # Decode Delta-Only Sharing, SWA ΔR≠0 Checkpointing & R-Eviction)
+    # ===================================================================
+    # Use a single batched batch_get_v2 (batch_get_into_multi_buffers) RPC
+    # per load batch on MooncakeDirectLinker instead of per-layer range gets.
+    SGLANG_MOONCAKE_LINKER_WHOLE_BATCH_LOAD = EnvBool(True)
+    # When Mooncake Shared L2 has FULL (C1/C2/INDEXER) pages up to F without
+    # trailing SWA at F, back off ceil(W/P) pages and replay SWA from F - R
+    # instead of discarding the entire F-page prefix.
+    SGLANG_MOONCAKE_LINKER_SWA_BRANCH_REPLAY = EnvBool(True)
+    # Number of upcoming prefill batches to look ahead in NextBatchHostPrefetch
+    # (applies to both MooncakeDirectLinker GPUDirect RDMA and HiCache H2D).
+    SGLANG_HICACHE_PREFETCH_LOOKAHEAD_BATCHES = EnvInt(2)
+    # On symmetric Decode imports, skip re-writing the imported prompt and
+    # instead asynchronously offload ONLY the newly generated output pages
+    # (+ trailing SWA) from Decode GPU HBM into Mooncake Shared L2.
+    SGLANG_DECODE_DELTA_ONLY_OFFLOAD = EnvBool(False)
+    # Keep and offload trailing SWA window pages at every radix branch point
+    # where the reference count changes (ΔR != 0) plus the request tail, and
+    # immediately free interior ΔR == 0 SWA pages.
+    SGLANG_SWA_DELTA_R_CHECKPOINT = EnvBool(False)
+    # Order retention/L1 eviction by Belady-optimal R-weighted score:
+    # (I[R>0], -(m(tau)/R), t_last) (or -(tau/R) under LRU), evicting FULL+SWA
+    # atomically when R == 0.
+    SGLANG_KV_RETENTION_R_WEIGHTED = EnvBool(False)
+
 
 envs = Envs()
 EnvField._allow_set_name = False

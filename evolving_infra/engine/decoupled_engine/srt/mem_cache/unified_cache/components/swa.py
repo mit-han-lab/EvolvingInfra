@@ -698,6 +698,96 @@ class SWAComponent(TreeComponent):
             cache_actions=cache_actions,
         )
 
+    def _is_safe_delta_r_zero_tombstone(self, node: UnifiedTreeNode) -> bool:
+        """Whether ``node`` is an unlocked interior ΔR == 0 node whose SWA pages
+        can be freed immediately without breaking its child's sliding window."""
+        if self.device_window or self._device_full:
+            return False
+        core = self.tree_core
+        if node is core.root_node or node in core.evictable_device_leaves:
+            return False
+        if core.is_swa_delta_r_checkpoint(node):
+            return False
+        page = core.page_size
+        cover_tokens = (
+            ((max(self.sliding_window_size, page) + page - 1) // page) * page
+            if getattr(self.cache, "decoder_swa_bounded_replay", False)
+            else max(0, self.sliding_window_size - page)
+        )
+        if cover_tokens > 0 and core.needs_swa_checkpoint_coverage(node, cover_tokens):
+            return False
+        ct = self.component_type
+        cd = node.component_data[ct]
+        full_cd = node.component_data[BASE_COMPONENT_TYPE]
+        if (
+            cd.value is None
+            or full_cd.value is None
+            or cd.lock_ref > 0
+            or cd.session_ref > 0
+            or node.write_through_pending_id is not None
+            or node.load_back_pending_id is not None
+        ):
+            return False
+        if (
+            core.enable_hicache
+            and core.is_write_back
+            and core.has_swa_host_pool
+            and cd.host_value is None
+        ):
+            return False
+        # Preserve enough live SWA below ``node`` to cover one full sliding window.
+        if len(node.children) != 1:
+            return False
+        only_child = next(iter(node.children.values()))
+        child_swa = only_child.component_data[ct].value
+        return child_swa is not None and len(child_swa) >= self.sliding_window_size
+
+    def _reclaim_delta_r_zero_interior_swa(
+        self,
+        leaf: UnifiedTreeNode,
+        cache_actions: Optional[list[CacheAction | ComponentAction]] = None,
+        max_steps: int = 4,
+    ) -> int:
+        """Immediately free SWA pages on interior ΔR == 0 ancestors above ``leaf``,
+        retaining SWA only at ΔR != 0 branch checkpoints and request tails."""
+        ct = self.component_type
+        core = self.tree_core
+        lru = core.lru_lists[ct]
+        alloc = self.cache.token_to_kv_pool_allocator if cache_actions is None else None
+        freed_tokens = 0
+        cur = leaf.parent
+        steps = 0
+        while cur is not None and cur is not core.root_node and steps < max_steps:
+            steps += 1
+            if not self._is_safe_delta_r_zero_tombstone(cur):
+                # Step past the 1-page coverage buffer directly above a leaf so
+                # older interior ΔR == 0 ancestors can still be reclaimed.
+                if len(cur.children) == 1:
+                    cur = cur.parent
+                    continue
+                break
+            cd = cur.component_data[ct]
+            full_val = cur.component_data[BASE_COMPONENT_TYPE].value
+            reclaimed = self.reclaimable_value_len(cur)
+            if lru.in_list(cur):
+                lru.remove_node(cur)
+            core.component_evictable_size_[ct] -= reclaimed
+            cd.value = None
+            if cache_actions is not None:
+                cache_actions.append(
+                    FreeComponentDeviceSlot([full_val], component_type=ct)
+                )
+            else:
+                alloc.free_swa_segment(full_val, start_pos=0)
+            if cd.host_value is not None:
+                host_lru = core.host_lru_lists[ct]
+                if not host_lru.in_list(cur):
+                    host_lru.insert_mru(cur)
+            core._update_evictable_leaf_sets(cur)
+            freed_tokens += reclaimed
+            cur = cur.parent
+        return freed_tokens
+
     def _adopt_spilled_swa(
         self,
         node: UnifiedTreeNode,
@@ -965,6 +1055,25 @@ class SWAComponent(TreeComponent):
             return None
 
         x = self._evict_device_cursor
+        if (
+            not self.device_window
+            and not enabled
+            and envs.SGLANG_SWA_DELTA_R_CHECKPOINT.get()
+            and self.tree_core.is_swa_delta_r_checkpoint(x)
+        ):
+            # Prefer tombstoning interior ΔR == 0 SWA pages before evicting any
+            # ΔR != 0 branch checkpoint or request tail.
+            probe = lru.get_prev_no_lock(x)
+            steps = 0
+            while probe is not None and steps < 64:
+                steps += 1
+                if (
+                    probe not in self.tree_core.evictable_device_leaves
+                    and not self.tree_core.is_swa_delta_r_checkpoint(probe)
+                ):
+                    x = probe
+                    break
+                probe = lru.get_prev_no_lock(probe)
         if self.device_window:
             # W4: an internal node is demoted only once its SWA host copy is
             # acked. Skip the others and keep walking in this call: returning
@@ -986,7 +1095,10 @@ class SWAComponent(TreeComponent):
                 lru.cursor_next() if enabled else lru.get_prev_no_lock(x)
             )
             return x.id
-        if not enabled:
+        if (
+            not enabled
+            and x is self._evict_device_cursor
+        ):
             self._evict_device_cursor = lru.get_prev_no_lock(x)
         cd = x.component_data[ct]
         if (
@@ -1634,6 +1746,10 @@ class SWAComponent(TreeComponent):
             value = node.component_data[self.component_type].value
             if value is None or len(value) < page:
                 return None
+            if self._unified_allocator() is not None:
+                value = self._translate_full_to_swa(
+                    node.component_data[BASE_COMPONENT_TYPE].value
+                )
 
             num_pages = len(value) // page
             return PoolTransfer(
@@ -1689,9 +1805,7 @@ class SWAComponent(TreeComponent):
             allocator.set_full_to_swa_mapping(
                 full_transfer.device_indices[-swa_len:], transfer.device_indices
             )
-            page = self.cache.page_size
-            window = ((self.sliding_window_size + page - 1) // page) * page
-            boundary = max(0, prefix_len - window)
+            boundary = max(0, prefix_len - swa_len)
             if req.kv is None:
                 from decoupled_engine.srt.managers.schedule_batch import ReqKvInfo
 
@@ -1983,6 +2097,7 @@ class SWAComponent(TreeComponent):
             self.tree_core.set_component_device_value(
                 action.node_id, self.component_type, swa_value
             )
+            self._maybe_mark_delta_r_checkpoint_for_offload(action.node_id)
             return
         if isinstance(action, SWARebuild):
             # Translate the node's source full value to SWA and store it on the node.
@@ -1990,7 +2105,28 @@ class SWAComponent(TreeComponent):
             self.tree_core.set_component_device_value(
                 action.node_id, self.component_type, swa_value
             )
+            self._maybe_mark_delta_r_checkpoint_for_offload(action.node_id)
+            if envs.SGLANG_SWA_DELTA_R_CHECKPOINT.get():
+                self._reclaim_delta_r_zero_interior_swa(
+                    self.tree_core.node_by_id(action.node_id), cache_actions=None
+                )
             return
         raise AssertionError(
             f"SWAComponent: unhandled ComponentAction {type(action).__name__}"
         )
+
+    def _maybe_mark_delta_r_checkpoint_for_offload(self, node_id: NodeId) -> None:
+        """When a newly created ΔR != 0 branch point materializes SWA on GPU,
+        allow the next external-linker write-through to persist its 1-page SWA
+        checkpoint (FULL pages already exist in Mooncake and are skipped)."""
+        if not (
+            envs.SGLANG_SWA_DELTA_R_CHECKPOINT.get()
+            and self.tree_core.enable_external_cache_linker
+        ):
+            return
+        node = self.tree_core.node_by_id(node_id)
+        if (
+            node.write_through_pending_id is None
+            and self.tree_core.is_swa_delta_r_checkpoint(node)
+        ):
+            node.external_cache_stored = False

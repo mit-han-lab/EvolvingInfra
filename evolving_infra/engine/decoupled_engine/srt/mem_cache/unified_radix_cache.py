@@ -457,14 +457,18 @@ class UnifiedRadixCache(BasePrefixCache):
         # (insert, host insert, reset); used by SGLANG_OPT_PREFILL_CHUNK_SHARE_FAST_SKIP.
         self.insert_epoch: int = 0
         if self.enable_kv_session_retention and (
-            self.tree_components != (ComponentType.FULL,)
+            self.tree_components
+            not in (
+                (ComponentType.FULL,),
+                (ComponentType.FULL, ComponentType.SWA),
+            )
             or self.enable_session_radix_cache
             or params.disable
             or params.eviction_policy.lower() != "lru"
             or select_tree_core_backend(params) != "python"
         ):
             raise ValueError(
-                "KV session retention requires Python unified FULL-only LRU cache, "
+                "KV session retention requires Python unified FULL or FULL+SWA LRU cache, "
                 "without native session radix caching or disabled cache"
             )
         component_registry = COMPONENT_REGISTRY
@@ -605,6 +609,9 @@ class UnifiedRadixCache(BasePrefixCache):
         self.buffer_pipeline: Optional[BufferModePipeline] = None
         # Session of the insert whose actions are being applied (see ``insert``).
         self.insert_session_id: Optional[str] = None
+        # Prefix length already loaded from external linker for the active insert,
+        # used to suppress redundant re-offloads of pages just read from Shared L2.
+        self._insert_external_stored_len: int = 0
         # Write-side dedupe: beliefs about what storage already holds, so
         # re-inserts of hot prefixes skip the redundant backup.
         self.storage_existence_cache = StorageExistenceCache()
@@ -2459,11 +2466,16 @@ class UnifiedRadixCache(BasePrefixCache):
             result = component.finalize_match_result_in_cache(params, result)
         # Finalizers must not emit actions; the walk's were applied above.
         assert not result.cache_actions
-        # PD decode has no linker load-back path, so it only offloads.
+        # PD decode (both disaggregation_mode="decode" and symmetric static
+        # Decode workers carrying --disable-peer-kv) and partial-component
+        # content-only imports never load from the external store; skip remote
+        # lookup RPCs so Decode's scheduler thread stays at 0.0 ms overhead.
         if (
             self.linker is not None
             and params.req is not None
+            and params.active_components is None
             and get_disagg().disaggregation_mode != "decode"
+            and not getattr(get_memory(), "disable_peer_kv", False)
         ):
             result = self.linker.match(params.key, params.req, result)
         return result
@@ -3269,7 +3281,16 @@ class UnifiedRadixCache(BasePrefixCache):
                     (end - shift) // page * page for end in chunk_ends
                 ]
                 req.release_insert_chunk_ends = None  # used once
-        result = self.insert(insert_params)
+        prev_ext_stored = self._insert_external_stored_len
+        self._insert_external_stored_len = (
+            self.linker.get_loaded_prefix_len(req.rid)
+            if self.linker is not None
+            else 0
+        )
+        try:
+            result = self.insert(insert_params)
+        finally:
+            self._insert_external_stored_len = prev_ext_stored
 
         if drops_incoming_swa:
             # The tree retains only FULL slots. Drop request-owned SWA
@@ -3509,7 +3530,10 @@ class UnifiedRadixCache(BasePrefixCache):
                 self.token_to_kv_pool_allocator.free_full_segment(indices, start_pos=0)
         elif isinstance(action, BackupKV):
             if self.linker is not None:
-                self.linker.offload_nodes(action.node_ids)
+                self.linker.offload_nodes(
+                    action.node_ids,
+                    external_stored_len=self._insert_external_stored_len,
+                )
             else:
                 self._execute_and_commit_kv_backup(action)
         else:
@@ -4465,10 +4489,12 @@ class UnifiedRadixCache(BasePrefixCache):
     def peer_pull_info(self) -> dict:
         """What a hinted peer pull gives this rank, for the router (the
         `/server_info` internal state `peer_kv_pull`). `takes`: whether the
-        rank takes a pull at all (a peer KV backend, and
-        peer_pull_reads_full_only). `replay_tokens`: the tokens a request
-        recomputes at the end of a pulled prefix (the SWA branch replay window
-        after a FULL-only pull; 0 when the pull is exact)."""
+        rank takes a pull at all (a peer KV backend, or a direct Shared L2
+        external linker such as MooncakeDirectLinker). `replay_tokens`: the
+        tokens a request recomputes at the end of a pulled prefix (the SWA
+        branch replay window after a FULL-only pull; 0 when the pull is exact)."""
+        if getattr(self, "linker", None) is not None:
+            return {"takes": True, "replay_tokens": 0, "shared_l2": True}
         controller = self.cache_controller
         backend = getattr(controller, "storage_backend", None) if controller is not None else None
         takes = bool(
@@ -6884,6 +6910,7 @@ class UnifiedRadixCache(BasePrefixCache):
     def check_hicache_events(self) -> None:
         """Called per scheduler step to poll async HiCache events."""
         if self.linker is not None:
+            self.linker.drain_completed_delta_offloads()
             finish_counts = torch.tensor(
                 [self.linker.num_completed_offloads()],
                 dtype=torch.int,

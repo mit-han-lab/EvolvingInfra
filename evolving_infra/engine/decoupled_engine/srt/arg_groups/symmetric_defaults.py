@@ -251,7 +251,8 @@ def plan_features(
         and not getattr(cfg, "enable_dp_attention", False)
         and (getattr(cfg, "attn_dp_size", 1) or 1) == 1
     )
-    if not cfg.enable_hierarchical_cache:
+    external_linker = bool(getattr(cfg, "enable_unified_cache_external_linker", False))
+    if not cfg.enable_hierarchical_cache and not external_linker:
         fields["enable_hierarchical_cache"] = True
     if not getattr(cfg, "enable_prefill_work_snapshot", False):
         fields["enable_prefill_work_snapshot"] = True
@@ -287,6 +288,7 @@ def plan_features(
     if (
         devices
         and servicer_ranks
+        and not external_linker
         and not getattr(cfg, "disable_peer_kv", False)
         and not getattr(cfg, "enable_peer_kv_servicer", False)
         and getattr(cfg, "hicache_storage_backend", None) is None
@@ -298,7 +300,7 @@ def plan_features(
         )
         if getattr(cfg, "peer_kv_servicer_max_leased_gb", 16.0) == 16.0:
             fields["peer_kv_servicer_max_leased_gb"] = 64.0
-    if model is not None:
+    if model is not None and not external_linker:
         dedup = model.get("dedup")
         if (
             dedup
@@ -313,6 +315,7 @@ def plan_features(
             fields["hicache_ratio"] = 4.445 if servicer else 4.0
             # The paper's ratio is a fixed setting: keep host-pool auto-sizing off for it.
             fields["hicache_host_memory_fraction"] = None
+    if model is not None:
         if (
             model.get("full_only")
             and not getattr(cfg, "enable_kv_session_retention", False)

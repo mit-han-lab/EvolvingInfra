@@ -32,8 +32,64 @@ from decoupled_engine.srt.observability.metrics_collector import StorageMetrics
 DEFAULT_LOCAL_BUFFER_SIZE = 16 * 1024 * 1024  # 16 MB
 SETUP_TIMEOUT = 600  # 10min
 DEFAULT_TENANT_ID = "default"
+# Linux 6.17 DMA-BUF registrations that start 4 GiB-aligned can silently wrap
+# without torvalds/linux@15fe76e23615: cap every Mooncake MR below 4 GiB.
+MOONCAKE_MR_LIMIT_BYTES = 4 << 30
+_MOONCAKE_MR_CHUNK_HEADROOM = 1 << 20
 
 logger = logging.getLogger(__name__)
+
+
+def register_tensor_row_chunked(
+    store: Any, tensor: torch.Tensor, mr_limit: int = MOONCAKE_MR_LIMIT_BYTES
+) -> int:
+    """Register ``tensor`` with Mooncake in row-aligned chunks below ``mr_limit``.
+
+    Ensures no single row or page transfer straddles an RDMA memory-region
+    boundary when ``tensor`` exceeds 4 GiB (e.g., GB300 288 GB HBM KV pools).
+    Returns the number of registered regions.
+    """
+    nbytes = int(tensor.numel() * tensor.element_size())
+    if nbytes == 0:
+        return 0
+    base_ptr = int(tensor.data_ptr())
+    max_chunk = max(1, mr_limit - _MOONCAKE_MR_CHUNK_HEADROOM)
+    if nbytes <= max_chunk or tensor.ndim == 0 or tensor.shape[0] <= 1:
+        rc = store.register_buffer(base_ptr, nbytes)
+        if rc not in (0, None):
+            raise RuntimeError(
+                f"Failed to register buffer to Mooncake Store "
+                f"(ptr={base_ptr:#x}, nbytes={nbytes}), error code: {rc}"
+            )
+        return 1
+
+    nrows = int(tensor.shape[0])
+    row_stride_bytes = int(tensor.stride(0) * tensor.element_size())
+    if row_stride_bytes <= 0 or row_stride_bytes > max_chunk:
+        # Fallback to exact span registration if rows are non-standard.
+        rc = store.register_buffer(base_ptr, nbytes)
+        if rc not in (0, None):
+            raise RuntimeError(
+                f"Failed to register buffer to Mooncake Store "
+                f"(ptr={base_ptr:#x}, nbytes={nbytes}), error code: {rc}"
+            )
+        return 1
+
+    rows_per_chunk = max(1, max_chunk // row_stride_bytes)
+    regions = 0
+    for r0 in range(0, nrows, rows_per_chunk):
+        k = min(rows_per_chunk, nrows - r0)
+        chunk_ptr = base_ptr + r0 * row_stride_bytes
+        chunk_bytes = k * row_stride_bytes
+        rc = store.register_buffer(chunk_ptr, chunk_bytes)
+        if rc not in (0, None):
+            raise RuntimeError(
+                f"Failed to register chunked buffer to Mooncake Store "
+                f"(ptr={chunk_ptr:#x}, nbytes={chunk_bytes}, rows=[{r0}:{r0 + k})), "
+                f"error code: {rc}"
+            )
+        regions += 1
+    return regions
 
 
 class MooncakeHostTensorAllocator(HostTensorAllocator):
@@ -286,6 +342,9 @@ class MooncakeBaseStore:
         self.config = None
 
     def _import_mooncake_store(self):
+        # Cap Mooncake DMA-BUF MR size at 4 GiB before importing mooncake.store
+        # (Linux 6.17 DMA-BUF wrap guard for GB300 GPUDirect RDMA).
+        os.environ.setdefault("MC_MAX_MR_SIZE", str(MOONCAKE_MR_LIMIT_BYTES))
         try:
             from mooncake.store import MooncakeDistributedStore
 
@@ -347,17 +406,7 @@ class MooncakeBaseStore:
     def register_buffer(self, tensor: torch.Tensor):
         if self.store is None:
             raise RuntimeError("Mooncake store is not initialized.")
-        ptr = tensor.data_ptr()
-        size = tensor.numel() * tensor.element_size()
-        if size == 0:
-            # conv-only models have a 0-element ssm state; nothing to register
-            return
-        ret_code = self.store.register_buffer(ptr, size)
-        if ret_code != 0:
-            logger.error(f"Failed to register buffer, error code: {ret_code}")
-            raise RuntimeError(
-                f"Failed to register buffer to Mooncake Store, error code: {ret_code}"
-            )
+        register_tensor_row_chunked(self.store, tensor)
 
 
 class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
@@ -478,20 +527,25 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             if self.config.check_server:
                 self.check_server()
 
-            # Handle JSON device_name configuration
+            # Handle JSON device_name configuration. Under DP-attention, every
+            # rank has attn_tp_rank == 0 while owning a distinct local GPU NIC
+            # (local_gpu_id 0..3), so prefer local_gpu_id when provided.
             device_name = self.config.device_name
             if device_name and device_name.strip().startswith("{"):
                 try:
                     device_config = json.loads(device_name)
-                    if storage_config and hasattr(storage_config, "tp_rank"):
-                        tp_rank = storage_config.tp_rank
-                        # Try both integer and string keys since JSON parsing may convert keys
-                        device_name = device_config.get(tp_rank, "")
+                    lookup_id = None
+                    if extra_config and extra_config.get("local_gpu_id") is not None:
+                        lookup_id = int(extra_config["local_gpu_id"])
+                    elif storage_config and hasattr(storage_config, "tp_rank"):
+                        lookup_id = storage_config.tp_rank
+                    if lookup_id is not None:
+                        device_name = device_config.get(lookup_id, "")
                         if not device_name:
-                            device_name = device_config.get(str(tp_rank), "")
+                            device_name = device_config.get(str(lookup_id), "")
                     else:
                         device_name = ""
-                except (json.JSONDecodeError, AttributeError):
+                except (json.JSONDecodeError, AttributeError, ValueError, TypeError):
                     logger.warning(
                         f"Failed to parse device_name as JSON: {device_name}"
                     )
@@ -510,20 +564,39 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                     self.config.client_server_address,
                 )
             else:
-                try:
-                    from decoupled_engine.srt.distributed.parallel_state import (
-                        get_mooncake_transfer_engine,
+                reuse_te = True
+                if (
+                    storage_config is not None
+                    and storage_config.extra_config is not None
+                ):
+                    reuse_te = bool(
+                        storage_config.extra_config.get("reuse_transfer_engine", True)
                     )
+                if reuse_te:
+                    try:
+                        from decoupled_engine.srt.distributed.parallel_state import (
+                            get_mooncake_transfer_engine,
+                        )
 
-                    self._shared_mooncake_transfer_engine = (
-                        get_mooncake_transfer_engine()
-                    )
-                except Exception:
+                        self._shared_mooncake_transfer_engine = (
+                            get_mooncake_transfer_engine()
+                        )
+                    except Exception:
+                        self._shared_mooncake_transfer_engine = None
+                        logger.debug("Failed to reuse initialized mooncake transfer engine")
+                else:
                     self._shared_mooncake_transfer_engine = None
-                    logger.debug("Failed to reuse initialized mooncake transfer engine")
 
                 # Only reuse the shared MooncakeTransferEngine when its
-                # configuration matches the one used by MooncakeStore.
+                # configuration matches the one used by MooncakeStore. If
+                # device_name was left blank, inherit the shared engine's NIC.
+                if (
+                    self._shared_mooncake_transfer_engine is not None
+                    and not device_name
+                    and self.config.metadata_server == "P2PHANDSHAKE"
+                    and self.config.protocol == "rdma"
+                ):
+                    device_name = self._shared_mooncake_transfer_engine.get_ib_device()
                 if (
                     self._shared_mooncake_transfer_engine is not None
                     and device_name
@@ -1028,6 +1101,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         keys: List[str],
         pool_transfers: Optional[List[PoolTransfer]] = None,
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
+        *,
+        trailing_tail_window: int = 0,
     ) -> PoolTransferResult:
         if self.mem_pool_host.kv_buffer is None:
             # Logical anchor: no physical KV object exists in Mooncake, so the
@@ -1041,16 +1116,136 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         # cannot serve. Collect the whole set, not just its maximum: a
         # TRAILING_PAGES pool leaves holes (see PoolTransferResult), and the
         # caller has to intersect these sets across ranks.
+        # Also track full_prefix_pages (all ALL_PAGES pools, ignoring trailing
+        # SWA windows) so direct linkers can apply SWA branch replay on first-time
+        # mid-prompt branches instead of discarding the entire FULL prefix.
         restorable = list(range(1, kv_pages + 1))
+        full_prefix_pages = kv_pages
 
         if not restorable:
-            return PoolTransferResult(0, hit_count, [])
+            return PoolTransferResult(0, hit_count, [], full_prefix_pages=0)
+
+        transfers = list(pool_transfers or [])
+        if not transfers:
+            return PoolTransferResult(
+                kv_pages, hit_count, restorable, full_prefix_pages=kv_pages
+            )
+
+        def _eval_page_exists(ex: List[int], key_multiplier: int, num_pages: int) -> List[bool]:
+            if key_multiplier <= 0:
+                return [False] * num_pages
+            if key_multiplier == 1:
+                return [r == 1 for r in ex[:num_pages]]
+            return [
+                all(
+                    r == 1
+                    for r in ex[i * key_multiplier : (i + 1) * key_multiplier]
+                )
+                for i in range(num_pages)
+            ]
+
+        # Two-stage exact probe for long prompts (>8 pages) with ALL_PAGES pools:
+        # 1) Query the primary ALL_PAGES pool first. On a miss (primary_boundary == 0),
+        #    short-circuit immediately without probing secondary/trailing pools (-67% keys).
+        # 2) Probe remaining ALL_PAGES pools on [:primary_boundary] and TRAILING_PAGES
+        #    pools only on the top ``trailing_tail_window`` pages (when SWA branch replay
+        #    is active, any exact SWA stop earlier than primary_boundary - replay_pages is
+        #    strictly dominated by replay) in one combined RPC (-33%..200x fewer SWA keys).
+        first_all_idx = next(
+            (i for i, t in enumerate(transfers) if t.hit_policy == PoolHitPolicy.ALL_PAGES),
+            None,
+        )
+        if kv_pages > 8 and first_all_idx is not None and len(transfers) > 1:
+            primary = transfers[first_all_idx]
+            p_keys, p_mult = self._get_hybrid_page_component_keys(
+                keys[:kv_pages], primary
+            )
+            p_ex = self._batch_exist(self._tag_keys(p_keys)) if p_keys else []
+            p_exists = _eval_page_exists(p_ex, p_mult, kv_pages)
+            try:
+                primary_boundary = p_exists.index(False)
+            except ValueError:
+                primary_boundary = kv_pages
+            if primary_boundary == 0:
+                return PoolTransferResult(0, hit_count, [], full_prefix_pages=0)
+            hit_count[primary.name] = primary_boundary
+            full_prefix_pages = min(full_prefix_pages, primary_boundary)
+            restorable = list(range(1, primary_boundary + 1))
+
+            prepared = []
+            all_component_keys = []
+            for idx, transfer in enumerate(transfers):
+                if idx == first_all_idx:
+                    continue
+                if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
+                    sub_start = 0
+                    sub_keys = keys[:primary_boundary]
+                elif transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
+                    if trailing_tail_window > 0:
+                        sub_start = max(0, primary_boundary - trailing_tail_window)
+                    else:
+                        sub_start = 0
+                    sub_keys = keys[sub_start:primary_boundary]
+                else:
+                    raise ValueError(f"Unsupported pool hit policy: {transfer.hit_policy}")
+                component_keys, key_multiplier = self._get_hybrid_page_component_keys(
+                    sub_keys, transfer
+                )
+                component_keys = self._tag_keys(component_keys)
+                start = len(all_component_keys)
+                all_component_keys.extend(component_keys)
+                prepared.append(
+                    (transfer, key_multiplier, start, len(all_component_keys), sub_start, len(sub_keys))
+                )
+
+            all_exists = (
+                self._batch_exist(all_component_keys) if all_component_keys else []
+            )
+            for transfer, key_multiplier, start, end, sub_start, sub_pages in prepared:
+                page_exists = _eval_page_exists(
+                    all_exists[start:end], key_multiplier, sub_pages
+                )
+                boundary = 0
+                pool_restorable = []
+                if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
+                    try:
+                        boundary = page_exists.index(False)
+                    except ValueError:
+                        boundary = sub_pages
+                    full_prefix_pages = min(full_prefix_pages, boundary)
+                    pool_restorable = list(range(1, boundary + 1))
+                elif transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
+                    trailing = max(1, len(transfer.keys) if transfer.keys else 1)
+                    for prefix_len in range(primary_boundary, sub_start, -1):
+                        lo = max(0, prefix_len - trailing)
+                        if lo < sub_start:
+                            break
+                        if all(
+                            page_exists[i - sub_start]
+                            for i in range(lo, prefix_len)
+                        ):
+                            pool_restorable.append(prefix_len)
+                            if boundary == 0:
+                                boundary = prefix_len
+                if boundary:
+                    hit_count[transfer.name] = boundary
+                if restorable:
+                    pool_restorable_set = set(pool_restorable)
+                    restorable = [p for p in restorable if p in pool_restorable_set]
+
+            final_pages = restorable[-1] if restorable else 0
+            return PoolTransferResult(
+                final_pages,
+                hit_count,
+                restorable,
+                full_prefix_pages=full_prefix_pages,
+            )
 
         prepared = []
         all_component_keys = []
-        for transfer in pool_transfers or []:
+        for transfer in transfers:
             component_keys, key_multiplier = self._get_hybrid_page_component_keys(
-                keys, transfer
+                keys[:kv_pages], transfer
             )
             component_keys = self._tag_keys(component_keys)
             start = len(all_component_keys)
@@ -1059,19 +1254,9 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
 
         all_exists = self._batch_exist(all_component_keys) if all_component_keys else []
         for transfer, key_multiplier, start, end in prepared:
-            if not restorable:
-                break
-            ex = all_exists[start:end]
-            if key_multiplier > 0:
-                page_exists = [
-                    all(
-                        r == 1
-                        for r in ex[i * key_multiplier : (i + 1) * key_multiplier]
-                    )
-                    for i in range(kv_pages)
-                ]
-            else:
-                page_exists = [False] * kv_pages
+            page_exists = _eval_page_exists(
+                all_exists[start:end], key_multiplier, kv_pages
+            )
             boundary = 0
             pool_restorable = []
             if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
@@ -1079,6 +1264,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                     boundary = page_exists.index(False)
                 except ValueError:
                     boundary = kv_pages
+                full_prefix_pages = min(full_prefix_pages, boundary)
                 pool_restorable = list(range(1, boundary + 1))
             elif transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
                 # A stop point works when the window ending there is complete,
@@ -1096,11 +1282,17 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 raise ValueError(f"Unsupported pool hit policy: {transfer.hit_policy}")
             if boundary:
                 hit_count[transfer.name] = boundary
-            pool_restorable_set = set(pool_restorable)
-            restorable = [p for p in restorable if p in pool_restorable_set]
+            if restorable:
+                pool_restorable_set = set(pool_restorable)
+                restorable = [p for p in restorable if p in pool_restorable_set]
 
         final_pages = restorable[-1] if restorable else 0
-        return PoolTransferResult(final_pages, hit_count, restorable)
+        return PoolTransferResult(
+            final_pages,
+            hit_count,
+            restorable,
+            full_prefix_pages=full_prefix_pages,
+        )
 
     def _batch_io_v2(
         self,

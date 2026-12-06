@@ -2277,6 +2277,22 @@ class ImportQueue:
                     **metrics.labels, **{"from": requested}
                 ).inc()
         apply_import_cache_policy(req, policy)
+        # Decode delta-only output sharing (SGLANG_DECODE_DELTA_ONLY_OFFLOAD):
+        # do NOT re-write the imported prompt (Prefill already stored it in
+        # Shared L2); instead offload ONLY newly generated output pages
+        # (+ trailing SWA) asynchronously on finish so Prefill hits Decode's
+        # generated tokens on the next turn.
+        if (
+            envs.SGLANG_DECODE_DELTA_ONLY_OFFLOAD.get()
+            and policy != "drop"
+            and not self.swa_window
+        ):
+            req.decode_delta_prompt_len = len(req.origin_input_ids)
+            if getattr(self.tree_cache, "linker", None) is not None:
+                req.skip_radix_cache_insert = True
+                req.decode_delta_offload_enabled = True
+            else:
+                req.hicache_skip_write_through = True
         # Window residency: where the backfill reads the SWA below the tail
         # (None: owner without a servicer, or predating the field).
         req.swa_backfill_source = getattr(final, "owner_peer_kv_addr", None)
@@ -2362,6 +2378,8 @@ class ImportQueue:
         req.decode_radix_cache_frozen_prompt_len = None
         req.decode_radix_cache_frozen_swa_floor = None
         req.decode_radix_cache_skip_unfinished_insert = False
+        req.decode_delta_prompt_len = None
+        req.decode_delta_offload_enabled = False
         # Window reader (_prealloc): also undo the FULL-only lock components.
         # The cache-policy flags and the backfill source need no reset:
         # _apply_ready sets them only on imports every rank agreed READY,
