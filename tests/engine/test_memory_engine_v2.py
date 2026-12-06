@@ -1340,3 +1340,175 @@ def test_single_copy_write_through_skips_loaded_prefix_and_slices_straddler(monk
         (PoolName.SWA, ["k_3_0"], page),
     ]
     assert fake_linker.stats["skipped_reoffload_tokens"] == 3 * page
+
+
+def test_linker_match_memoizes_hits_and_misses_and_invalidates_on_device_growth(monkeypatch):
+    from decoupled_engine.srt.mem_cache.base_prefix_cache import (
+        ComponentType,
+        MatchResult,
+    )
+    from decoupled_engine.srt.mem_cache.hicache_storage import (
+        PoolHitPolicy,
+        PoolName,
+        PoolTransfer,
+    )
+    from decoupled_engine.srt.mem_cache.radix_cache import RadixKey
+    from decoupled_engine.srt.mem_cache.unified_cache.unified_cache_linker import (
+        UnifiedCacheLinkerWrapper,
+    )
+
+    monkeypatch.setenv("SGLANG_MOONCAKE_LINKER_SWA_BRANCH_REPLAY", "1")
+    page = 4
+    lookup_calls = []
+
+    class FakeFull:
+        component_type = ComponentType.FULL
+
+        def build_external_linker_transfer(self, phase, node, keys):
+            return PoolTransfer(name=PoolName.KV, keys=list(keys))
+
+    class FakeSWA:
+        component_type = ComponentType.SWA
+        sliding_window_size = 4
+
+        def build_external_linker_transfer(self, phase, node, keys):
+            return PoolTransfer(
+                name=PoolName.SWA,
+                keys=list(keys[-1:]),
+                hit_policy=PoolHitPolicy.TRAILING_PAGES,
+            )
+
+    class FakeCacheLinker:
+        pools = {PoolName.KV: object(), PoolName.SWA: object()}
+        layer_done_counter = None
+        stats = {
+            "lookup_memo_hits": 0,
+            "lookup_memo_misses": 0,
+            "exact_hits": 0,
+            "swa_branch_replays": 0,
+        }
+
+        def lookup_with_full_prefix(self, rid, transfers):
+            lookup_calls.append(rid)
+            if rid == "hit-req":
+                return [1, 2, 3], 3
+            return [], 0
+
+    fake_cache = types.SimpleNamespace(
+        tree_components=(ComponentType.FULL, ComponentType.SWA),
+        components={ComponentType.FULL: FakeFull(), ComponentType.SWA: FakeSWA()},
+        _components_tuple=(FakeFull(), FakeSWA()),
+        page_size=page,
+        tree_core=types.SimpleNamespace(
+            is_eagle=False, enable_external_cache_linker=False
+        ),
+        _all_reduce_attn_groups=lambda t, op: None,
+        get_last_hash_value=lambda node: "0" * 64,
+    )
+    linker = FakeCacheLinker()
+    wrapper = UnifiedCacheLinkerWrapper(fake_cache, linker)
+
+    prompt = list(range(12))
+    base = MatchResult(
+        device_prefix_len=0,
+        last_device_node=0,
+        last_host_node=0,
+        best_match_node=0,
+        host_hit_length=0,
+    )
+    req_hit = types.SimpleNamespace(rid="hit-req")
+    req_miss = types.SimpleNamespace(rid="miss-req")
+
+    # 1) Repeated match() on waiting HIT issues ONLY 1 remote lookup RPC!
+    r1 = wrapper.match(RadixKey(prompt), req_hit, base)
+    r2 = wrapper.match(RadixKey(prompt), req_hit, base)
+    r3 = wrapper.match(RadixKey(prompt), req_hit, base)
+    assert r1.host_hit_length == 12
+    assert r2.host_hit_length == 12 and r3.host_hit_length == 12
+    assert r2.swa_host_hit_length == 4
+    assert lookup_calls.count("hit-req") == 1
+    assert linker.stats["lookup_memo_hits"] == 2
+
+    # 2) Repeated match() on waiting MISS issues ONLY 1 remote lookup RPC!
+    m1 = wrapper.match(RadixKey(prompt), req_miss, base)
+    m2 = wrapper.match(RadixKey(prompt), req_miss, base)
+    m3 = wrapper.match(RadixKey(prompt), req_miss, base)
+    assert m1.host_hit_length == 0 and m2.host_hit_length == 0 and m3.host_hit_length == 0
+    assert lookup_calls.count("miss-req") == 1
+    assert linker.stats["lookup_memo_misses"] == 2
+
+    # 3) If device_hit_len grows (L1 populated), memo invalidates and re-probes once!
+    grown = base._replace(device_prefix_len=4)
+    wrapper.match(RadixKey(prompt), req_miss, grown)
+    assert lookup_calls.count("miss-req") == 2
+
+    # 4) release_request cleans up both hit_markers and miss_cache cleanly.
+    wrapper.release_request("hit-req")
+    wrapper.release_request("miss-req")
+    assert "hit-req" not in wrapper.hit_markers
+    assert "miss-req" not in wrapper.miss_cache
+
+
+def test_finalize_match_result_skips_external_linker_on_disable_peer_kv_decode():
+    from decoupled_engine.srt.mem_cache.base_prefix_cache import (
+        ComponentType,
+        MatchPrefixParams,
+        MatchResult,
+    )
+    from decoupled_engine.srt.mem_cache.radix_cache import RadixKey
+    from decoupled_engine.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+    called = []
+    fake_self = types.SimpleNamespace(
+        _resolve_active_components=lambda ac, for_match=False: (),
+        linker=types.SimpleNamespace(
+            match=lambda key, req, res: (called.append(req.rid) or res)
+        ),
+    )
+    req = types.SimpleNamespace(rid="dec-1")
+    res = MatchResult(
+        device_prefix_len=0, last_device_node=0, last_host_node=0, best_match_node=0
+    )
+
+    # Static Decode under symmetric mode sets disable_peer_kv=True -> ZERO linker.match()!
+    with (
+        mock.patch(
+            "decoupled_engine.srt.mem_cache.unified_radix_cache.get_disagg",
+            return_value=types.SimpleNamespace(disaggregation_mode="symmetric"),
+        ),
+        mock.patch(
+            "decoupled_engine.srt.mem_cache.unified_radix_cache.get_memory",
+            return_value=types.SimpleNamespace(disable_peer_kv=True),
+        ),
+    ):
+        UnifiedRadixCache._finalize_match_result(
+            fake_self, MatchPrefixParams(key=RadixKey([1, 2, 3, 4]), req=req), res
+        )
+    assert called == []
+
+    # Partial-component content-only import on symmetric worker -> ZERO linker.match()!
+    with (
+        mock.patch(
+            "decoupled_engine.srt.mem_cache.unified_radix_cache.get_disagg",
+            return_value=types.SimpleNamespace(disaggregation_mode="symmetric"),
+        ),
+        mock.patch(
+            "decoupled_engine.srt.mem_cache.unified_radix_cache.get_memory",
+            return_value=types.SimpleNamespace(disable_peer_kv=False),
+        ),
+    ):
+        UnifiedRadixCache._finalize_match_result(
+            fake_self,
+            MatchPrefixParams(
+                key=RadixKey([1, 2, 3, 4]),
+                req=req,
+                active_components=(ComponentType.FULL,),
+            ),
+            res,
+        )
+        assert called == []
+        # Full Prefill match -> DOES call linker.match()!
+        UnifiedRadixCache._finalize_match_result(
+            fake_self, MatchPrefixParams(key=RadixKey([1, 2, 3, 4]), req=req), res
+        )
+        assert called == ["dec-1"]

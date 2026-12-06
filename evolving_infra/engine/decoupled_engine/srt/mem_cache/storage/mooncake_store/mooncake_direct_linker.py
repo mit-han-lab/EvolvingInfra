@@ -224,6 +224,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.stats = {
             "lookup": 0,
             "lookup_ms": 0.0,
+            "lookup_memo_hits": 0,
+            "lookup_memo_misses": 0,
             "exact_hits": 0,
             "swa_branch_replays": 0,
             "load": 0,
@@ -777,12 +779,14 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self._last_stats_log_t = now
         s = self.get_stats()
         logger.info(
-            "MOONCAKE_L2_STATS lookup=%d (%.2fms exact=%d swa_replay=%d) "
+            "MOONCAKE_L2_STATS lookup=%d (%.2fms memo_h=%d memo_m=%d exact=%d swa_replay=%d) "
             "load=%d (%dtok %.2fms) prefetch=%d (%dtok %.2fms) "
             "offload=%d (%dtok %.2fms skip_reoffload=%dtok) "
             "delta_offload=%d (%dtok %.2fms)",
             s["lookup"],
             s["lookup_mean_ms"],
+            s["lookup_memo_hits"],
+            s["lookup_memo_misses"],
             s["exact_hits"],
             s["swa_branch_replays"],
             s["load"],

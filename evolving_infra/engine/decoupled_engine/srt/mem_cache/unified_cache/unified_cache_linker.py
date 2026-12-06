@@ -214,6 +214,9 @@ class ExternalCacheHitMarker(NamedTuple):
     device_hit_len: int
     swa_branch_replay: bool = False
     swa_branch_seqlen: Optional[int] = None
+    key_len: int = 0
+    swa_host_hit_length: int = 0
+    mamba_host_hit_length: int = 0
 
 
 class _PendingOffload(NamedTuple):
@@ -295,6 +298,10 @@ class UnifiedCacheLinkerWrapper:
         )
         # rid -> what match found, consumed by the next init_load_back.
         self.hit_markers: dict[str, ExternalCacheHitMarker] = {}
+        # Deterministic per-request miss memoization: rid -> (device_hit_len, key_len)
+        # so repeated waiting-queue scans (calc_priority, chunk-share, lookahead)
+        # issue at most ONE remote lookup RPC per request instead of 20-50x.
+        self.miss_cache: dict[str, tuple[int, int]] = {}
         # Requests loading in the batch being built, then its counter index once
         # the batch starts; finish_loads consumes both after its forward.
         self.inflight_load_rids: list[str] = []
@@ -374,8 +381,60 @@ class UnifiedCacheLinkerWrapper:
             # prefetch cleanly and fall through to a fresh lookup.
             self._abort_prefetched_entry(self.ready_prefetches.pop(req.rid))
 
+        staged = self.staging_prefetches.get(req.rid)
+        if staged is not None and staged.device_hit_len == device_hit_len:
+            self._bump_linker_stat("lookup_memo_hits", 1)
+            return result._replace(
+                last_host_node=result.best_match_node,
+                host_hit_length=staged.hit_tokens,
+                swa_host_hit_length=max(
+                    result.swa_host_hit_length, staged.swa_host_hit_length
+                ),
+                mamba_host_hit_length=max(
+                    result.mamba_host_hit_length, staged.mamba_host_hit_length
+                ),
+                swa_branching_seqlen=(
+                    staged.swa_branch_seqlen
+                    if staged.swa_branch_replay
+                    else result.swa_branching_seqlen
+                ),
+                swa_branch_replay=staged.swa_branch_replay,
+            )
+
         key, _ = key.maybe_to_bigram_view(cache.tree_core.is_eagle)
-        if device_hit_len >= len(key):
+        key_len = len(key)
+        if device_hit_len >= key_len:
+            return result
+
+        # Deterministic per-request memoization (100% rank-consensus safe):
+        # reuse prior external lookup for the exact same (rid, device_hit_len, key_len)
+        # without issuing redundant Mooncake Master RPCs on every scheduler pass.
+        cached_hit = self.hit_markers.get(req.rid)
+        if (
+            cached_hit is not None
+            and cached_hit.device_hit_len == device_hit_len
+            and cached_hit.key_len == key_len
+        ):
+            self._bump_linker_stat("lookup_memo_hits", 1)
+            return result._replace(
+                last_host_node=result.best_match_node,
+                host_hit_length=len(cached_hit.tail_hashes) * page,
+                swa_host_hit_length=max(
+                    result.swa_host_hit_length, cached_hit.swa_host_hit_length
+                ),
+                mamba_host_hit_length=max(
+                    result.mamba_host_hit_length, cached_hit.mamba_host_hit_length
+                ),
+                swa_branching_seqlen=(
+                    cached_hit.swa_branch_seqlen
+                    if cached_hit.swa_branch_replay
+                    else result.swa_branching_seqlen
+                ),
+                swa_branch_replay=cached_hit.swa_branch_replay,
+            )
+
+        if self.miss_cache.get(req.rid) == (device_hit_len, key_len):
+            self._bump_linker_stat("lookup_memo_misses", 1)
             return result
 
         tail_hashes = self._tail_hashes(key, result, device_hit_len)
@@ -421,7 +480,12 @@ class UnifiedCacheLinkerWrapper:
             self._sync_full_prefix_pages(0)
 
         if hit_pages == 0:
+            self.hit_markers.pop(req.rid, None)
+            if len(self.miss_cache) >= 8192:
+                self.miss_cache.pop(next(iter(self.miss_cache)))
+            self.miss_cache[req.rid] = (device_hit_len, key_len)
             return result
+        self.miss_cache.pop(req.rid, None)
         self._bump_linker_stat(
             "swa_branch_replays" if use_swa_replay else "exact_hits", 1
         )
@@ -441,6 +505,9 @@ class UnifiedCacheLinkerWrapper:
             device_hit_len=device_hit_len,
             swa_branch_replay=use_swa_replay,
             swa_branch_seqlen=swa_branch_seqlen,
+            key_len=key_len,
+            swa_host_hit_length=swa_host_hit_length,
+            mamba_host_hit_length=mamba_host_hit_length,
         )
         return result._replace(
             last_host_node=result.best_match_node,
@@ -1107,6 +1174,7 @@ class UnifiedCacheLinkerWrapper:
         self.cache_linker.reset()
         self.drain_completed_delta_offloads()
         self.hit_markers.clear()
+        self.miss_cache.clear()
         self.inflight_load_rids.clear()
         self.prefetched_admitted_rids.clear()
         self.private_load_indices.clear()
@@ -1124,6 +1192,7 @@ class UnifiedCacheLinkerWrapper:
 
     def release_request(self, rid: str) -> None:
         self.hit_markers.pop(rid, None)
+        self.miss_cache.pop(rid, None)
         self.loaded_prefix_lens.pop(rid, None)
         if rid in self.ready_prefetches:
             self._abort_prefetched_entry(self.ready_prefetches.pop(rid))
@@ -1150,4 +1219,5 @@ class UnifiedCacheLinkerWrapper:
         self.prefetched_admitted_rids.clear()
         self.private_load_indices.clear()
         self.loaded_prefix_lens.clear()
+        self.miss_cache.clear()
         self._release_pending_offloads()

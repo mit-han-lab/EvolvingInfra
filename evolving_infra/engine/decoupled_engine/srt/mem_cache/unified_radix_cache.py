@@ -2466,11 +2466,16 @@ class UnifiedRadixCache(BasePrefixCache):
             result = component.finalize_match_result_in_cache(params, result)
         # Finalizers must not emit actions; the walk's were applied above.
         assert not result.cache_actions
-        # PD decode has no linker load-back path, so it only offloads.
+        # PD decode (both disaggregation_mode="decode" and symmetric static
+        # Decode workers carrying --disable-peer-kv) and partial-component
+        # content-only imports never load from the external store; skip remote
+        # lookup RPCs so Decode's scheduler thread stays at 0.0 ms overhead.
         if (
             self.linker is not None
             and params.req is not None
+            and params.active_components is None
             and get_disagg().disaggregation_mode != "decode"
+            and not getattr(get_memory(), "disable_peer_kv", False)
         ):
             result = self.linker.match(params.key, params.req, result)
         return result
