@@ -1512,3 +1512,194 @@ def test_finalize_match_result_skips_external_linker_on_disable_peer_kv_decode()
             fake_self, MatchPrefixParams(key=RadixKey([1, 2, 3, 4]), req=req), res
         )
         assert called == ["dec-1"]
+
+
+def test_export_table_swa_branch_window_respects_external_linker_floor():
+    """Regression test for the 48-GPU SWA pool accounting bug:
+    Under external-linker SWA branch replay, ``cache_protected_len == 0`` while
+    ``swa_valid_start == swa_external_evicted_floor == prefix_len`` (unmapped
+    FULL-only prefix). ``ExportTable.swa_branch_window_open`` MUST NOT rewind
+    ``req.kv.swa_evicted_seqlen`` below ``prefix_len`` (otherwise ``SWARebuild``
+    translates sentinel 0 slots into tree nodes, inflating ``evictable`` above
+    ``total`` and failing Mooncake's aligned-page check).
+    """
+    from decoupled_engine.srt.disaggregation.symmetric.export_table import ExportTable
+    from decoupled_engine.srt.managers.schedule_batch import ReqKvInfo
+    from decoupled_engine.srt.mem_cache.base_prefix_cache import ComponentType
+
+    table = object.__new__(ExportTable)
+    table.swa_tail_window = 128
+    table.page_size = 256
+    table.stats_swa_trimmed_tokens = 0
+    freed_segments = []
+
+    class FakeAllocator:
+        def free_swa_segment(self, slots, *, start_pos):
+            freed_segments.append((start_pos, int(slots.numel())))
+
+    table.token_to_kv_pool_allocator = FakeAllocator()
+    table.req_to_token_pool = types.SimpleNamespace(
+        req_to_token=torch.arange(30000, dtype=torch.int64).unsqueeze(0)
+    )
+
+    # Case 1: External-linker SWA branch replay:
+    # FULL loaded [0, 23296) with NO SWA; branch at B=23552; prompt=26688.
+    kv = ReqKvInfo(req_pool_idx=0, kv_allocated_len=26688, kv_committed_len=26688)
+    kv.set_evicted_seqlen(ComponentType.SWA, 23296)
+    req = types.SimpleNamespace(
+        kv=kv,
+        cache_protected_len=0,
+        origin_input_ids=list(range(26688)),
+        swa_branching_seqlen=23552,
+        swa_valid_start=23296,
+        swa_external_evicted_floor=23296,
+        swa_export_cache_retain_floor=None,
+    )
+
+    # Window MUST start at 23296 (live_floor), NEVER 23040 (_window_floor(23552))!
+    assert table.swa_branch_window(req) == (23296, 23552)
+
+    # Simulate trim_swa jumping past [23296, 23552) and freeing [23552, 26368).
+    table.trim_swa(req, pre_len=26688)
+    assert req.kv.swa_evicted_seqlen == 26112 or req.kv.swa_evicted_seqlen == 26368
+    assert table._kept_swa_branch_window(req) == (23296, 23552)
+
+    # Opening the branch window for release insert MUST rewind only to 23296!
+    with table.swa_branch_window_open(req):
+        assert req.kv.swa_evicted_seqlen == 23296
+        # Simulate successful branch insert clearing swa_branching_seqlen.
+        req.swa_branching_seqlen = None
+    assert req.kv.swa_evicted_seqlen >= 26112
+
+    # Case 2: Abort path (drop_swa_branch_window) frees ONLY [23296, 23552)!
+    freed_segments.clear()
+    req.swa_branching_seqlen = 23552
+    table.drop_swa_branch_window(req)
+    assert freed_segments == [(23296, 256)]
+    assert req.swa_branching_seqlen is None
+
+
+def test_decode_delta_offload_zero_sync_and_background_swa_validation():
+    """Verify Decode ``offload_decode_delta`` performs ZERO synchronous tensor
+    reductions on the scheduler thread and validates SWA slots on the background
+    hash-resolver thread (dropping invalid SWA/state pools while preserving FULL).
+    """
+    from decoupled_engine.srt.managers.schedule_batch import ReqKvInfo
+    from decoupled_engine.srt.mem_cache.base_prefix_cache import ComponentType
+    from decoupled_engine.srt.mem_cache.hicache_storage import (
+        PoolHitPolicy,
+        PoolName,
+        PoolTransfer,
+    )
+    from decoupled_engine.srt.mem_cache.unified_cache.unified_cache_linker import (
+        UnifiedCacheLinkerWrapper,
+    )
+
+    captured = {}
+
+    class FakeLinker:
+        pools = {PoolName.KV: object(), PoolName.SWA: object()}
+        layer_done_counter = None
+
+        def offload_delta_pages(
+            self, transfers, *, release_payload, tokens, session_id=None, hash_resolver=None
+        ):
+            captured["transfers"] = transfers
+            captured["hash_resolver"] = hash_resolver
+            captured["tokens"] = tokens
+            return True
+
+    class NoBoolTensor(torch.Tensor):
+        """Fails immediately if scheduler thread calls bool() / .item() (CUDA sync!)."""
+
+        def __bool__(self):
+            raise AssertionError("Scheduler thread must not call bool() on GPU tensor!")
+
+    page = 4
+    swa_map = torch.tensor([0, 0, 0, 0, 12, 13, 14, 15], dtype=torch.int64)
+
+    class FakeAlloc:
+        def translate_swa_indices_for_transfer(self, full_slice):
+            # Return a tensor that explodes if scheduler thread calls bool() on it!
+            return swa_map[: full_slice.numel()].as_subclass(NoBoolTensor)
+
+    swa_comp = types.SimpleNamespace(
+        component_type=ComponentType.SWA, sliding_window_size=4
+    )
+    full_comp = types.SimpleNamespace(component_type=ComponentType.FULL)
+    row = torch.arange(4, 16, dtype=torch.int64).unsqueeze(0)
+    fake_cache = types.SimpleNamespace(
+        page_size=page,
+        decoder_swa_bounded_replay=True,
+        tree_components=(ComponentType.FULL, ComponentType.SWA),
+        components={ComponentType.FULL: full_comp, ComponentType.SWA: swa_comp},
+        _components_tuple=(full_comp, swa_comp),
+        tree_core=types.SimpleNamespace(
+            is_eagle=False, enable_external_cache_linker=False
+        ),
+        req_to_token_pool=types.SimpleNamespace(req_to_token=row),
+        token_to_kv_pool_allocator=FakeAlloc(),
+    )
+    wrapper = UnifiedCacheLinkerWrapper(fake_cache, FakeLinker())
+
+    kv = ReqKvInfo(req_pool_idx=0, kv_allocated_len=12, kv_committed_len=12)
+    kv.set_evicted_seqlen(ComponentType.SWA, 4)
+    req = types.SimpleNamespace(
+        rid="dec-delta-nosync",
+        origin_input_ids=[1, 2, 3, 4],
+        output_ids=[5, 6, 7, 8, 9, 10, 11, 12],
+        extra_key=None,
+        cache_salt=None,
+        kv=kv,
+        session_id="s1",
+    )
+
+    # Scheduler thread call must NOT invoke bool() on the GPU SWA tensor!
+    span = wrapper.offload_decode_delta(req, prompt_len=4, owned_kv_len=12)
+    assert span == (4, 12)
+    assert captured["tokens"] == 8
+
+    # Background thread resolver sees unmapped 0s in SWA -> drops SWA + derived state, keeps FULL!
+    expanded = [
+        PoolTransfer(
+            name=PoolName.KV,
+            host_indices=torch.arange(8, 16, dtype=torch.int64),
+            keys=["__delta_0__", "__delta_1__"],
+            hit_policy=PoolHitPolicy.ALL_PAGES,
+        ),
+        PoolTransfer(
+            name=PoolName.SWA,
+            host_indices=torch.tensor([0, 0, 0, 0, 12, 13, 14, 15], dtype=torch.int64),
+            keys=["__delta_0__", "__delta_1__"],
+            hit_policy=PoolHitPolicy.TRAILING_PAGES,
+        ),
+        PoolTransfer(
+            name=PoolName.DEEPSEEK_V4_C4_STATE,
+            host_indices=torch.tensor([0, 0, 0, 0, 12, 13, 14, 15], dtype=torch.int64),
+            keys=["__delta_0__", "__delta_1__"],
+            hit_policy=PoolHitPolicy.TRAILING_PAGES,
+        ),
+    ]
+    resolved = captured["hash_resolver"](expanded)
+    assert [t.name for t in resolved] == [PoolName.KV]
+    assert len(resolved[0].keys) == 2
+
+    # When SWA indices are all valid (> 0), BOTH FULL and SWA/state are kept!
+    expanded_ok = [
+        PoolTransfer(
+            name=PoolName.KV,
+            host_indices=torch.arange(8, 16, dtype=torch.int64),
+            keys=["__delta_0__", "__delta_1__"],
+            hit_policy=PoolHitPolicy.ALL_PAGES,
+        ),
+        PoolTransfer(
+            name=PoolName.SWA,
+            host_indices=torch.arange(8, 16, dtype=torch.int64),
+            keys=["__delta_0__", "__delta_1__"],
+            hit_policy=PoolHitPolicy.TRAILING_PAGES,
+        ),
+    ]
+    resolved_ok = captured["hash_resolver"](expanded_ok)
+    assert [t.name for t in resolved_ok] == [PoolName.KV, PoolName.SWA]
+    assert resolved_ok[1].keys == resolved_ok[0].keys
+

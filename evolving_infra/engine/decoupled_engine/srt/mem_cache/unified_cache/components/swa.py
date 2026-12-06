@@ -697,8 +697,6 @@ class SWAComponent(TreeComponent):
             cap_leaf=True,
             cache_actions=cache_actions,
         )
-        if envs.SGLANG_SWA_DELTA_R_CHECKPOINT.get():
-            self._reclaim_delta_r_zero_interior_swa(node, cache_actions)
 
     def _is_safe_delta_r_zero_tombstone(self, node: UnifiedTreeNode) -> bool:
         """Whether ``node`` is an unlocked interior ΔR == 0 node whose SWA pages
@@ -725,6 +723,7 @@ class SWAComponent(TreeComponent):
             cd.value is None
             or full_cd.value is None
             or cd.lock_ref > 0
+            or cd.session_ref > 0
             or node.write_through_pending_id is not None
             or node.load_back_pending_id is not None
         ):
@@ -746,7 +745,7 @@ class SWAComponent(TreeComponent):
     def _reclaim_delta_r_zero_interior_swa(
         self,
         leaf: UnifiedTreeNode,
-        cache_actions: list[CacheAction | ComponentAction],
+        cache_actions: Optional[list[CacheAction | ComponentAction]] = None,
         max_steps: int = 4,
     ) -> int:
         """Immediately free SWA pages on interior ΔR == 0 ancestors above ``leaf``,
@@ -754,12 +753,18 @@ class SWAComponent(TreeComponent):
         ct = self.component_type
         core = self.tree_core
         lru = core.lru_lists[ct]
+        alloc = self.cache.token_to_kv_pool_allocator if cache_actions is None else None
         freed_tokens = 0
         cur = leaf.parent
         steps = 0
         while cur is not None and cur is not core.root_node and steps < max_steps:
             steps += 1
             if not self._is_safe_delta_r_zero_tombstone(cur):
+                # Step past the 1-page coverage buffer directly above a leaf so
+                # older interior ΔR == 0 ancestors can still be reclaimed.
+                if len(cur.children) == 1:
+                    cur = cur.parent
+                    continue
                 break
             cd = cur.component_data[ct]
             full_val = cur.component_data[BASE_COMPONENT_TYPE].value
@@ -768,9 +773,12 @@ class SWAComponent(TreeComponent):
                 lru.remove_node(cur)
             core.component_evictable_size_[ct] -= reclaimed
             cd.value = None
-            cache_actions.append(
-                FreeComponentDeviceSlot([full_val], component_type=ct)
-            )
+            if cache_actions is not None:
+                cache_actions.append(
+                    FreeComponentDeviceSlot([full_val], component_type=ct)
+                )
+            else:
+                alloc.free_swa_segment(full_val, start_pos=0)
             if cd.host_value is not None:
                 host_lru = core.host_lru_lists[ct]
                 if not host_lru.in_list(cur):
@@ -1738,6 +1746,10 @@ class SWAComponent(TreeComponent):
             value = node.component_data[self.component_type].value
             if value is None or len(value) < page:
                 return None
+            if self._unified_allocator() is not None:
+                value = self._translate_full_to_swa(
+                    node.component_data[BASE_COMPONENT_TYPE].value
+                )
 
             num_pages = len(value) // page
             return PoolTransfer(
@@ -1793,9 +1805,7 @@ class SWAComponent(TreeComponent):
             allocator.set_full_to_swa_mapping(
                 full_transfer.device_indices[-swa_len:], transfer.device_indices
             )
-            page = self.cache.page_size
-            window = ((self.sliding_window_size + page - 1) // page) * page
-            boundary = max(0, prefix_len - window)
+            boundary = max(0, prefix_len - swa_len)
             if req.kv is None:
                 from decoupled_engine.srt.managers.schedule_batch import ReqKvInfo
 
@@ -2096,6 +2106,10 @@ class SWAComponent(TreeComponent):
                 action.node_id, self.component_type, swa_value
             )
             self._maybe_mark_delta_r_checkpoint_for_offload(action.node_id)
+            if envs.SGLANG_SWA_DELTA_R_CHECKPOINT.get():
+                self._reclaim_delta_r_zero_interior_swa(
+                    self.tree_core.node_by_id(action.node_id), cache_actions=None
+                )
             return
         raise AssertionError(
             f"SWAComponent: unhandled ComponentAction {type(action).__name__}"

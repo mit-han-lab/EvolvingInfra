@@ -615,6 +615,14 @@ class UnifiedCacheLinkerWrapper:
                 ComponentType.SWA,
                 max(req.kv.get_evicted_seqlen(ComponentType.SWA), prefix_len),
             )
+        if req.kv is not None:
+            # Record the external-load SWA boundary so export_table's
+            # swa_branch_window_open never rewinds swa_evicted_seqlen into
+            # unmapped [0, floor) slots whose full->swa mapping is 0.
+            req.swa_external_evicted_floor = max(
+                int(getattr(req, "swa_external_evicted_floor", 0) or 0),
+                int(req.kv.get_evicted_seqlen(ComponentType.SWA)),
+            )
         if swa_branch_replay:
             req.swa_valid_start = prefix_len
             req.swa_branch_replay = True
@@ -1004,7 +1012,10 @@ class UnifiedCacheLinkerWrapper:
                 swa_dev_indices = cache.token_to_kv_pool_allocator.translate_swa_indices_for_transfer(
                     swa_full_slice
                 ).to(torch.int64)
-                if swa_dev_indices.numel() > 0 and bool((swa_dev_indices > 0).all()):
+                # Keep Decode's scheduler thread 100% CUDA-sync-free: validate
+                # non-zero SWA slots inside `_resolve_hashes` on the background
+                # offload thread after `event.synchronize()`.
+                if swa_dev_indices.numel() > 0:
                     transfers.append(
                         PoolTransfer(
                             name=PoolName.SWA,
@@ -1044,9 +1055,32 @@ class UnifiedCacheLinkerWrapper:
                 delta_hashes = all_hashes[prompt_pages:total_pages]
             if len(delta_hashes) != num_delta_pages:
                 return []
+            # Validate trailing SWA-derived transfers off the scheduler thread;
+            # if any SWA slot is unmapped (<= 0), drop all SWA-derived pools
+            # together while still persisting FULL KV delta pages.
+            swa_valid = True
+            for xfer in expanded:
+                if (
+                    xfer.name == PoolName.SWA
+                    or xfer.hit_policy == PoolHitPolicy.TRAILING_PAGES
+                ):
+                    idx = xfer.host_indices
+                    if idx is None or idx.numel() == 0:
+                        swa_valid = False
+                        break
+                    slots = idx.detach().to(device="cpu", dtype=torch.int64)
+                    if not bool((slots > 0).all()):
+                        swa_valid = False
+                        break
             resolved = []
             for xfer in expanded:
-                if xfer.name == PoolName.SWA or xfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
+                is_swa_derived = (
+                    xfer.name == PoolName.SWA
+                    or xfer.hit_policy == PoolHitPolicy.TRAILING_PAGES
+                )
+                if is_swa_derived:
+                    if not swa_valid:
+                        continue
                     xfer.keys = list(delta_hashes[-len(xfer.keys) :])
                 else:
                     xfer.keys = list(delta_hashes)

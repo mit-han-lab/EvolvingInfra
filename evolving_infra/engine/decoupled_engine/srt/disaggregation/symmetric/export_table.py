@@ -1063,31 +1063,53 @@ class ExportTable:
             req.swa_export_cache_retain_floor = retain_floor
         return retain_floor
 
+    @staticmethod
+    def _swa_live_floor(req: Req) -> int:
+        """Earliest token position that can hold live request-owned SWA slots.
+
+        For local-tree matches, ``cache_protected_len`` already covers the
+        matched prefix. For direct external-linker loads (Mooncake Shared L2),
+        ``cache_protected_len`` stays at the L1 device hit while
+        ``swa_valid_start`` / ``swa_external_evicted_floor`` record where
+        unmapped FULL-only pages end. Never rewind ``swa_evicted_seqlen`` below
+        this floor or ``SWARebuild`` would translate sentinel 0 slots into tree
+        nodes and corrupt SWA pool accounting.
+        """
+        return max(
+            int(req.cache_protected_len or 0),
+            int(getattr(req, "swa_valid_start", 0) or 0),
+            int(getattr(req, "swa_external_evicted_floor", 0) or 0),
+        )
+
     def swa_branch_window(self, req: Req) -> Optional[Tuple[int, int]]:
-        """[page_floor(B - 1 - max(W, P)), B) for a pending SWA branching point B
-        (Req.swa_branching_seqlen, set at match): the SWA window a standard
-        prefill's chunk insert caches at B. An export inserts nothing until its
-        reader is done, so trim_swa keeps this window for the release insert."""
+        """[max(page_floor(B - 1 - max(W, P)), live_floor), B) for a pending SWA
+        branching point B (Req.swa_branching_seqlen, set at match): the SWA
+        window a standard prefill's chunk insert caches at B. An export inserts
+        nothing until its reader is done, so trim_swa keeps this window for the
+        release insert."""
         branch = req.swa_branching_seqlen
-        if (
-            self.swa_tail_window is None
-            or branch is None
-            or branch <= req.cache_protected_len
-        ):
+        live_floor = self._swa_live_floor(req)
+        if self.swa_tail_window is None or branch is None or branch <= live_floor:
             return None
-        start = _window_floor(
-            branch, sliding_window_size=self.swa_tail_window, page_size=self.page_size
+        start = max(
+            _window_floor(
+                branch, sliding_window_size=self.swa_tail_window, page_size=self.page_size
+            ),
+            live_floor,
         )
         return start, branch
 
     def _kept_swa_branch_window(self, req: Req) -> Optional[Tuple[int, int]]:
         """The part of swa_branch_window that trim_swa keeps allocated once its
-        cursor has jumped past the window: [max(start, cache_protected_len), B),
+        cursor has jumped past the window: [max(start, live_floor), B),
         below swa_evicted_seqlen and still live. None before the jump."""
         window = self.swa_branch_window(req)
         if window is None or req.kv.swa_evicted_seqlen < window[1]:
             return None
-        return max(window[0], req.cache_protected_len), window[1]
+        lo = max(window[0], self._swa_live_floor(req))
+        if lo >= window[1]:
+            return None
+        return lo, window[1]
 
     @contextlib.contextmanager
     def swa_branch_window_open(self, req: Req):
@@ -1143,7 +1165,7 @@ class ExportTable:
         drop_swa_branch_window."""
         if self.swa_tail_window is None:
             return
-        held_from = max(req.kv.swa_evicted_seqlen, req.cache_protected_len)
+        held_from = max(req.kv.swa_evicted_seqlen, self._swa_live_floor(req))
         retain_floor = self.swa_retain_floor(req)
         window = self.swa_branch_window(req)
         kept = 0

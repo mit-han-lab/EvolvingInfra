@@ -1885,7 +1885,7 @@ class SchedulerSymmetricMixin:
             else:
                 has_swa_branch_window = (
                     req.swa_branching_seqlen is not None
-                    and req.swa_branching_seqlen > req.cache_protected_len
+                    and req.swa_branching_seqlen > self.export_table._swa_live_floor(req)
                 )
                 if has_swa_branch_window:
                     # A standard prefill's chunk insert caches the SWA window at
