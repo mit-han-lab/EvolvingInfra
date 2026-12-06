@@ -3691,9 +3691,9 @@ impl PrefillWorkBook {
         F: Fn(usize) -> QueueHeld<'a>,
     {
         use crate::global_queue::{
-            allow_starved_room_bypass, pick_from_ranked, policy_key, GlobalQueueWalkOptions,
-            QueueRow, QueueTie, DEFAULT_FIFO_COMPUTE_SHARE, FIFO_TRIGGER_TAU_MULT,
-            STARVED_FIFO_COMPUTE_SHARE,
+            allow_starved_room_bypass, fifo_compute_share, pick_from_ranked, policy_key,
+            GlobalQueueWalkOptions, QueueRow, QueueTie, FIFO_CREDIT_MAX_S, FIFO_CREDIT_MIN_S,
+            MIN_NON_FIFO_CREDIT_S,
         };
         use std::collections::BinaryHeap;
 
@@ -3915,7 +3915,7 @@ impl PrefillWorkBook {
         let model_active = model.is_active();
         let policy = args.walk_options.policy;
         let aging_tau_s = args.walk_options.aging_tau_s;
-        let fifo_trigger_s = (aging_tau_s * FIFO_TRIGGER_TAU_MULT).max(1e-3);
+        let max_wait_s = args.max_wait.as_secs_f64();
 
         // Forecast room mode stays 1-release-per-step so forecast snapshots refresh.
         let effective_max_batch = if args.forecast.is_some() {
@@ -4058,12 +4058,28 @@ impl PrefillWorkBook {
             });
             let oldest_idx = oldest_ranked.first().map(|r| r.0);
             let oldest_wait_s = oldest_ranked.first().map_or(0.0, |r| r.1);
-            if !bypass_room && oldest_wait_s < fifo_trigger_s {
+            let oldest_uncached = oldest_idx.map_or(0, |idx| {
+                let m = &meta[idx];
+                m.input_tokens
+                    .saturating_sub(m.max_expected_hit.min(m.input_tokens))
+            });
+            let fifo_share = if bypass_room {
+                0.0
+            } else {
+                fifo_compute_share(
+                    oldest_wait_s,
+                    remaining_queue_tokens,
+                    oldest_uncached,
+                    aging_tau_s,
+                    max_wait_s,
+                )
+            };
+            if !bypass_room && fifo_share <= 0.0 {
                 *fifo_credit_s = (*fifo_credit_s).min(0.0);
             }
             let want_fifo = !bypass_room
                 && !oldest_ranked.is_empty()
-                && oldest_wait_s >= fifo_trigger_s
+                && fifo_share > 0.0
                 && *fifo_credit_s >= 0.0;
             let mut used_fifo = false;
             let mut pick = if want_fifo {
@@ -4387,27 +4403,40 @@ impl PrefillWorkBook {
                 remaining_queue_tokens =
                     remaining_queue_tokens.saturating_sub(u128::from(released_uncached));
                 if !bypass_room {
-                    let svc = pick.service_s.max(floor_s);
-                    let share = if any_starved || pick.starved {
-                        STARVED_FIFO_COMPUTE_SHARE
-                    } else {
-                        DEFAULT_FIFO_COMPUTE_SHARE
-                    };
+                    let share = fifo_compute_share(
+                        oldest_wait_s,
+                        remaining_queue_tokens,
+                        oldest_uncached,
+                        aging_tau_s,
+                        max_wait_s,
+                    );
                     // Count BOTH explicit FIFO picks AND SPTF picks that
                     // naturally drained the oldest held entry (e.g., onto idle
                     // GPUs when the warm queue is empty) so we never
                     // double-credit FIFO for draining heavy cold prompts!
                     let served_oldest = used_fifo || oldest_idx == Some(pick.index);
                     if served_oldest {
-                        *fifo_credit_s = (*fifo_credit_s - svc).max(-60.0);
-                    } else {
-                        let cap = if oldest_wait_s >= fifo_trigger_s {
-                            20.0
+                        let svc = pick.service_s.max(floor_s);
+                        *fifo_credit_s = (*fifo_credit_s - svc).max(FIFO_CREDIT_MIN_S);
+                    } else if share > 0.0 {
+                        // During active cold-wave draining (`share >= 0.50`), apply
+                        // realistic wall-clock GPU floor (`30 ms`) so warm hits
+                        // with small predicted `service_s` never under-credit real
+                        // GPU time; in gentle tail mode (`<= 0.35`), use exact
+                        // predicted `service_s` so normal CC stays razor-sharp.
+                        let credit_svc = if share >= 0.50 {
+                            pick.service_s.max(MIN_NON_FIFO_CREDIT_S)
                         } else {
-                            0.0
+                            pick.service_s.max(floor_s)
                         };
-                        *fifo_credit_s =
-                            (*fifo_credit_s + svc * (share / (1.0 - share))).min(cap);
+                        *fifo_credit_s = (*fifo_credit_s
+                            + credit_svc * (share / (1.0 - share)))
+                        .min(FIFO_CREDIT_MAX_S);
+                    } else {
+                        // Outside FIFO ramp: repay any residual negative debt
+                        // back up to 0.0 cleanly without hoarding burst credit.
+                        let credit_svc = pick.service_s.max(floor_s);
+                        *fifo_credit_s = (*fifo_credit_s + credit_svc * 0.25).min(0.0);
                     }
                 }
             }

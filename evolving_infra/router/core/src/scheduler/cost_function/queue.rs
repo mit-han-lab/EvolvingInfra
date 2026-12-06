@@ -659,7 +659,7 @@ impl CostFunction {
         // ordering stays strictly `queue.state -> book.state` elsewhere.
         let book_refusal = self.book.rid_refusal(input.rid.as_deref());
         if let Some((h1, h2, chunk, chunk_source, owner)) = bound_info {
-            {
+            let bound_credit_info = {
                 let mut st = queue.state.lock();
                 st.counters.arrivals += 1;
                 let refusal = book_refusal.or_else(|| {
@@ -676,7 +676,8 @@ impl CostFunction {
                     return Err(SymmetricPdError::CostFunction(error.to_string()));
                 }
                 st.counters.bound += 1;
-            }
+                (!st.entries.is_empty()).then_some((st.oldest_arrived, st.held_uncached_tokens))
+            };
             let note = json!({
                 "rule": "auto",
                 "class": "bound",
@@ -691,6 +692,46 @@ impl CostFunction {
             // its gate under `--prefill-wait forecast`).
             let (selected, reservation, decision) =
                 self.reserve_candidates(input, tokens, candidates, Some(note))?;
+            // Credit FIFO lane for direct fast-path admissions whenever held
+            // requests are waiting so warm bound hits cannot starve FIFO!
+            if let Some((Some(oldest_arrived), held_uncached)) = bound_credit_info {
+                let bypass_room = queue.cfg.policy == crate::global_queue::GlobalQueuePolicy::Hrrn
+                    && queue.cfg.max_inflight_tokens.is_none()
+                    && queue.cfg.max_inflight_prefill_ms.is_none();
+                if !bypass_room {
+                    let oldest_wait_s = Instant::now()
+                        .saturating_duration_since(oldest_arrived)
+                        .as_secs_f64();
+                    let share = crate::global_queue::fifo_compute_share(
+                        oldest_wait_s,
+                        held_uncached,
+                        0,
+                        queue.cfg.aging_tau_ms as f64 / 1000.0,
+                        queue.max_wait.as_secs_f64(),
+                    );
+                    if share > 0.0 {
+                        let cached = selected.expected_hit.min(tokens);
+                        let uncached = tokens - cached;
+                        let rate = self.cfg.cost_params.prefill_rate_tokens_per_s;
+                        let raw_svc = self
+                            .cfg
+                            .cost_params
+                            .prefill_time_model
+                            .prefill_time_s(uncached, cached, rate);
+                        let svc = if share >= 0.50 {
+                            raw_svc.max(crate::global_queue::MIN_NON_FIFO_CREDIT_S)
+                        } else {
+                            raw_svc.max(1.0 / rate)
+                        };
+                        let mut st = queue.state.lock();
+                        if !st.entries.is_empty() {
+                            st.fifo_credit_s = (st.fifo_credit_s
+                                + svc * (share / (1.0 - share)))
+                            .min(crate::global_queue::FIFO_CREDIT_MAX_S);
+                        }
+                    }
+                }
+            }
             self.log_decision(ix, answer.as_ref(), input, &selected, &decision);
             super::log_pull_source(&self.cfg, input, &selected, &decision, pool);
             return Ok((selected, reservation, decision, false));
@@ -754,9 +795,24 @@ impl CostFunction {
         // Signal the dedicated OS dispatcher thread — never block Tokio workers!
         self.ensure_queue_dispatcher();
         queue.wake(ARRIVAL);
-        // The guard releases every request after the max wait; this bound
-        // only trips when even that is impossible (no pool).
-        let budget = queue.max_wait * 2 + Duration::from_secs(10);
+        // Hard safety drop timeout: in legacy HRRN (without hold_all / explicit
+        // quotas / SPTF), `max_wait` bypasses `room()` so `max_wait * 2 + 10s`
+        // only trips when no pool exists. Under Router v2, starvation never
+        // bypasses `room()` — raise the hard safety cap to 3600s (or explicit
+        // `--global-queue-drop-budget-s`) so actively-draining cold waves never
+        // fail live requests with HTTP 503 `dropped_wait_budget` at 610s!
+        let legacy_budget = queue.max_wait * 2 + Duration::from_secs(10);
+        let budget = match queue.cfg.drop_budget_s {
+            Some(secs) => Duration::from_secs(secs.max(1)),
+            None if queue.cfg.hold_all
+                || queue.cfg.max_inflight_tokens.is_some()
+                || queue.cfg.max_inflight_prefill_ms.is_some()
+                || queue.cfg.policy != crate::global_queue::GlobalQueuePolicy::Hrrn =>
+            {
+                legacy_budget.max(Duration::from_secs(3_600))
+            }
+            None => legacy_budget,
+        };
         let result = tokio::time::timeout(budget, rx).await;
         guard.armed = false;
         match result {

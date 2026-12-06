@@ -89,22 +89,110 @@ impl GlobalQueuePolicy {
 pub const MAX_SPTF_AGE_BOOST: f64 = 64.0;
 
 /// Guaranteed compute-time share reserved for oldest-first (FIFO) releases once
-/// `oldest_wait >= aging_tau_s * FIFO_TRIGGER_TAU_MULT` so heavy cold prompts
-/// drain continuously with zero 300s pileup while leaving 80% of P-GPU compute
-/// for fast `q+c` SPTF.
-pub const DEFAULT_FIFO_COMPUTE_SHARE: f64 = 0.20;
+/// `oldest_wait >= aging_tau_s * FIFO_TRIGGER_TAU_MULT` (moderate wait tier
+/// `18s..60s`) so occasional heavy cold prompts drain continuously while
+/// leaving 75% of P-GPU compute for fast `q+c` SPTF.
+pub const DEFAULT_FIFO_COMPUTE_SHARE: f64 = 0.25;
 
-/// Boosted FIFO compute-time share when any held entry has reached `max_wait`:
-/// drains starved entries smoothly through `room()` slots without ever
-/// bypassing quota or starving warm SPTF traffic (75% SPTF / 25% FIFO).
-pub const STARVED_FIFO_COMPUTE_SHARE: f64 = 0.25;
+/// Boosted wait-driven FIFO compute-time share when any held entry approaches
+/// `max_wait` (`>= 270s` or `>= 0.90 * max_wait_s`) under low/warm backlog
+/// (`< 40M` tokens): strictly capped at `35%` (leaving `>= 65%` for SPTF) so
+/// stale warm prompts after a cold wave flush rapidly without trapping
+/// closed-loop CC in a FIFO hysteresis spiral.
+pub const STARVED_FIFO_COMPUTE_SHARE: f64 = 0.35;
 
-/// Multiple of `aging_tau_s` after which the compute-time FIFO fair-share lane
-/// engages (`9.0 * 2.0s = 18.0s` at default `tau`). Below this wait threshold,
-/// 100% of slots run pure linear-aged SPTF with zero interference on normal CC
-/// workloads (where `p99 <= ~11s`), while guaranteeing extreme `300x` cold
-/// prompts drain smoothly starting at `18s` — well before the `300s` horizon.
+/// Multiple of `aging_tau_s` after which the wait-based compute-time FIFO
+/// fair-share lane engages (`9.0 * 2.0s = 18.0s` at default `tau`). Below this
+/// wait threshold (and below [`COLD_WAVE_UNCACHED_TOKENS`]), 100% of slots run
+/// pure linear-aged SPTF with zero interference on steady-state CC workloads
+/// (where `p99 <= ~11s`).
 pub const FIFO_TRIGGER_TAU_MULT: f64 = 9.0;
+
+/// Minimum wait (seconds) before a massive queued uncached-token cold wave
+/// triggers backlog-driven FIFO draining (keeps instant fresh arrivals snappy).
+pub const COLD_WAVE_MIN_WAIT_S: f64 = 2.0;
+
+/// Individual uncached-token size threshold (`128K` tokens) identifying a cold
+/// prompt in the tail of a cold wave: once `oldest_wait >= 200s` AND the oldest
+/// queued entry itself has `>= 128K` uncached tokens, keep `90%` FIFO active
+/// until the very last cold prompt finishes — then immediately drop back to
+/// `<= 35%` as soon as the queue head becomes a normal warm CC prompt!
+pub const COLD_WAVE_OLDEST_UNCACHED_TOKENS: u64 = 128_000;
+
+/// Queued uncached-token threshold triggering high-share (`95%`) cold-wave
+/// draining (`250M` tokens; steady-state CC stays `< 60M` -> `0%` overhead).
+pub const COLD_WAVE_UNCACHED_TOKENS: u128 = 250_000_000;
+
+/// Medium cold-wave threshold (`100M` tokens) once `oldest_wait >= 120s`:
+/// keeps draining a cold wave smoothly at `92%` through the `250M -> 100M`
+/// transition without ever tripping on steady-state CC (`< 65M`) or brief bursts.
+pub const MEDIUM_COLD_WAVE_UNCACHED_TOKENS: u128 = 100_000_000;
+
+/// Minimum wall-clock GPU occupancy floor (seconds) credited per non-FIFO
+/// dispatch (`40 ms`) during active cold-wave draining (`share >= 0.50`):
+/// accounts for real L2 H2D restore + dispatch/chunk overhead on warm hits so
+/// small predicted `service_s` (~15-24ms) never under-credits real GPU time.
+pub const MIN_NON_FIFO_CREDIT_S: f64 = 0.040;
+
+/// Bounds (seconds) on the compute-time deficit accumulator `fifo_credit_s`:
+/// a tight `-15s` floor (~1-2 heavy prompts) prevents idle GPUs at `t=0` from
+/// accumulating stale debt that delays cold-wave draining.
+pub const FIFO_CREDIT_MIN_S: f64 = -15.0;
+pub const FIFO_CREDIT_MAX_S: f64 = 15.0;
+
+/// Progressive compute-time FIFO fair-share fraction (`0.0..=0.95`) for
+/// Router v2 SPTF / explicit-quota policies (ALWAYS paired with
+/// `allow_starved_room_bypass == false`, i.e., NEVER bypasses `room()`):
+///
+/// * **Steady-state CC** (`oldest_wait_s < 9 * aging_tau_s` AND
+///   `held_uncached_tokens < 250M`): `0.0` (`100%` pure linear-aged SPTF).
+/// * **Cold-wave ramp** (once `oldest_wait_s >= 2.0s`):
+///   - `held_uncached >= 250M`: `0.95`
+///   - `held_uncached >= 100M` and `oldest_wait >= 120s`: `0.92`
+///   - `oldest_uncached >= 128K` and `oldest_wait >= 200s`: `0.90` (finishes
+///     the very last cold prompts, then releases immediately once the queue
+///     head is a normal warm CC request!)
+/// * **Wait-driven tail protection** (when NO cold wave remains): strictly
+///   capped `<= 0.35` (`0.20` at `18..60s`, `0.25` at `60..270s`, `0.35` at
+///   `>= 270s`) so stale warm prompts waiting after a cold wave flush rapidly
+///   under `>= 65%` SPTF without ever trapping closed-loop CC in FIFO!
+pub fn fifo_compute_share(
+    oldest_wait_s: f64,
+    held_uncached_tokens: u128,
+    oldest_uncached_tokens: u64,
+    aging_tau_s: f64,
+    max_wait_s: f64,
+) -> f64 {
+    let trigger_s = (aging_tau_s * FIFO_TRIGGER_TAU_MULT).max(1e-3);
+    let emergency_s = (max_wait_s * 0.90).min(270.0).max(trigger_s + 1.0);
+    let backlog_share = if oldest_wait_s >= COLD_WAVE_MIN_WAIT_S {
+        if held_uncached_tokens >= COLD_WAVE_UNCACHED_TOKENS {
+            0.95
+        } else if held_uncached_tokens >= MEDIUM_COLD_WAVE_UNCACHED_TOKENS
+            && oldest_wait_s >= 120.0
+        {
+            0.92
+        } else if oldest_uncached_tokens >= COLD_WAVE_OLDEST_UNCACHED_TOKENS
+            && oldest_wait_s >= 200.0
+        {
+            0.90
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    let wait_share = if oldest_wait_s >= emergency_s {
+        STARVED_FIFO_COMPUTE_SHARE
+    } else if oldest_wait_s >= 60.0 {
+        DEFAULT_FIFO_COMPUTE_SHARE
+    } else if oldest_wait_s >= trigger_s {
+        0.20
+    } else {
+        0.0
+    };
+    wait_share.max(backlog_share)
+}
 
 /// Walk policy & work-stealing options passed to [`walk_with_options`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1664,6 +1752,48 @@ mod tests {
             w.pick.unwrap().index,
             1,
             "equal-q request with shorter cached prefix must run first under prefill_time_s(q, c)"
+        );
+    }
+
+    #[test]
+    fn fifo_compute_share_zero_in_steady_state_and_ramps_for_cold_waves() {
+        // Steady-state CC (`oldest_wait < 18s`, `held_uncached < 250M`): strictly 0.0!
+        assert_eq!(fifo_compute_share(0.0, 0, 0, 2.0, 300.0), 0.0);
+        assert_eq!(fifo_compute_share(11.0, 55_000_000, 4_000, 2.0, 300.0), 0.0);
+        assert_eq!(
+            fifo_compute_share(17.9, 249_999_999, 200_000, 2.0, 300.0),
+            0.0
+        );
+        // Wait-driven tail protection for normal warm CC (`< 100M`, oldest < 128K):
+        // strictly <= 0.35 so stale warm prompts flush rapidly under >=65% SPTF!
+        assert_eq!(fifo_compute_share(18.0, 10_000_000, 4_000, 2.0, 300.0), 0.20);
+        assert_eq!(fifo_compute_share(60.0, 50_000_000, 8_000, 2.0, 300.0), 0.25);
+        assert_eq!(
+            fifo_compute_share(270.0, 60_000_000, 4_000, 2.0, 300.0),
+            0.35
+        );
+        // Massive cold wave (`>= 250M` uncached) ramps immediately at t>=2s to 95%,
+        // `>= 100M` at >=120s drains at 92%, and cold tail (`oldest >= 128K` at >=200s)
+        // finishes at 90% before snapping back to warm SPTF!
+        assert_eq!(
+            fifo_compute_share(1.5, 1_420_000_000, 200_000, 2.0, 300.0),
+            0.0
+        );
+        assert_eq!(
+            fifo_compute_share(2.5, 300_000_000, 200_000, 2.0, 300.0),
+            0.95
+        );
+        assert_eq!(
+            fifo_compute_share(2.5, 1_420_000_000, 200_000, 2.0, 300.0),
+            0.95
+        );
+        assert_eq!(
+            fifo_compute_share(130.0, 120_000_000, 200_000, 2.0, 300.0),
+            0.92
+        );
+        assert_eq!(
+            fifo_compute_share(210.0, 20_000_000, 200_000, 2.0, 300.0),
+            0.90
         );
     }
 }

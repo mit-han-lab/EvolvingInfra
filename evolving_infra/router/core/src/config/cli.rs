@@ -561,6 +561,12 @@ pub struct Cli {
     /// starvation release. Default 300000.
     #[arg(long)]
     pub global_queue_max_wait_ms: Option<u64>,
+    /// Global queue: hard drop timeout in seconds before failing a queued
+    /// request with 503 (`dropped_wait_budget`). Default 3600 when Router v2
+    /// queue modes (`--global-queue-hold-all`, explicit quotas, or SPTF) are
+    /// active, else `max_wait * 2 + 10s`.
+    #[arg(long)]
+    pub global_queue_drop_budget_s: Option<u64>,
     /// `--symmetric-pd-p-select cost-function` only: each cost-function reserve event of
     /// a request with a session identity gets a `session_move` record (the
     /// session, the P of its last decision, the chosen P, the largest local
@@ -1658,6 +1664,7 @@ impl Cli {
                             .global_queue_aging_tau_ms
                             .unwrap_or(gq_defaults.aging_tau_ms),
                         work_stealing: self.global_queue_work_stealing,
+                        drop_budget_s: self.global_queue_drop_budget_s,
                     }
                 }),
                 trace_session_moves: self.symmetric_pd_trace_session_moves,
@@ -1963,6 +1970,7 @@ impl Cli {
             || self.global_queue_aging_tau_ms.is_some()
             || self.global_queue_work_stealing
             || self.global_queue_max_wait_ms.is_some()
+            || self.global_queue_drop_budget_s.is_some()
             || self.symmetric_pd_trace_session_moves
             || self.symmetric_pd_pull_from_any_holder;
         if tuned && !selected {
@@ -2065,6 +2073,10 @@ impl Cli {
                 (
                     self.global_queue_max_wait_ms.is_some(),
                     "--global-queue-max-wait-ms",
+                ),
+                (
+                    self.global_queue_drop_budget_s.is_some(),
+                    "--global-queue-drop-budget-s",
                 ),
                 (
                     self.symmetric_pd_trace_session_moves,
@@ -2334,6 +2346,10 @@ impl Cli {
                 self.global_queue_max_wait_ms.is_some(),
                 "--global-queue-max-wait-ms",
             ),
+            (
+                self.global_queue_drop_budget_s.is_some(),
+                "--global-queue-drop-budget-s",
+            ),
         ] {
             if set && self.global_queue != Some(true) {
                 return Err(anyhow!("{flag} requires --global-queue"));
@@ -2355,6 +2371,10 @@ impl Cli {
             (
                 self.global_queue_max_wait_ms,
                 "--global-queue-max-wait-ms",
+            ),
+            (
+                self.global_queue_drop_budget_s,
+                "--global-queue-drop-budget-s",
             ),
         ] {
             if val == Some(0) {

@@ -784,6 +784,12 @@ pub struct GlobalQueueConfig {
     /// ranks to steal the highest-priority held request when its preferred rank
     /// is at quota.
     pub work_stealing: bool,
+    /// `--global-queue-drop-budget-s`: optional hard safety drop timeout (s)
+    /// for requests waiting in the global queue. When `None`, defaults to
+    /// `max(max_wait * 2 + 10s, 3600s)` when Router v2 queue features
+    /// (`hold_all`, explicit quotas, or SPTF policies) are enabled, and
+    /// `max_wait * 2 + 10s` for legacy HRRN.
+    pub drop_budget_s: Option<u64>,
 }
 
 impl Default for GlobalQueueConfig {
@@ -797,6 +803,7 @@ impl Default for GlobalQueueConfig {
             max_inflight_prefill_ms: None,
             aging_tau_ms: crate::global_queue::DEFAULT_AGING_TAU_MS,
             work_stealing: false,
+            drop_budget_s: None,
         }
     }
 }
