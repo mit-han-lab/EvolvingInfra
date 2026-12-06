@@ -1883,9 +1883,12 @@ class SchedulerSymmetricMixin:
                 self.export_table.drop_swa_branch_window(req)
                 release_kv_cache(req, self.tree_cache, checkpoint=False)
             else:
+                swa_live_floor = getattr(
+                    self.export_table, "_swa_live_floor", ExportTable._swa_live_floor
+                )
                 has_swa_branch_window = (
                     req.swa_branching_seqlen is not None
-                    and req.swa_branching_seqlen > self.export_table._swa_live_floor(req)
+                    and req.swa_branching_seqlen > swa_live_floor(req)
                 )
                 if has_swa_branch_window:
                     # A standard prefill's chunk insert caches the SWA window at

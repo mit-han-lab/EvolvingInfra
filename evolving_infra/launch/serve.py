@@ -373,7 +373,15 @@ class Stack:
             if nics and bool(mc.get("per_nic_segments", True)):
                 nic_items = sorted(nics.items())
             else:
-                nic_items = [(0, ",".join(nics.values()) if nics else "")]
+                unique_devs = list(
+                    dict.fromkeys(
+                        d.strip()
+                        for v in (nics or {}).values()
+                        for d in v.split(",")
+                        if d.strip()
+                    )
+                )
+                nic_items = [(0, ",".join(unique_devs))]
             per_seg_gb = seg_gb / max(1, len(nic_items))
             for g_idx, dev in nic_items:
                 argv = [
