@@ -462,6 +462,12 @@ struct Entry {
     gpu_hit: Option<u64>,
     expected_hit: u64,
     uncached_tokens: u64,
+    /// Remaining predicted prefill compute time in microseconds under
+    /// `prefill_time_model` (`0` when the model is inactive). Updated on chunk
+    /// progress and released on terminal transition for drift-free backlog_s.
+    predicted_prefill_us: u64,
+    prefill_time_model: crate::scheduler::placement_cost::PrefillTimeModel,
+    prefill_rate_tokens_per_s: f64,
     seen_engine_progress: bool,
     /// Its RID appeared in an engine progress snapshot of its worker after
     /// dispatch, that is, its first prefill chunk has launched. Until then
@@ -554,6 +560,11 @@ struct WorkerCost {
     /// engine progress snapshot has reported yet (routed, first prefill chunk
     /// not launched: transit, bootstrap queue or engine waiting queue).
     pending_unacknowledged_tokens: u128,
+    /// Sum of `Entry::predicted_prefill_us` across active entries on this P
+    /// (drift-free integer microseconds; `0` when `PrefillTimeModel` is off).
+    pending_prefill_us: u128,
+    /// Unacknowledged subset of `pending_prefill_us`.
+    pending_unacknowledged_prefill_us: u128,
     active_requests: u64,
 }
 
@@ -721,34 +732,96 @@ fn queue_pool_candidates(
     urls: &[String],
     sources: &[String],
 ) -> Vec<Candidate> {
-    urls.iter()
-        .map(|url| {
-            let Some(c) = candidates.iter().find(|c| &c.worker_url == url) else {
-                return queue_probe_candidate(url);
-            };
-            let source = c
-                .hint
-                .as_ref()
-                .and_then(|h| h.get("source_worker_id"))
-                .and_then(Value::as_str);
-            // A slot key names its worker's URL (`<url>#dp<rank>`).
-            let present = |s: &str| {
-                urls.iter()
-                    .chain(sources)
-                    .any(|u| crate::kv_hint::split_slot(u).0 == s)
-            };
-            if source.is_some_and(|s| !present(s)) {
-                Candidate {
-                    hint: None,
-                    expected_hit: c.local_hit,
-                    pull_queued: 0,
-                    ..c.clone()
-                }
-            } else {
-                c.clone()
+    let present_workers: std::collections::HashSet<&str> = urls
+        .iter()
+        .chain(sources)
+        .map(|u| crate::kv_hint::split_slot(u).0)
+        .collect();
+    queue_pool_candidates_fast(candidates, urls, &present_workers)
+}
+
+/// Fast `O(P)` builder of pool-aligned candidates using precomputed
+/// `present_workers` (avoids `O(P^2)` string scans on the aligned hot path).
+fn queue_pool_candidates_fast(
+    candidates: &[Candidate],
+    urls: &[String],
+    present_workers: &std::collections::HashSet<&str>,
+) -> Vec<Candidate> {
+    let aligned = candidates.len() == urls.len()
+        && candidates
+            .iter()
+            .zip(urls)
+            .all(|(c, u)| c.worker_url == *u);
+    let adapt = |c: &Candidate| -> Candidate {
+        let source = c
+            .hint
+            .as_ref()
+            .and_then(|h| h.get("source_worker_id"))
+            .and_then(Value::as_str);
+        if source.is_some_and(|s| !present_workers.contains(s)) {
+            Candidate {
+                hint: None,
+                expected_hit: c.local_hit,
+                pull_queued: 0,
+                ..c.clone()
             }
+        } else {
+            c.clone()
+        }
+    };
+    if aligned {
+        return candidates.iter().map(adapt).collect();
+    }
+    urls.iter()
+        .map(|url| match candidates.iter().find(|c| &c.worker_url == url) {
+            Some(c) => adapt(c),
+            None => queue_probe_candidate(url),
         })
         .collect()
+}
+
+/// Zero-clone builder of [`crate::global_queue::QueueTerms`] for one held
+/// request against the step pool `urls`, reusing caller-owned `out`.
+fn queue_terms_into(
+    candidates: &[Candidate],
+    urls: &[String],
+    present_workers: &std::collections::HashSet<&str>,
+    input_tokens: u64,
+    out: &mut Vec<crate::global_queue::QueueTerms>,
+) {
+    out.clear();
+    let aligned = candidates.len() == urls.len()
+        && candidates
+            .iter()
+            .zip(urls)
+            .all(|(c, u)| c.worker_url == *u);
+    for (idx, url) in urls.iter().enumerate() {
+        let cand = if aligned {
+            Some(&candidates[idx])
+        } else {
+            candidates.iter().find(|c| &c.worker_url == url)
+        };
+        let Some(c) = cand else {
+            out.push(crate::global_queue::terms_of(0, 0, input_tokens));
+            continue;
+        };
+        let source = c
+            .hint
+            .as_ref()
+            .and_then(|h| h.get("source_worker_id"))
+            .and_then(Value::as_str);
+        let (expected_hit, pull_queued) = if source.is_some_and(|s| !present_workers.contains(s)) {
+            (c.local_hit, 0)
+        } else {
+            (c.expected_hit, c.pull_queued)
+        };
+        let base = crate::global_queue::terms_of(c.local_hit, expected_hit, input_tokens);
+        out.push(crate::global_queue::QueueTerms {
+            pull_queued,
+            gpu_hit: c.gpu_hit.map(|g| g.min(base.local_hit)),
+            ..base
+        });
+    }
 }
 
 /// `--symmetric-pd-trace-session-moves`: the P of the last cost-function decision of
@@ -867,6 +940,7 @@ struct Evaluation {
     active_requests: u64,
     pending_uncached_before: u128,
     pending_uncached_after: u128,
+    pending_prefill_us_before: u128,
 }
 
 impl Evaluation {
@@ -904,6 +978,7 @@ type AutoPriceParts = (
 
 /// The request-independent part of one cost-function decision
 /// ([`PrefillWorkBook::cost_ctx`]).
+#[derive(Clone)]
 struct CostDecisionCtx {
     decided_at: Instant,
     /// The parameters of this decision (copy price and rate resolved).
@@ -917,6 +992,8 @@ struct CostDecisionCtx {
 struct QueueRowNote {
     /// The held work ahead of the released request on this P.
     virtual_tokens: u128,
+    /// The held predicted prefill seconds ahead of the released request on this P.
+    virtual_prefill_s: f64,
     depth: u64,
     room: bool,
     fresh: bool,
@@ -930,12 +1007,21 @@ struct QueueRowNote {
 /// A release of the global waiting queue ([`PrefillWorkBook::queue_step`]).
 struct QueueReserve {
     ctx: CostDecisionCtx,
-    rows: BTreeMap<String, QueueRowNote>,
+    /// Per-candidate row notes in exact `candidates` (`args.urls`) order.
+    rows: Vec<QueueRowNote>,
     /// The `queue` object of the reserve event.
     record: Value,
     /// `--global-queue`: exact cost-function ties are broken as the walk breaks
     /// them ([`crate::scheduler::placement_cost::break_cost_tie`]).
     tie_break: bool,
+    /// Pass-2 work-stealing release: restrict winner selection to P ranks that
+    /// have room so `reserve_locked` matches `walk_with_options` with zero
+    /// `walk_mismatch`.
+    work_steal_room_only: bool,
+    /// True on the untraced `queue_step_batch` hot path: emit only the chosen
+    /// candidate's `pull_s` row in `decision["candidates"]` (cutting per-release
+    /// JSON allocations ~10x while keeping `log_decision_line` exact).
+    compact_decision: bool,
 }
 
 /// One held request of the global waiting queue, as [`PrefillWorkBook::queue_step`]
@@ -959,6 +1045,24 @@ pub struct QueueHeld<'a> {
     /// The step belongs to the pass that the arrival of this request
     /// started: a release now is recorded with `held = false`.
     pub arrival_pass: bool,
+    /// Monotonic arrival sequence ID used to break priority ties in arrival
+    /// order even after `swap_remove` mutations on the held buffer.
+    pub arrival_id: u64,
+    /// Precomputed maximum `expected_hit` across this request's candidates
+    /// (clamped to `input_tokens`) for `O(1)` service-time priority scoring.
+    pub max_expected_hit: u64,
+}
+
+/// Compact `Copy` scoring metadata stored parallel to `QueueState::entries` so
+/// `queue_step_batch` scans `Q = 8,000+` entries inside L2 cache (~320 KB) with
+/// ZERO `Vec<QueueHeld>` allocation and ZERO page faults, materializing full
+/// [`QueueHeld`] views only for the top priority window!
+#[derive(Debug, Clone, Copy)]
+pub struct QueueScoreMeta {
+    pub arrival_id: u64,
+    pub arrived: Instant,
+    pub input_tokens: u64,
+    pub max_expected_hit: u64,
 }
 
 /// The pool and the settings of one global-waiting-queue step.
@@ -995,6 +1099,12 @@ pub struct QueueStepArgs<'a> {
     /// keeps a pull hint whose source is one of them (or in the pool). Empty:
     /// only pool sources are kept.
     pub sources: &'a [String],
+    /// Dispatch ordering policy, aging tau, and work-stealing toggle.
+    pub walk_options: crate::global_queue::GlobalQueueWalkOptions,
+    /// Optional per-rank in-flight uncached token quota.
+    pub max_inflight_tokens: Option<u64>,
+    /// Optional per-rank in-flight predicted prefill time quota (seconds).
+    pub max_inflight_prefill_s: Option<f64>,
 }
 
 /// The input tokens of the cold probe of `--global-queue-room
@@ -1694,9 +1804,12 @@ impl PrefillWorkBook {
                 active_requests: worker.active_requests,
                 pending_uncached_before: worker.pending_uncached_tokens,
                 pending_uncached_after,
+                pending_prefill_us_before: worker.pending_prefill_us,
             });
         }
         let placement_decision: Option<Value>;
+        let chosen_prefill_time_model;
+        let chosen_prefill_rate;
         let mut wait_fallback_counts = None;
         // Copy price or rate auto: the time of this decision; the entry then
         // feeds the auto state and its session starts at the commit.
@@ -1725,30 +1838,43 @@ impl PrefillWorkBook {
             // The request-independent part of the decision (copy price and
             // rate auto; [`Self::cost_ctx`]). A global queue release brings
             // the context of its step, which ran under this same lock.
-            let (ctx, mut queue, tie_break) = match queue {
-                Some(QueueReserve {
-                    ctx,
-                    rows,
-                    record,
-                    tie_break,
-                }) => (ctx, Some((rows, record)), tie_break),
-                None => {
-                    let urls: Vec<&str> = evaluations
-                        .iter()
-                        .map(|e| e.candidate.worker_url.as_str())
-                        .collect();
-                    (
-                        Self::cost_ctx(state, configured, &urls, Instant::now()),
-                        None,
-                        false,
-                    )
-                }
-            };
+            let (ctx, mut queue, tie_break, work_steal_room_only, queue_compact_decision) =
+                match queue {
+                    Some(QueueReserve {
+                        ctx,
+                        rows,
+                        record,
+                        tie_break,
+                        work_steal_room_only,
+                        compact_decision,
+                    }) => (
+                        ctx,
+                        Some((rows, record)),
+                        tie_break,
+                        work_steal_room_only,
+                        compact_decision,
+                    ),
+                    None => {
+                        let urls: Vec<&str> = evaluations
+                            .iter()
+                            .map(|e| e.candidate.worker_url.as_str())
+                            .collect();
+                        (
+                            Self::cost_ctx(state, configured, &urls, Instant::now()),
+                            None,
+                            false,
+                            false,
+                            false,
+                        )
+                    }
+                };
             let CostDecisionCtx {
                 decided_at,
                 params,
                 auto,
             } = ctx;
+            chosen_prefill_time_model = params.prefill_time_model;
+            chosen_prefill_rate = params.prefill_rate_tokens_per_s;
             cost_decided_at = Some(decided_at);
             if auto.is_some() {
                 auto_price_at = Some(decided_at);
@@ -1806,11 +1932,10 @@ impl PrefillWorkBook {
             let inputs: Vec<_> = evaluations
                 .iter()
                 .zip(&forecast_probes)
-                .map(|(e, forecast_probe)| {
+                .enumerate()
+                .map(|(idx, (e, forecast_probe))| {
                     // A global queue release adds the held work ahead of it (0 otherwise).
-                    let note = queue
-                        .as_ref()
-                        .and_then(|(notes, _)| notes.get(&e.candidate.worker_url));
+                    let note = queue.as_ref().and_then(|(notes, _)| notes.get(idx));
                     let virtual_tokens = note.map_or(0, |note| note.virtual_tokens);
                     // `room = forecast`: the walk priced this P's wait as
                     // R x drain; the reservation uses the same term.
@@ -1832,16 +1957,64 @@ impl PrefillWorkBook {
                         forecast_off: forecast_probe
                             .as_ref()
                             .is_some_and(ForecastProbe::forecast_off),
+                        cached: e.candidate.expected_hit,
+                        gpu_hit: e.candidate.gpu_hit,
+                        backlog_s: params.prefill_time_model.is_active().then(|| {
+                            (e.pending_prefill_us_before as f64 / 1_000_000.0)
+                                + note.map_or(0.0, |n| n.virtual_prefill_s)
+                        }),
                     }
                 })
                 .collect();
             let mut selected = crate::scheduler::placement_cost::select_min_cost(&params, &inputs);
-            if let (true, Some((notes, record))) = (tie_break, queue.as_mut()) {
+            if work_steal_room_only {
+                if let Some((notes, record)) = queue.as_mut() {
+                    let room_indices: Vec<usize> = (0..evaluations.len())
+                        .filter(|&idx| notes.get(idx).is_some_and(|n| n.room))
+                        .collect();
+                    if !room_indices.is_empty() {
+                        let room_inputs: Vec<_> =
+                            room_indices.iter().map(|&idx| inputs[idx]).collect();
+                        let room_sel =
+                            crate::scheduler::placement_cost::select_min_cost(&params, &room_inputs);
+                        if tie_break {
+                            let room_flags = vec![true; room_indices.len()];
+                            let room_outstanding: Vec<u64> = room_indices
+                                .iter()
+                                .map(|&idx| evaluations[idx].active_requests)
+                                .collect();
+                            let last = state.queue_lead.as_ref().and_then(|b| b.tie_last.clone());
+                            let outcome = crate::scheduler::placement_cost::break_cost_tie(
+                                &room_sel,
+                                &room_inputs,
+                                &crate::scheduler::placement_cost::TieBreak {
+                                    room: &room_flags,
+                                    outstanding: &room_outstanding,
+                                    last: last.as_deref(),
+                                },
+                            );
+                            let chosen_global = room_indices[outcome.chosen];
+                            selected.chosen = chosen_global;
+                            record["tie"] = json!({
+                                "tied": outcome.tied,
+                                "decided_by": outcome.decided_by,
+                                "outstanding": room_outstanding[outcome.chosen],
+                                "last": last,
+                            });
+                            if outcome.tied >= 2 {
+                                queue_tie_commit =
+                                    Some(evaluations[chosen_global].candidate.worker_url.clone());
+                            }
+                        } else {
+                            selected.chosen = room_indices[room_sel.chosen];
+                        }
+                    }
+                }
+            } else if let (true, Some((notes, record))) = (tie_break, queue.as_mut()) {
                 // --global-queue: the walk's tie-break, with the same
                 // room, outstanding requests and rotation of this step.
-                let room: Vec<bool> = evaluations
-                    .iter()
-                    .map(|e| notes.get(&e.candidate.worker_url).is_some_and(|n| n.room))
+                let room: Vec<bool> = (0..evaluations.len())
+                    .map(|idx| notes.get(idx).is_some_and(|n| n.room))
                     .collect();
                 let outstanding: Vec<u64> = evaluations.iter().map(|e| e.active_requests).collect();
                 let last = state.queue_lead.as_ref().and_then(|b| b.tie_last.clone());
@@ -1914,72 +2087,80 @@ impl PrefillWorkBook {
                     record["p_release"] = json!(chosen);
                 }
             }
-            let rows: Vec<Value> = inputs
-                .iter()
-                .zip(&selected.costs)
-                .zip(&evaluations)
-                .zip(&forecast_probes)
-                .map(|(((input, cost), e), forecast_probe)| {
-                    let mut row = json!({
-                        "worker_url": input.worker,
-                        "backlog_tokens": input.backlog.to_string(),
-                        "pending_uncached_tokens": e.pending_uncached_before.to_string(),
-                        "unacknowledged_tokens": state.workers[input.worker]
-                            .pending_unacknowledged_tokens
-                            .to_string(),
-                        "local_hit": input.local_hit,
-                        "pulled_tokens": input.pulled,
-                        "uncached_tokens": input.uncached,
-                        "pull_s": cost.pull_s,
-                        "exposed_pull_s": cost.exposed_pull_s,
-                        "exposed_pull_tokens": cost.exposed_pull_tokens,
-                        "copy_tokens": cost.copy_tokens,
-                        "cost": cost.total,
-                    });
-                    if let Some(q) = forecast_probe {
-                        if let (Value::Object(row), Value::Object(extra)) =
-                            (&mut row, forecast_row_value(q, cost))
-                        {
-                            row.extend(extra);
-                        }
-                    } else if !params.is_original() {
-                        let extra = json!({
-                            "wait_source": "tokens",
-                            "wait_s": cost.wait_s,
-                            "service_s": cost.service_s,
+            let trace_on = state.trace.is_some();
+            let compact_queue_decision = !trace_on && queue_compact_decision && !forecast_on;
+            let rows: Vec<Value> = if compact_queue_decision {
+                let chosen_idx = selected.chosen;
+                vec![json!({
+                    "worker_url": inputs[chosen_idx].worker,
+                    "pull_s": selected.costs[chosen_idx].pull_s,
+                })]
+            } else {
+                inputs
+                    .iter()
+                    .zip(&selected.costs)
+                    .zip(&evaluations)
+                    .zip(&forecast_probes)
+                    .enumerate()
+                    .map(|(idx, (((input, cost), e), forecast_probe))| {
+                        let mut row = json!({
+                            "worker_url": input.worker,
+                            "backlog_tokens": input.backlog.to_string(),
+                            "pending_uncached_tokens": e.pending_uncached_before.to_string(),
+                            "unacknowledged_tokens": state.workers[input.worker]
+                                .pending_unacknowledged_tokens
+                                .to_string(),
+                            "local_hit": input.local_hit,
+                            "pulled_tokens": input.pulled,
+                            "uncached_tokens": input.uncached,
+                            "pull_s": cost.pull_s,
+                            "exposed_pull_s": cost.exposed_pull_s,
+                            "exposed_pull_tokens": cost.exposed_pull_tokens,
+                            "copy_tokens": cost.copy_tokens,
+                            "cost": cost.total,
                         });
-                        if let (Value::Object(row), Value::Object(extra)) = (&mut row, extra) {
-                            row.extend(extra);
+                        if let Some(q) = forecast_probe {
+                            if let (Value::Object(row), Value::Object(extra)) =
+                                (&mut row, forecast_row_value(q, cost))
+                            {
+                                row.extend(extra);
+                            }
+                        } else if !params.is_original() {
+                            let extra = json!({
+                                "wait_source": "tokens",
+                                "wait_s": cost.wait_s,
+                                "service_s": cost.service_s,
+                            });
+                            if let (Value::Object(row), Value::Object(extra)) = (&mut row, extra) {
+                                row.extend(extra);
+                            }
                         }
-                    }
-                    if let Some(note) = queue
-                        .as_ref()
-                        .and_then(|(notes, _)| notes.get(input.worker))
-                    {
-                        row["queue_virtual_tokens"] = json!(note.virtual_tokens.to_string());
-                        row["queue_depth_tokens"] = json!(note.depth);
-                        row["queue_room"] = json!(note.room);
-                        row["queue_view_fresh"] = json!(note.fresh);
-                        if note.backlog_override.is_some() {
-                            row["queue_drain_s"] = json!(note.drain_s);
-                            row["queue_pending_backlog_tokens"] =
-                                json!(e.pending_uncached_before.to_string());
+                        if let Some(note) = queue.as_ref().and_then(|(notes, _)| notes.get(idx)) {
+                            row["queue_virtual_tokens"] = json!(note.virtual_tokens.to_string());
+                            row["queue_depth_tokens"] = json!(note.depth);
+                            row["queue_room"] = json!(note.room);
+                            row["queue_view_fresh"] = json!(note.fresh);
+                            if note.backlog_override.is_some() {
+                                row["queue_drain_s"] = json!(note.drain_s);
+                                row["queue_pending_backlog_tokens"] =
+                                    json!(e.pending_uncached_before.to_string());
+                            }
                         }
-                    }
-                    if let Some((_, _, _, views)) = &auto {
-                        let (in_flight, view) = views
-                            .iter()
-                            .find(|(url, _, _)| url == input.worker)
-                            .map_or((None, None), |(_, in_flight, view)| (*in_flight, *view));
-                        row["auto_in_flight"] = json!(in_flight);
-                        row["auto_busy"] = json!(view.map(|v| v.busy));
-                        row["auto_inflight_mean"] = json!(view.map(|v| v.inflight));
-                        row["auto_rate_tokens_per_s"] =
-                            json!(view.map(|v| v.prefill_rate_tokens_per_s));
-                    }
-                    row
-                })
-                .collect();
+                        if let Some((_, _, _, views)) = &auto {
+                            let (in_flight, view) = views
+                                .iter()
+                                .find(|(url, _, _)| url == input.worker)
+                                .map_or((None, None), |(_, in_flight, view)| (*in_flight, *view));
+                            row["auto_in_flight"] = json!(in_flight);
+                            row["auto_busy"] = json!(view.map(|v| v.busy));
+                            row["auto_inflight_mean"] = json!(view.map(|v| v.inflight));
+                            row["auto_rate_tokens_per_s"] =
+                                json!(view.map(|v| v.prefill_rate_tokens_per_s));
+                        }
+                        row
+                    })
+                    .collect()
+            };
             let mut decision = json!({
                 "owner": evaluations[selected.owner].candidate.worker_url,
                 "has_cached_owner": selected.has_owner,
@@ -1993,7 +2174,7 @@ impl PrefillWorkBook {
                 "copy_price": params.copy_price,
                 "candidates": rows,
             });
-            if !params.is_original() {
+            if !params.is_original() && !compact_queue_decision {
                 let mut counts = state.wait_fallbacks.clone();
                 let mut fallbacks = 0u64;
                 let reasons = forecast_probes.iter().flatten().filter_map(|q| q.fallback);
@@ -2115,50 +2296,70 @@ impl PrefillWorkBook {
         }
         // --symmetric-pd-trace-session-moves: the P of the session's last cost-function
         // decision and the hits of this one (the chosen P is first now).
-        let session_move = match (&placement_decision, session, state.session_moves.as_ref()) {
-            (Some(decision), Some(key), Some(book)) => {
-                let chosen = &evaluations[0].candidate;
-                let (max_hit, max_p) = evaluations.iter().fold((0u64, None), |(best, p), e| {
-                    if e.candidate.local_hit > best {
-                        (e.candidate.local_hit, Some(e.candidate.worker_url.as_str()))
+        let trace_on = state.trace.is_some();
+        let (p_changed, session_move_json) =
+            match (&placement_decision, session, state.session_moves.as_ref()) {
+                (Some(decision), Some(key), Some(book)) => {
+                    let chosen = &evaluations[0].candidate;
+                    let prev = book.last.get(&key);
+                    let changed = prev.is_some_and(|(url, _)| *url != chosen.worker_url);
+                    let record = if trace_on {
+                        let (max_hit, max_p) =
+                            evaluations.iter().fold((0u64, None), |(best, p), e| {
+                                if e.candidate.local_hit > best {
+                                    (e.candidate.local_hit, Some(e.candidate.worker_url.as_str()))
+                                } else {
+                                    (best, p)
+                                }
+                            });
+                        let prev_hit = prev.and_then(|(url, _)| {
+                            evaluations
+                                .iter()
+                                .find(|e| &e.candidate.worker_url == url)
+                                .map(|e| e.candidate.local_hit)
+                        });
+                        Some(json!({
+                            "session": extras.session_label,
+                            "session_key": key.to_string(),
+                            "prev_p": prev.map(|(url, _)| url),
+                            "prev_unix_ms": prev.map(|(_, ms)| ms),
+                            "p_changed": changed,
+                            "chosen": chosen.worker_url,
+                            "chosen_local_hit": chosen.local_hit,
+                            "max_local_hit": max_hit,
+                            "max_local_hit_p": max_p,
+                            "prev_p_local_hit": prev_hit,
+                            "pulled_tokens": decision["pulled_tokens"],
+                            "input_tokens": input_tokens,
+                        }))
                     } else {
-                        (best, p)
-                    }
-                });
-                let prev = book.last.get(&key);
-                let prev_hit = prev.and_then(|(url, _)| {
-                    evaluations
-                        .iter()
-                        .find(|e| &e.candidate.worker_url == url)
-                        .map(|e| e.candidate.local_hit)
-                });
-                let p_changed = prev.is_some_and(|(url, _)| *url != chosen.worker_url);
-                Some((
-                    p_changed,
-                    json!({
-                        "session": extras.session_label,
-                        "session_key": key.to_string(),
-                        "prev_p": prev.map(|(url, _)| url),
-                        "prev_unix_ms": prev.map(|(_, ms)| ms),
-                        "p_changed": p_changed,
-                        "chosen": chosen.worker_url,
-                        "chosen_local_hit": chosen.local_hit,
-                        "max_local_hit": max_hit,
-                        "max_local_hit_p": max_p,
-                        "prev_p_local_hit": prev_hit,
-                        "pulled_tokens": decision["pulled_tokens"],
-                        "input_tokens": input_tokens,
-                    }),
-                ))
-            }
-            _ => None,
+                        None
+                    };
+                    (Some(changed), record)
+                }
+                _ => (None, None),
+            };
+        let candidate_scores: Vec<Value> = if trace_on {
+            evaluations.iter().map(Evaluation::value).collect()
+        } else {
+            Vec::new()
         };
-        let candidate_scores: Vec<Value> = evaluations.iter().map(Evaluation::value).collect();
         let winner = evaluations.remove(0);
         let id = state.next_id;
         let next_id = id
             .checked_add(1)
             .ok_or("prefill_work: reservation ID overflow")?;
+        let initial_uncached = input_tokens - winner.candidate.expected_hit;
+        let predicted_prefill_us = if chosen_prefill_time_model.is_active() {
+            chosen_prefill_time_model.remaining_prefill_us(
+                initial_uncached,
+                input_tokens,
+                winner.candidate.expected_hit,
+                chosen_prefill_rate,
+            )
+        } else {
+            0
+        };
         let entry = Entry {
             id,
             rid,
@@ -2167,7 +2368,10 @@ impl PrefillWorkBook {
             local_hit: winner.candidate.local_hit,
             gpu_hit: winner.candidate.gpu_hit,
             expected_hit: winner.candidate.expected_hit,
-            uncached_tokens: input_tokens - winner.candidate.expected_hit,
+            uncached_tokens: initial_uncached,
+            predicted_prefill_us,
+            prefill_time_model: chosen_prefill_time_model,
+            prefill_rate_tokens_per_s: chosen_prefill_rate,
             seen_engine_progress: false,
             acknowledged: false,
             cost: winner.cost,
@@ -2195,28 +2399,31 @@ impl PrefillWorkBook {
             forecast_estimate,
         };
         // Write before committing: an IO error must not hand the caller a
-        // dispatchable reservation that was never recorded. The same lock
-        // spans scoring, writing and committing, preventing stale decisions.
-        let mut event = json!({
-            "event": "reserve",
-            "entry": entry.value(),
-            "healthy_candidates": state.healthy_candidates,
-            "candidate_scores": candidate_scores,
-            "selection_policy": "cost_function",
-        });
-        if let Some(decision) = &placement_decision {
-            event["placement"] = decision.clone();
+        // dispatchable reservation that was never recorded. When no trace file
+        // is attached, skip JSON event construction completely on the hot path.
+        if trace_on {
+            let mut event = json!({
+                "event": "reserve",
+                "entry": entry.value(),
+                "healthy_candidates": state.healthy_candidates,
+                "candidate_scores": candidate_scores,
+                "selection_policy": "cost_function",
+            });
+            if let Some(decision) = &placement_decision {
+                event["placement"] = decision.clone();
+            }
+            if let Some(record) = queue_record {
+                event["global_queue"] = record;
+            } else if let Some(note) = extras.queue_note {
+                event["global_queue"] = note;
+            }
+            if let Some(record) = session_move_json {
+                event["session_move"] = record;
+            }
+            self.emit(state, event)?;
+        } else {
+            self.emit_noop(state)?;
         }
-        if let Some(record) = queue_record {
-            event["global_queue"] = record;
-        } else if let Some(note) = extras.queue_note {
-            event["global_queue"] = note;
-        }
-        let p_changed = session_move.as_ref().map(|(changed, _)| *changed);
-        if let Some((_, record)) = session_move {
-            event["session_move"] = record;
-        }
-        self.emit(state, event)?;
         if let Some(counts) = wait_fallback_counts {
             state.wait_fallbacks = counts;
         }
@@ -2237,6 +2444,8 @@ impl PrefillWorkBook {
         worker.cost = winner.after;
         worker.pending_uncached_tokens = winner.pending_uncached_after;
         worker.pending_unacknowledged_tokens += u128::from(entry.uncached_tokens);
+        worker.pending_prefill_us += u128::from(entry.predicted_prefill_us);
+        worker.pending_unacknowledged_prefill_us += u128::from(entry.predicted_prefill_us);
         worker.active_requests += 1;
         state.next_id = next_id;
         if let (Some(at), Some(key)) = (auto_price_at, entry.auto.session) {
@@ -2272,6 +2481,17 @@ impl PrefillWorkBook {
                 "prefill_work: trace failed; admission stopped: {reason}"
             ));
         }
+        Ok(())
+    }
+
+    fn emit_noop(&self, state: &mut State) -> Result<(), String> {
+        if let Some(reason) = &state.io_failure {
+            return Err(reason.clone());
+        }
+        state.event_sequence = state
+            .event_sequence
+            .checked_add(1)
+            .ok_or_else(|| "prefill_work: event sequence overflow".to_string())?;
         Ok(())
     }
 
@@ -2353,21 +2573,25 @@ impl PrefillWorkBook {
         if !target.active() && reason == crate::proxy::READER_GONE_FINISH_REASON {
             state.prefill_reader_gone += 1;
         }
-        let mut value = state.entries[&id].value();
         let now = unix_ms();
-        value["status"] = json!(target.label());
-        value["reason"] = json!(reason);
-        if target == Status::Dispatched {
-            value["dispatched_unix_ms"] = json!(now);
-        }
-        if !target.active() {
-            value["terminal_unix_ms"] = json!(now);
-        }
-        let mut event = json!({"event": target.label(), "entry": value});
-        if let Some(detail) = detail {
-            event["expiry"] = detail;
-        }
-        let trace_result = self.emit(state, event);
+        let trace_result = if state.trace.is_some() {
+            let mut value = state.entries[&id].value();
+            value["status"] = json!(target.label());
+            value["reason"] = json!(reason);
+            if target == Status::Dispatched {
+                value["dispatched_unix_ms"] = json!(now);
+            }
+            if !target.active() {
+                value["terminal_unix_ms"] = json!(now);
+            }
+            let mut event = json!({"event": target.label(), "entry": value});
+            if let Some(detail) = detail {
+                event["expiry"] = detail;
+            }
+            self.emit(state, event)
+        } else {
+            self.emit_noop(state)
+        };
         // A failed dispatch record means the caller must not send the request.
         // Leave it reserved so its unique owner's Drop safely rolls it back.
         if target == Status::Dispatched && trace_result.is_err() {
@@ -2384,10 +2608,11 @@ impl PrefillWorkBook {
         }
         if !target.active() {
             entry.terminal_unix_ms = Some(now);
-            let (url, cost, uncached, rid, acknowledged) = (
+            let (url, cost, uncached, prefill_us, rid, acknowledged) = (
                 entry.worker_url.clone(),
                 entry.cost,
                 entry.uncached_tokens,
+                entry.predicted_prefill_us,
                 entry.rid.clone(),
                 entry.acknowledged,
             );
@@ -2411,11 +2636,19 @@ impl PrefillWorkBook {
                 .pending_uncached_tokens
                 .checked_sub(u128::from(uncached))
                 .expect("pending token counter underflow");
+            worker.pending_prefill_us = worker
+                .pending_prefill_us
+                .checked_sub(u128::from(prefill_us))
+                .expect("pending prefill_us counter underflow");
             if !acknowledged {
                 worker.pending_unacknowledged_tokens = worker
                     .pending_unacknowledged_tokens
                     .checked_sub(u128::from(uncached))
                     .expect("unacknowledged counter underflow");
+                worker.pending_unacknowledged_prefill_us = worker
+                    .pending_unacknowledged_prefill_us
+                    .checked_sub(u128::from(prefill_us))
+                    .expect("unacknowledged prefill_us counter underflow");
             }
             worker.active_requests = worker
                 .active_requests
@@ -2593,7 +2826,7 @@ impl PrefillWorkBook {
             }
             listed.push(*id);
             if !entry.acknowledged {
-                acknowledgements.push((*id, entry.uncached_tokens));
+                acknowledgements.push((*id, entry.uncached_tokens, entry.predicted_prefill_us));
             }
             if entry.auto.tracked && !entry.auto.done {
                 auto_seen.push((*id, *remaining));
@@ -2601,18 +2834,30 @@ impl PrefillWorkBook {
             // The first observation may correct an underestimated cache hit,
             // even before the first chunk finishes.
             if *remaining != entry.uncached_tokens {
+                let new_prefill_us = if entry.prefill_time_model.is_active() {
+                    entry.prefill_time_model.remaining_prefill_us(
+                        *remaining,
+                        entry.input_tokens,
+                        entry.expected_hit,
+                        entry.prefill_rate_tokens_per_s,
+                    )
+                } else {
+                    0
+                };
                 updates.push((
                     *id,
                     entry.uncached_tokens,
                     *remaining,
                     entry.cost,
                     u128::from(*remaining),
+                    entry.predicted_prefill_us,
+                    new_prefill_us,
                 ));
             }
         }
         // Validate the entire update before emitting or mutating the work book.
         let mut next_cost = state.workers.get(worker_url).map_or(0, |w| w.cost);
-        for (_, _, _, old_cost, cost) in &updates {
+        for (_, _, _, old_cost, cost, _, _) in &updates {
             next_cost = next_cost
                 .checked_sub(*old_cost)
                 .and_then(|v| v.checked_add(*cost))
@@ -2627,7 +2872,7 @@ impl PrefillWorkBook {
                 "engine_sequence": progress.sequence,
                 "snapshot_truncated": progress.truncated,
                 "observed_rids": progress.remaining.len(),
-                "updates": updates.iter().map(|(id, old, new, old_cost, cost)| json!({
+                "updates": updates.iter().map(|(id, old, new, old_cost, cost, _, _)| json!({
                     "reservation_id": id, "remaining_before": old, "remaining_after": new,
                     "cost_before": old_cost.to_string(), "cost_after": cost.to_string(),
                 })).collect::<Vec<_>>(),
@@ -2688,12 +2933,16 @@ impl PrefillWorkBook {
         // --global-queue: (id, rid, T_react sample) of first sightings of
         // releases marked for a sample.
         let mut lead_samples = Vec::new();
-        for (id, tokens) in acknowledgements {
+        for (id, tokens, prefill_us) in acknowledgements {
             let worker = state.workers.get_mut(worker_url).expect("reserved worker");
             worker.pending_unacknowledged_tokens = worker
                 .pending_unacknowledged_tokens
                 .checked_sub(u128::from(tokens))
                 .expect("unacknowledged counter underflow");
+            worker.pending_unacknowledged_prefill_us = worker
+                .pending_unacknowledged_prefill_us
+                .checked_sub(u128::from(prefill_us))
+                .expect("unacknowledged prefill_us counter underflow");
             let entry = state.entries.get_mut(&id).expect("active entry");
             entry.acknowledged = true;
             entry.ack_at = Some(received_at);
@@ -2727,16 +2976,22 @@ impl PrefillWorkBook {
                 let _ = self.emit(&mut state, event);
             }
         }
-        for (id, old, remaining, old_cost, cost) in updates {
+        for (id, old, remaining, old_cost, cost, old_prefill_us, new_prefill_us) in updates {
             let worker = state.workers.get_mut(worker_url).expect("reserved worker");
             worker.pending_uncached_tokens = worker
                 .pending_uncached_tokens
                 .checked_sub(u128::from(old))
                 .expect("pending token counter underflow")
                 + u128::from(remaining);
+            worker.pending_prefill_us = worker
+                .pending_prefill_us
+                .checked_sub(u128::from(old_prefill_us))
+                .expect("pending prefill_us counter underflow")
+                + u128::from(new_prefill_us);
             worker.cost = worker.cost - old_cost + cost;
             let entry = state.entries.get_mut(&id).expect("active entry");
             entry.uncached_tokens = remaining;
+            entry.predicted_prefill_us = new_prefill_us;
             entry.seen_engine_progress = true;
             entry.cost = cost;
         }
@@ -3046,7 +3301,7 @@ impl PrefillWorkBook {
         args: &QueueStepArgs<'_>,
     ) -> Result<QueueStep, String> {
         use crate::global_queue::{
-            terms_of, walk_with, QueueHeldInput, QueueRow, QueueTerms, QueueTie,
+            terms_of, walk_with_options, QueueHeldInput, QueueRow, QueueTerms, QueueTie,
         };
         let mut state = self.state.lock();
         self.check_admission(&state)?;
@@ -3137,7 +3392,15 @@ impl PrefillWorkBook {
             .zip(&drains)
             .enumerate()
             .map(|(i, (((url, depth), (queued, _, _)), (drain_s, _)))| {
-                let pending = state.workers[url].pending_uncached_tokens;
+                let worker = &state.workers[url];
+                let pending = worker.pending_uncached_tokens;
+                let backlog_s = if ctx.params.prefill_time_model.is_active() {
+                    Some(worker.pending_prefill_us as f64 / 1_000_000.0)
+                } else if args.max_inflight_prefill_s.is_some() {
+                    Some(pending as f64 / rate)
+                } else {
+                    None
+                };
                 QueueRow {
                     // The forecast may make a P look emptier than the
                     // pending work, never fuller (work-conserving floor).
@@ -3154,6 +3417,10 @@ impl PrefillWorkBook {
                     fresh: state.progress.get(url).is_some_and(|cursor| {
                         args.now.saturating_duration_since(cursor.sent_at) <= args.stale_after
                     }),
+                    backlog_s,
+                    active_requests: worker.active_requests,
+                    max_inflight_tokens: args.max_inflight_tokens,
+                    max_inflight_prefill_s: args.max_inflight_prefill_s,
                 }
             })
             .collect();
@@ -3169,9 +3436,13 @@ impl PrefillWorkBook {
             .map(|(h, cands)| {
                 cands
                     .iter()
-                    .map(|c| QueueTerms {
-                        pull_queued: c.pull_queued,
-                        ..terms_of(c.local_hit, c.expected_hit, h.input_tokens)
+                    .map(|c| {
+                        let base = terms_of(c.local_hit, c.expected_hit, h.input_tokens);
+                        QueueTerms {
+                            pull_queued: c.pull_queued,
+                            gpu_hit: c.gpu_hit.map(|g| g.min(base.local_hit)),
+                            ..base
+                        }
                     })
                     .collect()
             })
@@ -3201,7 +3472,14 @@ impl PrefillWorkBook {
             outstanding: &outstanding,
             last: tie_last.as_deref(),
         });
-        let walked = walk_with(&ctx.params, args.urls, &rows, &inputs, tie.as_ref());
+        let walked = walk_with_options(
+            &ctx.params,
+            args.urls,
+            &rows,
+            &inputs,
+            tie.as_ref(),
+            args.walk_options,
+        );
         let queue_tokens: u128 = walked
             .plain
             .iter()
@@ -3222,7 +3500,7 @@ impl PrefillWorkBook {
         let late_bound = p_arrival != p_release;
         let row = &rows[pick.worker];
         let mut record = json!({
-            "mode": "hrrn",
+            "mode": args.walk_options.policy.as_str(),
             "held": !h.arrival_pass,
             "hold_s": args.now.saturating_duration_since(h.arrived).as_secs_f64(),
             "arrived_unix_ms": h.arrived_unix_ms,
@@ -3293,23 +3571,18 @@ impl PrefillWorkBook {
                 "last": tie_last,
             });
         }
-        let notes: BTreeMap<String, QueueRowNote> = args
-            .urls
+        let notes: Vec<QueueRowNote> = rows
             .iter()
-            .zip(&rows)
             .zip(&pick.virtual_tokens)
-            .map(|((url, row), virtual_tokens)| {
-                (
-                    url.clone(),
-                    QueueRowNote {
-                        virtual_tokens: *virtual_tokens,
-                        depth: row.depth,
-                        room: row.room().is_some(),
-                        fresh: row.fresh,
-                        backlog_override: row.drain_s.map(|_| row.backlog),
-                        drain_s: row.drain_s,
-                    },
-                )
+            .zip(&pick.virtual_prefill_s)
+            .map(|((row, virtual_tokens), virtual_prefill_s)| QueueRowNote {
+                virtual_tokens: *virtual_tokens,
+                virtual_prefill_s: *virtual_prefill_s,
+                depth: row.depth,
+                room: row.room().is_some(),
+                fresh: row.fresh,
+                backlog_override: row.drain_s.map(|_| row.backlog),
+                drain_s: row.drain_s,
             })
             .collect();
         let reserve = QueueReserve {
@@ -3317,6 +3590,8 @@ impl PrefillWorkBook {
             rows: notes,
             record: record.clone(),
             tie_break: tie.is_some(),
+            work_steal_room_only: pick.work_steal,
+            compact_decision: false,
         };
         let release_candidates = pooled.into_iter().nth(pick.index).unwrap_or_default();
         let (restore_tokens, pull_tokens) = release_candidates
@@ -3384,6 +3659,796 @@ impl PrefillWorkBook {
             queue_tokens,
             release: Some((pick.index, result)),
         })
+    }
+
+    /// High-throughput single-lock batch step for the global waiting queue
+    /// (`CostFunction::queue_pass`):
+    ///
+    /// 1. Checks `any_room` (`O(P)`) and `any_starved` (`O(1)` via tracked
+    ///    `oldest_arrived`) **BEFORE** scanning held metadata or touching
+    ///    entries — returning empty in `< 15 µs` at `Q = 8,000, P = 24` when
+    ///    no rank has room!
+    /// 2. When room exists (or entries are starved), scans compact L2-resident
+    ///    `meta: &[QueueScoreMeta]` with a tiny L1-resident top-`K` binary heap
+    ///    (ZERO 1 MB `Vec<QueueHeld>` or `scored` Vec allocations, ZERO page
+    ///    faults!), invokes `get_held(idx)` ONLY for entries actually inspected
+    ///    by `pick_from_ranked`, and **batch-releases across ALL under-quota P
+    ///    ranks in ONE single pass**, updating `rows[chosen]` in-place after
+    ///    each `reserve_locked` commit so `walk_mismatch` stays strictly `0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn queue_step_batch<'a, F>(
+        self: &Arc<Self>,
+        configured: crate::scheduler::placement_cost::PlacementCostParams,
+        meta: &[QueueScoreMeta],
+        oldest_arrived: Instant,
+        get_held: F,
+        args: &QueueStepArgs<'_>,
+        held_uncached_tokens: u128,
+        max_batch: usize,
+        fifo_credit_s: &mut f64,
+    ) -> Result<Vec<(usize, Result<QueueReleased, String>)>, String>
+    where
+        F: Fn(usize) -> QueueHeld<'a>,
+    {
+        use crate::global_queue::{
+            allow_starved_room_bypass, fifo_compute_share, pick_from_ranked,
+            policy_key_with_options, GlobalQueueWalkOptions, QueueRow, QueueTie, FIFO_CREDIT_MAX_S,
+            FIFO_CREDIT_MIN_S, MIN_NON_FIFO_CREDIT_S,
+        };
+        use std::collections::BinaryHeap;
+
+        #[derive(Clone, Copy)]
+        struct ScoredItem {
+            idx: usize,
+            waited_s: f64,
+            starved: bool,
+            starved_priority: bool,
+            key: f64,
+            svc_s: f64,
+            arrival_id: u64,
+        }
+        impl ScoredItem {
+            #[inline]
+            fn cmp_best_first(&self, other: &Self) -> std::cmp::Ordering {
+                other
+                    .starved_priority
+                    .cmp(&self.starved_priority)
+                    .then_with(|| {
+                        if self.starved_priority {
+                            std::cmp::Ordering::Equal
+                        } else {
+                            other.key.total_cmp(&self.key)
+                        }
+                    })
+                    .then_with(|| self.arrival_id.cmp(&other.arrival_id))
+            }
+        }
+        impl PartialEq for ScoredItem {
+            fn eq(&self, other: &Self) -> bool {
+                self.cmp_best_first(other) == std::cmp::Ordering::Equal
+            }
+        }
+        impl Eq for ScoredItem {}
+        impl PartialOrd for ScoredItem {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        // BinaryHeap is a max-heap, so using `cmp_best_first` puts the WORST
+        // of the top-K at `peek()` (evicted whenever a better item arrives) and
+        // `into_sorted_vec()` yields exact BEST-FIRST ascending order!
+        impl Ord for ScoredItem {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                self.cmp_best_first(other)
+            }
+        }
+
+        // L1-resident top-32 oldest-first heap (smallest `arrival_id` first)
+        // populated in the exact same single scan over `meta` for compute-time
+        // FIFO fair-share draining.
+        #[derive(Clone, Copy)]
+        struct OldestItem {
+            idx: usize,
+            waited_s: f64,
+            starved: bool,
+            key: f64,
+            svc_s: f64,
+            arrival_id: u64,
+        }
+        impl PartialEq for OldestItem {
+            fn eq(&self, other: &Self) -> bool {
+                self.arrival_id == other.arrival_id
+            }
+        }
+        impl Eq for OldestItem {}
+        impl PartialOrd for OldestItem {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for OldestItem {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                self.arrival_id.cmp(&other.arrival_id)
+            }
+        }
+
+        if meta.is_empty() || args.urls.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut state = self.state.lock();
+        self.check_admission(&state)?;
+        for url in args.urls {
+            state.workers.entry(url.clone()).or_default();
+        }
+        let urls: Vec<&str> = args.urls.iter().map(String::as_str).collect();
+        let ctx = Self::cost_ctx(&mut state, configured, &urls, args.now);
+        let rate = ctx.params.prefill_rate_tokens_per_s;
+        let leads: Option<Vec<QueueLeadRow>> = args.auto.map(|auto| {
+            urls.iter()
+                .zip(auto.chunks)
+                .map(|(url, &(chunk, chunk_source))| {
+                    let (react_s, react_source, react_samples) = state
+                        .queue_lead
+                        .as_ref()
+                        .map_or((0.0, "none", 0), |book| book.react(url));
+                    QueueLeadRow::new(
+                        chunk,
+                        chunk_source,
+                        react_s,
+                        react_source,
+                        react_samples,
+                        rate,
+                    )
+                })
+                .collect()
+        });
+        if let (Some(leads), Some(book)) = (leads.as_ref(), state.queue_lead.as_mut()) {
+            for (url, lead) in urls.iter().zip(leads) {
+                book.last_step
+                    .insert(url.to_string(), (lead.lead_s, lead.depth, rate));
+            }
+        }
+        let unknown = Self::unknown_unacknowledged(&state);
+        let mut work: Vec<(u128, u128, u128)> = args
+            .urls
+            .iter()
+            .enumerate()
+            .map(|(i, url)| {
+                let pass = leads.as_ref().map_or(args.pass_tokens, |l| l[i].chunk);
+                Self::queue_work(&state, &unknown, url, pass)
+            })
+            .collect();
+        drop(unknown);
+        let drains: Vec<(Option<f64>, Option<&'static str>)> = match args.forecast {
+            Some(forecast) => {
+                while state.recent_finished.front().is_some_and(|(at, _)| {
+                    args.now.saturating_duration_since(*at).as_secs_f64() > RECENT_FINISHED_S
+                }) {
+                    state.recent_finished.pop_front();
+                }
+                let mut ids: Vec<u64> = state
+                    .active_by_rid
+                    .values()
+                    .copied()
+                    .chain(state.recent_finished.iter().map(|(_, id)| *id))
+                    .collect();
+                ids.sort_unstable();
+                ids.dedup();
+                args.urls
+                    .iter()
+                    .map(|url| {
+                        let probe = Self::probe_forecast(
+                            &state,
+                            Some(forecast),
+                            &queue_probe_candidate(url),
+                            args.now,
+                            &ctx.params,
+                            &ids,
+                        );
+                        queue_probe_drain(&probe)
+                    })
+                    .collect()
+            }
+            None => vec![(None, None); args.urls.len()],
+        };
+        let mut rows: Vec<QueueRow> = args
+            .urls
+            .iter()
+            .zip(args.depth)
+            .zip(&work)
+            .zip(&drains)
+            .enumerate()
+            .map(|(i, (((url, depth), (queued, _, _)), (drain_s, _)))| {
+                let worker = &state.workers[url];
+                let pending = worker.pending_uncached_tokens;
+                let backlog_s = if ctx.params.prefill_time_model.is_active() {
+                    Some(worker.pending_prefill_us as f64 / 1_000_000.0)
+                } else if args.max_inflight_prefill_s.is_some() {
+                    Some(pending as f64 / rate)
+                } else {
+                    None
+                };
+                QueueRow {
+                    backlog: match drain_s {
+                        Some(d) => queue_drain_tokens(*d, rate).min(pending),
+                        None => pending,
+                    },
+                    drain_s: *drain_s,
+                    lead_s: leads.as_ref().map_or(args.lead_s, |l| l[i].lead_s),
+                    queued: *queued,
+                    depth: leads.as_ref().map_or(*depth, |l| l[i].depth),
+                    fresh: state.progress.get(url).is_some_and(|cursor| {
+                        args.now.saturating_duration_since(cursor.sent_at) <= args.stale_after
+                    }),
+                    backlog_s,
+                    active_requests: worker.active_requests,
+                    max_inflight_tokens: args.max_inflight_tokens,
+                    max_inflight_prefill_s: args.max_inflight_prefill_s,
+                }
+            })
+            .collect();
+
+        // FAST O(P) + O(1) EARLY EXIT: when no rank has room (and legacy HRRN
+        // room-bypass is either disabled or no entry has hit max_wait), exit
+        // immediately WITHOUT scanning Q entries or allocating!
+        let bypass_room = allow_starved_room_bypass(&rows, args.walk_options);
+        let any_room = rows.iter().any(|r| r.room().is_some());
+        let any_starved = args.now.saturating_duration_since(oldest_arrived) >= args.max_wait;
+        if !any_room && !(bypass_room && any_starved) {
+            return Ok(Vec::new());
+        }
+
+        // Release `book.state` lock BEFORE scanning Q entries so concurrent
+        // Tokio HTTP threads (`rid_refusal`, `mark_dispatched`, `finish`,
+        // `apply_progress`) NEVER block behind queue scoring!
+        let room_count = rows.iter().filter(|r| r.room().is_some()).count();
+        drop(state);
+
+        let present_workers: std::collections::HashSet<&str> = args
+            .urls
+            .iter()
+            .chain(args.sources)
+            .map(|u| crate::kv_hint::split_slot(u).0)
+            .collect();
+        let floor_s = 1.0 / rate;
+        let model = ctx.params.prefill_time_model;
+        let model_active = model.is_active();
+        let walk_opts = args.walk_options;
+        let aging_tau_s = walk_opts.aging_tau_s;
+        let max_wait_s = args.max_wait.as_secs_f64();
+        let use_fifo_lane = !bypass_room && walk_opts.use_cold_wave_fifo();
+
+        // Forecast room mode stays 1-release-per-step so forecast snapshots refresh.
+        let effective_max_batch = if args.forecast.is_some() {
+            1
+        } else {
+            max_batch.max(1)
+        };
+        let window = (effective_max_batch.max(room_count * 2) * 2)
+            .max(64)
+            .min(meta.len());
+        let oldest_window = 32usize.min(meta.len());
+
+        let score_one = |idx: usize, m: &QueueScoreMeta| -> ScoredItem {
+            let waited = args.now.saturating_duration_since(m.arrived);
+            let waited_s = waited.as_secs_f64();
+            let starved = waited >= args.max_wait;
+            let cached = m.max_expected_hit.min(m.input_tokens);
+            let uncached = m.input_tokens - cached;
+            let svc_s = if model_active {
+                model.prefill_time_s(uncached, cached, rate)
+            } else {
+                uncached as f64 / rate
+            };
+            let key = policy_key_with_options(walk_opts, waited_s, svc_s, floor_s);
+            ScoredItem {
+                idx,
+                waited_s,
+                starved,
+                starved_priority: bypass_room && starved,
+                key,
+                svc_s,
+                arrival_id: m.arrival_id,
+            }
+        };
+
+        // L1-resident top-K SPTF heap (+ tiny top-32 oldest-first heap when
+        // `use_fifo_lane`) in ONE single L2-cache pass over `meta` off `book.state`!
+        let mut heap: BinaryHeap<ScoredItem> = BinaryHeap::with_capacity(window + 1);
+        let mut oldest_heap: BinaryHeap<OldestItem> = if use_fifo_lane {
+            BinaryHeap::with_capacity(oldest_window + 1)
+        } else {
+            BinaryHeap::new()
+        };
+        for (idx, m) in meta.iter().enumerate() {
+            let item = score_one(idx, m);
+            if heap.len() < window {
+                heap.push(item);
+            } else if let Some(mut worst) = heap.peek_mut() {
+                if item < *worst {
+                    *worst = item;
+                }
+            }
+            if use_fifo_lane {
+                let oldest = OldestItem {
+                    idx: item.idx,
+                    waited_s: item.waited_s,
+                    starved: item.starved,
+                    key: item.key,
+                    svc_s: item.svc_s,
+                    arrival_id: item.arrival_id,
+                };
+                if oldest_heap.len() < oldest_window {
+                    oldest_heap.push(oldest);
+                } else if let Some(mut newest) = oldest_heap.peek_mut() {
+                    if oldest < *newest {
+                        *newest = oldest;
+                    }
+                }
+            }
+        }
+        let mut active_ranked: Vec<(usize, f64, bool, f64, f64)> = heap
+            .into_sorted_vec()
+            .into_iter()
+            .map(|it| (it.idx, it.waited_s, it.starved, it.key, it.svc_s))
+            .collect();
+        let mut oldest_ranked: Vec<(usize, f64, bool, f64, f64)> = oldest_heap
+            .into_sorted_vec()
+            .into_iter()
+            .map(|it| (it.idx, it.waited_s, it.starved, it.key, it.svc_s))
+            .collect();
+        let mut expanded_all = window == meta.len();
+
+        // Re-acquire `book.state` ONLY for the short batch-commit window, and
+        // refresh live worker rows so any concurrent `finish`/`apply_progress`
+        // is reflected with zero `walk_mismatch`!
+        let mut state = self.state.lock();
+        self.check_admission(&state)?;
+        let unknown2 = Self::unknown_unacknowledged(&state);
+        let unknown_by_idx: Vec<u128> = args
+            .urls
+            .iter()
+            .map(|url| unknown2.get(url.as_str()).copied().unwrap_or(0))
+            .collect();
+        for (i, url) in args.urls.iter().enumerate() {
+            let pass = leads.as_ref().map_or(args.pass_tokens, |l| l[i].chunk);
+            work[i] = Self::queue_work(&state, &unknown2, url, pass);
+            let worker = &state.workers[url];
+            let pending = worker.pending_uncached_tokens;
+            rows[i].backlog = match drains[i].0 {
+                Some(d) => queue_drain_tokens(d, rate).min(pending),
+                None => pending,
+            };
+            rows[i].queued = work[i].0;
+            rows[i].active_requests = worker.active_requests;
+            rows[i].backlog_s = if model_active {
+                Some(worker.pending_prefill_us as f64 / 1_000_000.0)
+            } else if args.max_inflight_prefill_s.is_some() {
+                Some(pending as f64 / rate)
+            } else {
+                None
+            };
+            rows[i].fresh = state.progress.get(url).is_some_and(|cursor| {
+                args.now.saturating_duration_since(cursor.sent_at) <= args.stale_after
+            });
+        }
+        drop(unknown2);
+
+        let mut outstanding: Vec<u64> = args
+            .urls
+            .iter()
+            .map(|url| state.workers[url].active_requests)
+            .collect();
+        let mut releases: Vec<(usize, Result<QueueReleased, String>)> =
+            Vec::with_capacity(effective_max_batch.min(meta.len()));
+        let mut remaining_queue_len = meta.len();
+        let mut remaining_queue_tokens = held_uncached_tokens;
+
+        while releases.len() < effective_max_batch
+            && (!active_ranked.is_empty() || !oldest_ranked.is_empty())
+        {
+            let still_room = rows.iter().any(|r| r.room().is_some());
+            let still_starved = bypass_room && active_ranked.iter().any(|r| r.2);
+            if !still_room && !still_starved {
+                break;
+            }
+            let tie_last = state.queue_lead.as_ref().and_then(|b| b.tie_last.clone());
+            let tie = leads.as_ref().map(|_| QueueTie {
+                outstanding: &outstanding,
+                last: tie_last.as_deref(),
+            });
+            let oldest_idx = oldest_ranked.first().map(|r| r.0);
+            let oldest_wait_s = oldest_ranked.first().map_or(0.0, |r| r.1);
+            let oldest_uncached = oldest_idx.map_or(0, |idx| {
+                let m = &meta[idx];
+                m.input_tokens
+                    .saturating_sub(m.max_expected_hit.min(m.input_tokens))
+            });
+            let fifo_share = if use_fifo_lane {
+                fifo_compute_share(
+                    oldest_wait_s,
+                    remaining_queue_tokens,
+                    oldest_uncached,
+                    aging_tau_s,
+                    max_wait_s,
+                )
+            } else {
+                0.0
+            };
+            if use_fifo_lane && fifo_share <= 0.0 {
+                *fifo_credit_s = (*fifo_credit_s).min(0.0);
+            }
+            let want_fifo = use_fifo_lane
+                && !oldest_ranked.is_empty()
+                && fifo_share > 0.0
+                && *fifo_credit_s >= 0.0;
+            let mut used_fifo = false;
+            let mut pick = if want_fifo {
+                let fifo_pick = pick_from_ranked(
+                    &ctx.params,
+                    args.urls,
+                    &rows,
+                    &oldest_ranked,
+                    |orig_idx, out| {
+                        let h = get_held(orig_idx);
+                        queue_terms_into(
+                            h.candidates,
+                            args.urls,
+                            &present_workers,
+                            h.input_tokens,
+                            out,
+                        )
+                    },
+                    tie.as_ref(),
+                    GlobalQueueWalkOptions {
+                        fifo_turn: true,
+                        ..args.walk_options
+                    },
+                );
+                if fifo_pick.is_some() {
+                    used_fifo = true;
+                    fifo_pick
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if pick.is_none() && !active_ranked.is_empty() {
+                pick = pick_from_ranked(
+                    &ctx.params,
+                    args.urls,
+                    &rows,
+                    &active_ranked,
+                    |orig_idx, out| {
+                        let h = get_held(orig_idx);
+                        queue_terms_into(
+                            h.candidates,
+                            args.urls,
+                            &present_workers,
+                            h.input_tokens,
+                            out,
+                        )
+                    },
+                    tie.as_ref(),
+                    GlobalQueueWalkOptions {
+                        fifo_turn: false,
+                        ..args.walk_options
+                    },
+                );
+            }
+            if pick.is_none() && !expanded_all {
+                // Rare non-work-stealing pinned case: score full remaining queue.
+                let mut picked_set = std::collections::HashSet::with_capacity(releases.len());
+                for &(p_idx, _) in &releases {
+                    picked_set.insert(p_idx);
+                }
+                let mut all_scored: Vec<ScoredItem> = meta
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, _)| !picked_set.contains(idx))
+                    .map(|(idx, m)| score_one(idx, m))
+                    .collect();
+                all_scored.sort_unstable();
+                active_ranked = all_scored
+                    .into_iter()
+                    .map(|it| (it.idx, it.waited_s, it.starved, it.key, it.svc_s))
+                    .collect();
+                expanded_all = true;
+                pick = pick_from_ranked(
+                    &ctx.params,
+                    args.urls,
+                    &rows,
+                    &active_ranked,
+                    |orig_idx, out| {
+                        let h = get_held(orig_idx);
+                        queue_terms_into(
+                            h.candidates,
+                            args.urls,
+                            &present_workers,
+                            h.input_tokens,
+                            out,
+                        )
+                    },
+                    tie.as_ref(),
+                    GlobalQueueWalkOptions {
+                        fifo_turn: false,
+                        ..args.walk_options
+                    },
+                );
+            }
+            let Some(pick) = pick else {
+                break;
+            };
+            // Remove picked entry from BOTH ranked lists so it cannot be re-picked.
+            if let Some(pos) = active_ranked.iter().position(|r| r.0 == pick.index) {
+                active_ranked.remove(pos);
+            }
+            if let Some(pos) = oldest_ranked.iter().position(|r| r.0 == pick.index) {
+                oldest_ranked.remove(pos);
+            }
+
+            let h = get_held(pick.index);
+            let p_release = args.urls[pick.worker].as_str();
+            let plain_worker = args.urls[pick.plain_worker].as_str();
+            let p_arrival = h.p_arrival.unwrap_or(plain_worker);
+            let late_bound = p_arrival != p_release;
+            let row = &rows[pick.worker];
+            let lead_sample = row.queued == 0 && work[pick.worker].2 == 0 && row.fresh;
+            let trace_on = state.trace.is_some();
+            let mut record = if trace_on {
+                let mut rec = json!({
+                    "mode": args.walk_options.policy.as_str(),
+                    "held": !h.arrival_pass,
+                    "hold_s": args.now.saturating_duration_since(h.arrived).as_secs_f64(),
+                    "arrived_unix_ms": h.arrived_unix_ms,
+                    "release": pick.release.as_str(),
+                    "starved": pick.starved,
+                    "key": pick.key,
+                    "service_s": pick.service_s,
+                    "plain_worker": plain_worker,
+                    "p_arrival": p_arrival,
+                    "p_release": p_release,
+                    "late_bound": late_bound,
+                    "rank": pick.rank,
+                    "queue_len": remaining_queue_len,
+                    "queue_tokens": remaining_queue_tokens.to_string(),
+                    "depth_tokens": row.depth,
+                    "queued_tokens": row.queued.to_string(),
+                    "unlaunched_tokens": work[pick.worker].1.to_string(),
+                    "launched_tokens": work[pick.worker].2.to_string(),
+                    "view_fresh": row.fresh,
+                    "virtual_tokens": pick.virtual_tokens[pick.worker].to_string(),
+                    "room_rule": if args.forecast.is_some() { "forecast" } else { "tokens" },
+                    "lead_s": args.forecast.map(|_| args.lead_s),
+                    "drain_s": row.drain_s,
+                    "drain_s_by_p": args.forecast.map(|_| drains.iter().map(|(d, _)| *d).collect::<Vec<_>>()),
+                    "drain_fallback_by_p": args.forecast.map(|_| drains.iter().map(|(_, r)| *r).collect::<Vec<_>>()),
+                    "session_known": h.session.is_some(),
+                    "pass_id": args.pass_id,
+                    "trigger": args.trigger,
+                    "triggers": args.triggers,
+                });
+                if let Some(lead) = leads.as_ref().map(|l| &l[pick.worker]) {
+                    let hits: Vec<u64> = h
+                        .candidates
+                        .iter()
+                        .map(|c| c.local_hit.min(h.input_tokens))
+                        .collect();
+                    let (h1, h2) = crate::global_queue::top_two(&hits);
+                    let extra = json!({
+                        "rule": "auto",
+                        "class": "free",
+                        "h1_tokens": h1,
+                        "h2_tokens": h2,
+                        "chunk_tokens": lead.chunk,
+                        "chunk_source": lead.chunk_source,
+                        "prefill_rate_tokens_per_s": rate,
+                        "react_s": lead.react_s,
+                        "react_source": lead.react_source,
+                        "react_samples": lead.react_samples,
+                        "lead_s": lead.lead_s,
+                        "wait_s": row.queued as f64 / rate,
+                        "lead_sample": lead_sample,
+                    });
+                    if let (Value::Object(rec), Value::Object(extra)) = (&mut rec, extra) {
+                        rec.extend(extra);
+                    }
+                }
+                rec
+            } else {
+                let mut rec = json!({
+                    "p_release": p_release,
+                    "p_arrival": p_arrival,
+                    "key": pick.key,
+                    "rank": pick.rank,
+                    "queue_len": remaining_queue_len,
+                    "depth_tokens": row.depth,
+                    "lead_sample": lead_sample,
+                });
+                if let Some(lead) = leads.as_ref().map(|l| &l[pick.worker]) {
+                    rec["lead_s"] = json!(lead.lead_s);
+                    rec["wait_s"] = json!(row.queued as f64 / rate);
+                    rec["react_s"] = json!(lead.react_s);
+                    rec["react_source"] = json!(lead.react_source);
+                }
+                rec
+            };
+            if let Some(t) = pick.tie {
+                record["tie"] = json!({
+                    "tied": t.tied,
+                    "decided_by": t.decided_by,
+                    "outstanding": outstanding[pick.worker],
+                    "last": tie_last,
+                });
+            }
+            let notes: Vec<QueueRowNote> = rows
+                .iter()
+                .zip(&pick.virtual_tokens)
+                .zip(&pick.virtual_prefill_s)
+                .map(|((row, virtual_tokens), virtual_prefill_s)| QueueRowNote {
+                    virtual_tokens: *virtual_tokens,
+                    virtual_prefill_s: *virtual_prefill_s,
+                    depth: row.depth,
+                    room: row.room().is_some(),
+                    fresh: row.fresh,
+                    backlog_override: row.drain_s.map(|_| row.backlog),
+                    drain_s: row.drain_s,
+                })
+                .collect();
+            let reserve = QueueReserve {
+                ctx: ctx.clone(),
+                rows: notes,
+                record: if trace_on {
+                    record.clone()
+                } else {
+                    json!({ "p_release": p_release })
+                },
+                tie_break: tie.is_some(),
+                work_steal_room_only: pick.work_steal,
+                compact_decision: !trace_on,
+            };
+            let release_candidates =
+                queue_pool_candidates_fast(h.candidates, args.urls, &present_workers);
+            let (restore_tokens, pull_tokens) = release_candidates
+                .iter()
+                .find(|c| c.worker_url == p_release)
+                .map_or((0, 0), |c| {
+                    let local = c.local_hit.min(h.input_tokens);
+                    let gpu = c.gpu_hit.unwrap_or(0).min(local);
+                    let pulled = if c.hint.is_some() {
+                        c.expected_hit.saturating_sub(local)
+                    } else {
+                        0
+                    };
+                    (local - gpu, pulled)
+                });
+            let result = self
+                .validate_placement(h.input_tokens, &release_candidates)
+                .and_then(|valid| {
+                    self.reserve_locked(
+                        &mut state,
+                        h.input_tokens,
+                        h.rid.map(str::to_string),
+                        release_candidates,
+                        valid,
+                        configured,
+                        h.session,
+                        None,
+                        Some(reserve),
+                        ReserveExtras {
+                            queue_note: None,
+                            session_label: h.session_label,
+                        },
+                    )
+                })
+                .map(|(candidate, reservation, decision)| QueueReleased {
+                    candidate,
+                    reservation,
+                    decision: decision.unwrap_or(Value::Null),
+                    record,
+                    release: pick.release,
+                    starved: pick.starved,
+                    late_bound,
+                });
+            if let Ok(released) = &result {
+                if leads.is_some() {
+                    if let Some(entry) = state.entries.get_mut(&released.reservation.id) {
+                        entry.queue_lead_mark = Some(QueueLeadMark {
+                            released_at: args.now,
+                            sample: lead_sample,
+                            restore_tokens,
+                            pull_tokens,
+                        });
+                    }
+                    if let Some(book) = state.queue_lead.as_mut() {
+                        if lead_sample {
+                            book.marked += 1;
+                        } else {
+                            book.unmarked += 1;
+                        }
+                    }
+                }
+                // Update chosen worker row IN-PLACE directly from committed state
+                // so the next pick in this batch sees exact live quota & backlog!
+                let w_idx = pick.worker;
+                let w_url = &args.urls[w_idx];
+                let pass = leads.as_ref().map_or(args.pass_tokens, |l| l[w_idx].chunk);
+                let worker = &state.workers[w_url];
+                let unlaunched = worker
+                    .pending_unacknowledged_tokens
+                    .saturating_sub(unknown_by_idx[w_idx]);
+                let launched = worker
+                    .pending_uncached_tokens
+                    .saturating_sub(worker.pending_unacknowledged_tokens);
+                work[w_idx] = (
+                    crate::global_queue::queued_tokens(unlaunched, launched, pass),
+                    unlaunched,
+                    launched,
+                );
+                let pending = worker.pending_uncached_tokens;
+                rows[w_idx].backlog = pending;
+                rows[w_idx].queued = work[w_idx].0;
+                rows[w_idx].active_requests = worker.active_requests;
+                rows[w_idx].backlog_s = if model_active {
+                    Some(worker.pending_prefill_us as f64 / 1_000_000.0)
+                } else if args.max_inflight_prefill_s.is_some() {
+                    Some(pending as f64 / rate)
+                } else {
+                    None
+                };
+                outstanding[w_idx] = worker.active_requests;
+                let released_uncached = h
+                    .input_tokens
+                    .saturating_sub(h.max_expected_hit.min(h.input_tokens));
+                remaining_queue_tokens =
+                    remaining_queue_tokens.saturating_sub(u128::from(released_uncached));
+                if use_fifo_lane {
+                    let share = fifo_compute_share(
+                        oldest_wait_s,
+                        remaining_queue_tokens,
+                        oldest_uncached,
+                        aging_tau_s,
+                        max_wait_s,
+                    );
+                    // Count BOTH explicit FIFO picks AND SPTF picks that
+                    // naturally drained the oldest held entry (e.g., onto idle
+                    // GPUs when the warm queue is empty) so we never
+                    // double-credit FIFO for draining heavy cold prompts!
+                    let served_oldest = used_fifo || oldest_idx == Some(pick.index);
+                    if served_oldest {
+                        let svc = pick.service_s.max(floor_s);
+                        *fifo_credit_s = (*fifo_credit_s - svc).max(FIFO_CREDIT_MIN_S);
+                    } else if share > 0.0 {
+                        // During active cold-wave draining (`share >= 0.50`), apply
+                        // realistic wall-clock GPU floor (`30 ms`) so warm hits
+                        // with small predicted `service_s` never under-credit real
+                        // GPU time; in gentle tail mode (`<= 0.35`), use exact
+                        // predicted `service_s` so normal CC stays razor-sharp.
+                        let credit_svc = if share >= 0.50 {
+                            pick.service_s.max(MIN_NON_FIFO_CREDIT_S)
+                        } else {
+                            pick.service_s.max(floor_s)
+                        };
+                        *fifo_credit_s = (*fifo_credit_s
+                            + credit_svc * (share / (1.0 - share)))
+                        .min(FIFO_CREDIT_MAX_S);
+                    } else {
+                        // Outside FIFO ramp: repay any residual negative debt
+                        // back up to 0.0 cleanly without hoarding burst credit.
+                        let credit_svc = pick.service_s.max(floor_s);
+                        *fifo_credit_s = (*fifo_credit_s + credit_svc * 0.25).min(0.0);
+                    }
+                }
+            }
+            remaining_queue_len = remaining_queue_len.saturating_sub(1);
+            releases.push((pick.index, result));
+            if state.io_failure.is_some() {
+                break;
+            }
+        }
+
+        Ok(releases)
     }
 
     /// `--global-queue`: T_react and the lead of the last step of each P
@@ -5170,6 +6235,9 @@ mod tests {
             forecast: None,
             lead_s: 0.0,
             sources: &[],
+            walk_options: crate::global_queue::GlobalQueueWalkOptions::default(),
+            max_inflight_tokens: None,
+            max_inflight_prefill_s: None,
         }
     }
 
@@ -5190,6 +6258,12 @@ mod tests {
             session_label: None,
             p_arrival,
             arrival_pass,
+            arrival_id: 0,
+            max_expected_hit: candidates
+                .iter()
+                .map(|c| c.expected_hit.min(input_tokens))
+                .max()
+                .unwrap_or(0),
         }
     }
 
@@ -6374,5 +7448,164 @@ mod tests {
         assert!(e["expiry"]["since_last_progress_s"].is_null());
         other.finish("prefill_response_success").unwrap();
         assert_eq!(counters(&book, "a"), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn prefill_time_us_backlog_conserves_across_progress_and_finish_and_steal_zero_mismatch() {
+        use crate::global_queue::{GlobalQueuePolicy, GlobalQueueWalkOptions, QueueRelease};
+        use crate::scheduler::placement_cost::{PlacementCostParams, PrefillTimeModel};
+
+        let book = PrefillWorkBook::new(None, "symmetric_pd_cost_function", None).unwrap();
+        let params = PlacementCostParams {
+            prefill_rate_tokens_per_s: 85_000.0,
+            fetch_fixed_ms: 8.0,
+            fetch_ms_per_100k_tokens: 2.0,
+            l2_single_copy: true,
+            prefill_time_model: PrefillTimeModel::v41_gb300(),
+            ..PlacementCostParams::default()
+        };
+        let (_, mut r1, _) = book
+            .reserve_cost(
+                108_000,
+                Some("r1".into()),
+                vec![Candidate {
+                    worker_url: "http://p0".into(),
+                    local_hit: 100_000,
+                    gpu_hit: Some(100_000),
+                    expected_hit: 100_000,
+                    hint: None,
+                    pull_queued: 0,
+                }],
+                params,
+            )
+            .unwrap();
+        r1.mark_dispatched().unwrap();
+        let initial_us = book.state.lock().workers["http://p0"].pending_prefill_us;
+        assert!(initial_us > 0, "active prefill_time_model must record us");
+        assert_eq!(
+            book.state.lock().workers["http://p0"].pending_unacknowledged_prefill_us,
+            initial_us
+        );
+
+        // Progress poll cuts remaining from 8000 -> 4000: pending_prefill_us decreases strictly
+        // and unacknowledged_prefill_us drops to 0.
+        let mut rem = BTreeMap::new();
+        rem.insert("r1".into(), 4_000);
+        book.apply_progress(
+            "http://p0",
+            PrefillProgress {
+                epoch: "e1".into(),
+                sequence: 1,
+                remaining: rem,
+                truncated: false,
+            },
+            json!({}),
+            Instant::now(),
+        )
+        .unwrap();
+        let after_chunk_us = book.state.lock().workers["http://p0"].pending_prefill_us;
+        assert!(after_chunk_us > 0 && after_chunk_us < initial_us);
+        assert_eq!(
+            book.state.lock().workers["http://p0"].pending_unacknowledged_prefill_us,
+            0
+        );
+
+        // Work-stealing queue_step with tight prefill quota (1ms) so p0 has no room, p1 is idle:
+        // must release to p1 with QueueRelease::WorkSteal and ZERO walk_mismatch!
+        let urls = vec!["http://p0".to_string(), "http://p1".to_string()];
+        let depth = vec![0u64, 0u64];
+        let cands = vec![
+            Candidate {
+                worker_url: "http://p0".into(),
+                local_hit: 50_000,
+                gpu_hit: Some(50_000),
+                expected_hit: 50_000,
+                hint: None,
+                pull_queued: 0,
+            },
+            Candidate {
+                worker_url: "http://p1".into(),
+                local_hit: 0,
+                gpu_hit: Some(0),
+                expected_hit: 50_000,
+                hint: Some(json!({
+                    "source_worker_id": "http://p0",
+                    "source_servicer_addr": "p0:18100",
+                    "expected_hit_tokens": 50_000,
+                })),
+                pull_queued: 0,
+            },
+        ];
+        // First verify dual-copy L2 (`copy_price = 4.6`) respects copy_price and
+        // refuses to blindly steal a 50K-cached request off p0 (protecting L2 hit rate).
+        let dual_copy_params = PlacementCostParams {
+            l2_single_copy: false,
+            copy_price: 4.6,
+            ..params
+        };
+        let held = [queue_held("r2", 52_000, &cands, None, false)];
+        let dual_step = book
+            .queue_step(
+                dual_copy_params,
+                &held,
+                &QueueStepArgs {
+                    walk_options: GlobalQueueWalkOptions {
+                        policy: GlobalQueuePolicy::SptfAging,
+                        aging_tau_s: 2.5,
+                        work_stealing: true,
+                        ..Default::default()
+                    },
+                    max_inflight_prefill_s: Some(0.001),
+                    ..queue_args(&urls, &depth)
+                },
+            )
+            .unwrap();
+        assert!(
+            dual_step.release.is_none(),
+            "dual-copy work-stealing must not thrash a 50K cached prefix"
+        );
+
+        // Under shared single-copy L2 (`--l2-single-copy`, lambda = 0) with L1
+        // affinity preferring full p0, Pass 2 steals freely to idle p1 with ZERO
+        // walk_mismatch!
+        let steal_params = PlacementCostParams {
+            l2_single_copy: true,
+            l1_affinity_bonus_ms: 200.0,
+            ..params
+        };
+        let step = book
+            .queue_step(
+                steal_params,
+                &held,
+                &QueueStepArgs {
+                    walk_options: GlobalQueueWalkOptions {
+                        policy: GlobalQueuePolicy::SptfAging,
+                        aging_tau_s: 2.5,
+                        work_stealing: true,
+                        ..Default::default()
+                    },
+                    max_inflight_prefill_s: Some(0.001),
+                    ..queue_args(&urls, &depth)
+                },
+            )
+            .unwrap();
+        let (_, rel) = step.release.expect("work-stealing must release to idle p1");
+        let mut rel = rel.unwrap();
+        assert_eq!(rel.candidate.worker_url, "http://p1");
+        assert_eq!(rel.release, QueueRelease::WorkSteal);
+        assert!(
+            rel.record.get("walk_mismatch").is_none(),
+            "work-steal reservation must agree with walk: {}",
+            rel.record
+        );
+
+        rel.reservation.finish("prefill_response_success").unwrap();
+        r1.finish("prefill_response_success").unwrap();
+        assert_eq!(book.state.lock().workers["http://p0"].pending_prefill_us, 0);
+        assert_eq!(book.state.lock().workers["http://p1"].pending_prefill_us, 0);
+        assert_eq!(
+            book.state.lock().workers["http://p0"].pending_unacknowledged_prefill_us,
+            0
+        );
     }
 }

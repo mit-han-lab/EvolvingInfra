@@ -170,32 +170,33 @@ pub async fn chat_completions(
     } else {
         None
     };
-    if crate::agent_identity::apply(&headers, request_value.as_mut())? {
-        // Plain-mode forwarding can keep the original bytes, so synchronize
-        // them when a header-only client needed its RID inserted.
-        body = Bytes::from(
-            serde_json::to_vec(&request_value).map_err(|e| ApiError::Internal(e.into()))?,
-        );
+    let mut body_dirty = crate::agent_identity::apply(&headers, request_value.as_mut())?;
+    if crate::server::routes::completions::ensure_progress_rid(&ctx, request_value.as_mut())? {
+        body_dirty = true;
     }
-    crate::server::routes::completions::ensure_progress_rid(&ctx, request_value.as_mut())?;
     // External role control: the controller's workload sums count this
     // request from its replies (see `backend::plain_usage`).
     let usage_asked = match (ctx.external_workload.as_ref(), request_value.as_mut()) {
         (Some(_), Some(value)) if ctx.symmetric_pd.is_some() => {
             let asked = crate::backend::plain_usage::ask(value, streaming);
-            body =
-                Bytes::from(serde_json::to_vec(value).map_err(|e| ApiError::Internal(e.into()))?);
+            body_dirty = true;
             Some(asked)
         }
         _ => None,
     };
+    if body_dirty {
+        if let Some(value) = request_value.as_ref() {
+            body =
+                Bytes::from(serde_json::to_vec(value).map_err(|e| ApiError::Internal(e.into()))?);
+        }
+    }
 
     // The ids feed both the routing decision (cache-aware consumes them; other
     // policies ignore them) and — when engine-equivalent — the engine itself,
     // forwarded as `input_ids` so it skips re-tokenizing the same prompt. The
     // ingress owns the tokenize via the shared registry, so the choice of
     // policy never changes whether we tokenize.
-    let request_tokens = match request_value.as_ref() {
+    let mut request_tokens = match request_value.as_ref() {
         Some(v) => chat_request_tokens(&ctx, &model_id, v, &workers).await,
         None => None,
     };
@@ -252,13 +253,37 @@ pub async fn chat_completions(
     // Salted requests publish KV events under a salt-seeded hash chain; the
     // cache-aware policy needs the salt to hash a matching query. Extracted
     // here (whenever the body was parsed) so the policy never re-parses.
-    let route_cache_salt = request_value
+    let route_cache_salt_owned = request_value
         .as_ref()
-        .and_then(crate::kv_hint::extract_cache_salt);
-    let selection_ctx = SelectionContext::with_routing_key(&model_id, Some(&body), routing_key)
-        .with_request_tokens(request_tokens.as_ref().map(|t| t.ids.as_slice()))
-        .with_external_prefix(external_prefix.as_ref())
-        .with_cache_salt(route_cache_salt);
+        .and_then(crate::kv_hint::extract_cache_salt)
+        .map(str::to_string);
+    // Precompute tiny scalar metrics/charges BEFORE dropping `request_value`
+    // and moving `request_tokens` into `spd.admit(...).await`.
+    let prefill_load = request_tokens
+        .as_ref()
+        .map(|t| t.ids.len().max(1))
+        .unwrap_or_else(|| estimate_prefill_tokens(&body));
+    let decode_charge_tokens = ctx.decode_charge_tokens(
+        || {
+            request_tokens
+                .as_ref()
+                .map(|t| t.ids.len() as u64)
+                .or_else(|| {
+                    request_value
+                        .as_ref()
+                        .map(|v| crate::scheduler::estimate_prompt_len(v, None))
+                })
+                .unwrap_or_else(|| estimate_prefill_tokens(&body) as u64)
+        },
+        request_value.as_ref(),
+    );
+    let offload_failed = ingress_tokenize_offload_failed(
+        ctx.tokenizers.has_chat_encoder(&model_str),
+        request_value.as_ref(),
+        request_tokens.as_ref(),
+    );
+    let mut spd_rid = crate::server::routes::completions::extract_rid(request_value.as_ref());
+
     // Worker selection: symmetric_pd admission (router-side queue, backlog
     // cap and the pull decided with the placement) when configured,
     // `Policy::select` otherwise. The admission may HOLD the request here
@@ -267,6 +292,19 @@ pub async fn chat_completions(
     // Traditional-PD decision replay: the pinned decode peer (routes/pd_replay.rs).
     let mut pd_replay_decode: Option<Arc<Worker>> = None;
     let worker = if let Some(spd) = ctx.symmetric_pd.as_ref() {
+        // If router-side chat tokenization produced engine-equivalent IDs safe
+        // to forward, splice `input_ids` into `body` NOW so we can drop both
+        // `request_value` and `request_tokens` before awaiting admission!
+        if let (Some(t), Some(val)) = (request_tokens.as_ref(), request_value.as_mut()) {
+            if t.engine_equivalent && input_ids_safe_to_forward(val) {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("input_ids".to_string(), serde_json::json!(t.ids));
+                    body = Bytes::from(
+                        serde_json::to_vec(&*obj).map_err(|e| ApiError::Internal(e.into()))?,
+                    );
+                }
+            }
+        }
         // symmetric_pd placement: the ingress tokens are the prompt length and
         // the indexer key (text fallback estimates from bytes).
         let ids = request_tokens.as_ref().map(|t| t.ids.as_slice());
@@ -278,16 +316,20 @@ pub async fn chat_completions(
         );
         let (session_id, turn) =
             crate::server::routes::completions::extract_session(request_value.as_ref());
+        // Drop parsed JSON tree and move token Vec<u32> into `PlaceInput`
+        // BEFORE awaiting admission so queued tasks hold ONLY raw `body: Bytes`!
+        drop(request_value.take());
+        let admit_tokens = request_tokens.take().map(|t| t.ids);
         let d = spd
             .admit(crate::scheduler::PlaceInput {
-                tokens: ids.map(<[u32]>::to_vec),
+                tokens: admit_tokens,
                 hashes: None,
                 prompt_len,
-                cache_salt: route_cache_salt.map(str::to_string),
+                cache_salt: route_cache_salt_owned.clone(),
                 model_id: Some(model_str.clone()),
                 session_id,
                 turn,
-                rid: crate::server::routes::completions::extract_rid(request_value.as_ref()),
+                rid: spd_rid.clone(),
                 routing_key: crate::server::routes::completions::replay_routing_key(
                     spd.replay_header(),
                     &headers,
@@ -325,13 +367,16 @@ pub async fn chat_completions(
         spd_decision = Some(d);
         w
     } else {
+        let selection_ctx = SelectionContext::with_routing_key(&model_id, Some(&body), routing_key)
+            .with_request_tokens(request_tokens.as_ref().map(|t| t.ids.as_slice()))
+            .with_external_prefix(external_prefix.as_ref())
+            .with_cache_salt(route_cache_salt_owned.as_deref());
         let pinned = ctx.pd_replay.as_ref().and_then(|replay| {
             let ids = request_tokens.as_ref().map(|t| t.ids.as_slice());
             let prompt_len = request_value
                 .as_ref()
                 .map(|v| crate::scheduler::estimate_prompt_len(v, ids))
                 .unwrap_or_else(|| estimate_prefill_tokens(&body) as u64);
-            let rid = crate::server::routes::completions::extract_rid(request_value.as_ref());
             super::pd_replay::pick(
                 &ctx,
                 replay,
@@ -339,7 +384,7 @@ pub async fn chat_completions(
                 prompt_len,
                 &workers,
                 &model_id,
-                rid.as_deref(),
+                spd_rid.as_deref(),
             )
         });
         match pinned {
@@ -372,20 +417,6 @@ pub async fn chat_completions(
     // Token-charged decode policies: the charge (prompt tokens, else the
     // chars/4 estimate, + capped output) is taken at selection and released
     // when `decode_charge` drops — it rides with the decode `LoadGuard`.
-    let decode_charge_tokens = ctx.decode_charge_tokens(
-        || {
-            request_tokens
-                .as_ref()
-                .map(|t| t.ids.len() as u64)
-                .or_else(|| {
-                    request_value
-                        .as_ref()
-                        .map(|v| crate::scheduler::estimate_prompt_len(v, None))
-                })
-                .unwrap_or_else(|| estimate_prefill_tokens(&body) as u64)
-        },
-        request_value.as_ref(),
-    );
     let mut decode_charge: Option<crate::workers::DecodeTokenCharge> = None;
     let mut decode_token_log: Option<crate::policies::decode_tokens::DecodeTokenLog> = None;
     let mut pending_spd_reservation = spd_decision.as_ref().map(|d| d.ledger.pending_guard());
@@ -451,14 +482,6 @@ pub async fn chat_completions(
         _ => None,
     };
     let guard = worker.load_guard();
-    // Use the exact token count from the ingress tokenization when available;
-    // fall back to the byte-count heuristic for load-only policies that don't
-    // tokenize. The exact count makes the cache-aware load-imbalance fast-path
-    // accurate rather than off by the char/token ratio.
-    let prefill_load = request_tokens
-        .as_ref()
-        .map(|t| t.ids.len().max(1))
-        .unwrap_or_else(|| estimate_prefill_tokens(&body));
     let active_guard =
         ctx.active_load
             .register(worker.id.clone(), worker.url.clone(), prefill_load, 0);
@@ -516,11 +539,7 @@ pub async fn chat_completions(
     // engine-side tokenization. Count only that case (see
     // `ingress_tokenize_offload_failed`); successful forwards and expected
     // omissions are not problems.
-    if ingress_tokenize_offload_failed(
-        ctx.tokenizers.has_chat_encoder(&model_str),
-        request_value.as_ref(),
-        request_tokens.as_ref(),
-    ) {
+    if offload_failed {
         ctx.metrics.record_ingress_tokenize_error(&metrics_model);
     }
 
@@ -581,6 +600,11 @@ pub async fn chat_completions(
     };
 
     if let Some(spd) = &ctx.symmetric_pd {
+        if spd.kv_sessions().is_some() && request_value.is_none() {
+            request_value = Some(serde_json::from_slice(&body).map_err(|_| {
+                ApiError::BadRequest("invalid request: body must be a JSON object".into())
+            })?);
+        }
         let d_url = spd_decision
             .as_ref()
             .map(|d| d.d_worker.url.as_str())
@@ -597,7 +621,9 @@ pub async fn chat_completions(
 
     // One common RID-keyed record for every arm, before upstream dispatch.
     // queue_wait excludes ingress tokenization/indexer lookup; elapsed includes them.
-    let rid = crate::server::routes::completions::extract_rid(request_value.as_ref());
+    let rid = spd_rid
+        .take()
+        .or_else(|| crate::server::routes::completions::extract_rid(request_value.as_ref()));
     log_routing_decision(&RoutingDecision {
         rid: rid.as_deref().unwrap_or(""),
         request_id: headers

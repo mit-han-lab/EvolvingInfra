@@ -126,6 +126,143 @@ impl PrefillRateMode {
 /// of the error table as fitted.
 pub const DEFAULT_MOVE_MARGIN: f64 = 1.0;
 
+/// Calibrated DeepSeek-V4.1-Flash (GB300) prefill service-time coefficients.
+///
+/// Matches measured ~85K tok/s/GPU at CC mean `(q = 4,132, c = 201,211)`
+/// (~49.9 ms/req) while accurately capturing sparse MLA + lightning indexer
+/// attention over cached prefix length `c` (`b_attn * q * (c + q/2)`) and
+/// HBM KV-read overhead (`c_kv * c`).
+pub const V41_GB300_PREFILL_T_BASE_S: f64 = 0.001;
+pub const V41_GB300_PREFILL_A_UNCACHED_S: f64 = 8.0e-6;
+pub const V41_GB300_PREFILL_B_ATTN_S_PER_PAIR: f64 = 1.4e-11;
+pub const V41_GB300_PREFILL_C_KV_S_PER_TOKEN: f64 = 2.0e-8;
+
+/// Calibrated prefill service-time model accounting for BOTH uncached tokens
+/// `q` AND cached prefix tokens `c`:
+///
+/// ```text
+/// prefill_time_s(q, c) = t_base_s
+///                      + a_uncached_s * q
+///                      + b_attn_s_per_pair * q * (c + q / 2)
+///                      + c_kv_s_per_token * c
+/// ```
+///
+/// When all four coefficients are `0.0` (the default), the model is inactive
+/// and callers fall back bit-for-bit to legacy linear uncached-token counting
+/// (`q / R`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PrefillTimeModel {
+    /// Fixed per-request prefill overhead (seconds).
+    pub t_base_s: f64,
+    /// Linear compute cost per uncached token `q` (seconds / token).
+    pub a_uncached_s: f64,
+    /// Attention interaction over cached prefix `c` and self `q/2`
+    /// (seconds per `q * (c + q/2)` token pair).
+    pub b_attn_s_per_pair: f64,
+    /// Linear HBM KV-read / page-table overhead per cached token `c`
+    /// (seconds / token).
+    pub c_kv_s_per_token: f64,
+}
+
+impl PrefillTimeModel {
+    /// Calibrated preset for DeepSeek-V4.1-Flash on GB300 (`85K tok/s/GPU`
+    /// at CC workload mean).
+    pub const fn v41_gb300() -> Self {
+        Self {
+            t_base_s: V41_GB300_PREFILL_T_BASE_S,
+            a_uncached_s: V41_GB300_PREFILL_A_UNCACHED_S,
+            b_attn_s_per_pair: V41_GB300_PREFILL_B_ATTN_S_PER_PAIR,
+            c_kv_s_per_token: V41_GB300_PREFILL_C_KV_S_PER_TOKEN,
+        }
+    }
+
+    /// True when any calibrated coefficient is strictly positive.
+    pub fn is_active(&self) -> bool {
+        self.t_base_s > 0.0
+            || self.a_uncached_s > 0.0
+            || self.b_attn_s_per_pair > 0.0
+            || self.c_kv_s_per_token > 0.0
+    }
+
+    /// Predicted prefill compute time in seconds for `uncached` tokens `q`
+    /// attending over `cached` prefix tokens `c`.
+    ///
+    /// Returns `0.0` when `uncached == 0`. When the model is inactive, falls
+    /// back to `uncached as f64 / fallback_rate`.
+    pub fn prefill_time_s(&self, uncached: u64, cached: u64, fallback_rate: f64) -> f64 {
+        if uncached == 0 {
+            return 0.0;
+        }
+        if !self.is_active() {
+            return uncached as f64 / fallback_rate;
+        }
+        let q = uncached as f64;
+        let c = cached as f64;
+        (self.t_base_s
+            + self.a_uncached_s * q
+            + self.b_attn_s_per_pair * q * (c + 0.5 * q)
+            + self.c_kv_s_per_token * c)
+            .max(0.0)
+    }
+
+    /// Remaining prefill compute time in seconds for a request with total
+    /// `input_tokens`, initially cached prefix `initial_cached`, and
+    /// `remaining_uncached` tokens still to compute.
+    ///
+    /// Monotonically decreases from [`Self::prefill_time_s`] at
+    /// `remaining_uncached == initial_uncached` down to `0.0` at
+    /// `remaining_uncached == 0`, preserving exact chunked-prefill progress.
+    pub fn remaining_prefill_s(
+        &self,
+        remaining_uncached: u64,
+        input_tokens: u64,
+        initial_cached: u64,
+        fallback_rate: f64,
+    ) -> f64 {
+        if remaining_uncached == 0 {
+            return 0.0;
+        }
+        if !self.is_active() {
+            return remaining_uncached as f64 / fallback_rate;
+        }
+        let c0 = initial_cached.min(input_tokens);
+        let q0 = input_tokens.saturating_sub(c0);
+        if q0 == 0 || remaining_uncached >= q0 {
+            return self.prefill_time_s(remaining_uncached, c0, fallback_rate);
+        }
+        let done = q0 - remaining_uncached;
+        let q_rem = remaining_uncached as f64;
+        let c_eff = (c0 + done) as f64;
+        let frac = q_rem / q0 as f64;
+        (self.t_base_s * frac
+            + self.a_uncached_s * q_rem
+            + self.b_attn_s_per_pair * q_rem * (c_eff + 0.5 * q_rem)
+            + self.c_kv_s_per_token * (c0 as f64) * frac)
+            .max(0.0)
+    }
+
+    /// Predicted remaining prefill time rounded to integer microseconds for
+    /// drift-free work-book accounting (`pending_prefill_us`).
+    pub fn remaining_prefill_us(
+        &self,
+        remaining_uncached: u64,
+        input_tokens: u64,
+        initial_cached: u64,
+        fallback_rate: f64,
+    ) -> u64 {
+        let s = self.remaining_prefill_s(
+            remaining_uncached,
+            input_tokens,
+            initial_cached,
+            fallback_rate,
+        );
+        if !s.is_finite() || s <= 0.0 {
+            return 0;
+        }
+        (s * 1_000_000.0).round().min(u64::MAX as f64) as u64
+    }
+}
+
 /// Parameters of the cost-function P-selection cost model (`--copy-price`, `--prefill-wait` and the other cost-function flags).
 ///
 /// All work is in uncached-token units; `prefill_rate_tokens_per_s` converts seconds
@@ -165,6 +302,25 @@ pub struct PlacementCostParams {
     /// sqrt(b_o^2 + b_w^2) in the prediction gate of [`select_with_forecast`].
     /// No effect with the token-count wait.
     pub move_margin: f64,
+    /// Direct-to-GPU shared CPU L2 mode (`--l2-single-copy`): pulls from the
+    /// shared CPU L2 pool do NOT create a duplicate host copy, so the
+    /// effective copy price `lambda` is strictly `0.0`.
+    pub l2_single_copy: bool,
+    /// Fixed H2D restore latency (ms) for local CPU L2-only prefix hits
+    /// (`local_hit > gpu_hit`). `0.0` preserves legacy behavior.
+    pub l2_restore_fixed_ms: f64,
+    /// Size-dependent H2D restore latency (ms per 100k tokens) for local
+    /// CPU L2-only prefix hits (`local_hit - gpu_hit`). `0.0` preserves
+    /// legacy behavior.
+    pub l2_restore_ms_per_100k_tokens: f64,
+    /// Optional soft affinity bonus (ms) for a rank holding the prefix hot in
+    /// GPU L1 (`0 ms` transfer, zero PCIe H2D load). Bounded so an overloaded
+    /// L1 holder yields immediately to a less-loaded rank. `0.0` disables.
+    pub l1_affinity_bonus_ms: f64,
+    /// Calibrated prefill service-time model `prefill_time_s(q, c)` accounting
+    /// for BOTH uncached `q` and cached `c` tokens. Default (all zeros) falls
+    /// back bit-for-bit to legacy linear `q / R`.
+    pub prefill_time_model: PrefillTimeModel,
 }
 
 impl Default for PlacementCostParams {
@@ -182,6 +338,11 @@ impl Default for PlacementCostParams {
             auto_tau_s: DEFAULT_AUTO_PRICE_TAU_S,
             auto_session_idle_s: DEFAULT_AUTO_PRICE_SESSION_IDLE_S,
             move_margin: DEFAULT_MOVE_MARGIN,
+            l2_single_copy: false,
+            l2_restore_fixed_ms: 0.0,
+            l2_restore_ms_per_100k_tokens: 0.0,
+            l1_affinity_bonus_ms: 0.0,
+            prefill_time_model: PrefillTimeModel::default(),
         }
     }
 }
@@ -257,6 +418,29 @@ pub struct AutoPriceResolution {
 }
 
 impl PlacementCostParams {
+    /// Effective copy price `lambda`: `0.0` when `l2_single_copy` is enabled
+    /// (direct-to-GPU pulls from shared CPU L2 do not duplicate host KV).
+    pub fn effective_copy_price(&self) -> f64 {
+        if self.l2_single_copy {
+            0.0
+        } else {
+            self.copy_price
+        }
+    }
+
+    /// Predicted H2D restore time (seconds) for `local_l2_tokens` resident
+    /// in local CPU L2 but not hot in GPU L1. `0.0` when disabled or zero.
+    pub fn l2_restore_seconds(&self, local_l2_tokens: u64) -> f64 {
+        if local_l2_tokens == 0
+            || (self.l2_restore_fixed_ms == 0.0 && self.l2_restore_ms_per_100k_tokens == 0.0)
+        {
+            return 0.0;
+        }
+        (self.l2_restore_fixed_ms
+            + self.l2_restore_ms_per_100k_tokens * local_l2_tokens as f64 / 100_000.0)
+            / 1000.0
+    }
+
     /// Predicted wall time of one pull of `pulled` tokens, in seconds.
     /// Zero tokens means no pull, which takes no time.
     pub fn pull_seconds(&self, pulled: u64) -> f64 {
@@ -362,7 +546,12 @@ impl PlacementCostParams {
             rate_used: rate,
             rate_fallback_reason,
         };
-        if let CopyPriceMode::Auto { min, max } = self.copy_price_mode {
+        if self.l2_single_copy {
+            resolution.copy_price_mode = "l2_single_copy";
+            resolution.copy_price_raw = None;
+            resolution.copy_price_used = 0.0;
+            resolution.fallback_reason = None;
+        } else if let CopyPriceMode::Auto { min, max } = self.copy_price_mode {
             let missing = if startup {
                 Some("startup")
             } else if q.is_none() {
@@ -497,7 +686,7 @@ pub fn placement_cost_queued(
 ) -> CandidateCost {
     let rate = params.prefill_rate_tokens_per_s;
     let pull_s = params.pull_seconds_after(pulled, pull_queued);
-    let copy_tokens = params.copy_price * pulled as f64;
+    let copy_tokens = params.effective_copy_price() * pulled as f64;
     let (backlog, own, wait_s, service_s) = match wait {
         None => {
             let backlog = backlog as f64;
@@ -562,6 +751,17 @@ pub struct CostInput<'a> {
     /// placed as under `--prefill-wait tokens`: token-count cost, it may
     /// win a fetch, and as the owner it does not pin the request.
     pub forecast_off: bool,
+    /// Total cached prefix tokens `c` reused on this P (`local_hit + pulled`,
+    /// clamped to prompt length). Used by [`PrefillTimeModel`] to account for
+    /// attention & KV-read cost over cached tokens.
+    pub cached: u64,
+    /// Observed hot GPU L1 hit tokens on this P (`Some(0)` = known L2-only,
+    /// `Some(n)` = `n` tokens resident in GPU HBM, `None` = unknown/legacy).
+    pub gpu_hit: Option<u64>,
+    /// Predicted prefill backlog time on this P in seconds (from the work
+    /// book's `pending_prefill_us`), used when [`PrefillTimeModel::is_active`]
+    /// and `wait.is_none()`.
+    pub backlog_s: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -589,20 +789,98 @@ pub struct CostSelection {
     pub protect_reason: Option<&'static str>,
 }
 
+/// Placement cost for one [`CostInput`], accounting for optional calibrated
+/// [`PrefillTimeModel`] `prefill_time_s(q, c)`, GPU L1 vs CPU L2 restore time,
+/// soft L1 affinity bonus, and `l2_single_copy` (`lambda = 0`).
+///
+/// When those v2 features are inactive (all default values), delegates
+/// directly to [`placement_cost_queued`] for bit-for-bit legacy identity.
+pub fn placement_cost_for_input(
+    params: &PlacementCostParams,
+    input: &CostInput<'_>,
+) -> CandidateCost {
+    let v2_active = params.prefill_time_model.is_active()
+        || params.l2_restore_fixed_ms > 0.0
+        || params.l2_restore_ms_per_100k_tokens > 0.0
+        || params.l1_affinity_bonus_ms > 0.0;
+    if !v2_active {
+        return placement_cost_queued(
+            params,
+            input.backlog,
+            input.uncached,
+            input.pulled,
+            input.pull_queued,
+            input.wait,
+        );
+    }
+    let rate = params.prefill_rate_tokens_per_s;
+    let remote_pull_s = params.pull_seconds_after(input.pulled, input.pull_queued);
+    let local_l2_tokens = input
+        .gpu_hit
+        .map_or(0, |gpu| input.local_hit.saturating_sub(gpu));
+    let local_restore_s = params.l2_restore_seconds(local_l2_tokens);
+    let pull_s = remote_pull_s + local_restore_s;
+    let copy_tokens = params.effective_copy_price() * input.pulled as f64;
+    let (backlog, own, wait_s, service_s) = match input.wait {
+        Some(terms) => (
+            rate * terms.wait_s,
+            rate * terms.service_s,
+            terms.wait_s,
+            terms.service_s,
+        ),
+        None if params.prefill_time_model.is_active() => {
+            let wait_s = input.backlog_s.unwrap_or(input.backlog as f64 / rate);
+            let service_s =
+                params
+                    .prefill_time_model
+                    .prefill_time_s(input.uncached, input.cached, rate);
+            (rate * wait_s, rate * service_s, wait_s, service_s)
+        }
+        None => {
+            let backlog = input.backlog as f64;
+            (
+                backlog,
+                input.uncached as f64,
+                backlog / rate,
+                input.uncached as f64 / rate,
+            )
+        }
+    };
+    let exposed_pull_s = if pull_s <= 0.0 {
+        0.0
+    } else {
+        (pull_s - wait_s).max(0.0)
+    };
+    let exposed_pull_tokens = rate * exposed_pull_s;
+    let l1_bonus_tokens = match input.gpu_hit {
+        Some(gpu) if gpu > 0 && params.l1_affinity_bonus_ms > 0.0 => {
+            let frac = if input.cached > 0 {
+                gpu.min(input.cached) as f64 / input.cached as f64
+            } else {
+                1.0
+            };
+            rate * (params.l1_affinity_bonus_ms / 1000.0) * frac
+        }
+        _ => 0.0,
+    };
+    CandidateCost {
+        backlog,
+        uncached: own,
+        pull_s,
+        exposed_pull_s,
+        exposed_pull_tokens,
+        copy_tokens,
+        total: backlog + own + exposed_pull_tokens + copy_tokens - l1_bonus_tokens,
+        wait_s,
+        service_s,
+    }
+}
+
 /// The placement cost of every candidate, in the order of `inputs`.
 fn placement_costs(params: &PlacementCostParams, inputs: &[CostInput<'_>]) -> Vec<CandidateCost> {
     inputs
         .iter()
-        .map(|input| {
-            placement_cost_queued(
-                params,
-                input.backlog,
-                input.uncached,
-                input.pulled,
-                input.pull_queued,
-                input.wait,
-            )
-        })
+        .map(|input| placement_cost_for_input(params, input))
         .collect()
 }
 
@@ -1231,6 +1509,9 @@ mod placement_cost_tests {
             wait: None,
             bound_s: None,
             forecast_off: false,
+            cached: local_hit.saturating_add(pulled),
+            gpu_hit: None,
+            backlog_s: None,
         }
     }
 
@@ -2314,6 +2595,9 @@ mod placement_cost_tests {
                     }),
                     bound_s: None,
                     forecast_off: false,
+                    cached: 0,
+                    gpu_hit: None,
+                    backlog_s: None,
                 })
                 .collect();
             let (a, b) = (select_min_cost(&r, &inputs), select_min_cost(&p, &inputs));
@@ -2336,5 +2620,226 @@ mod placement_cost_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn l2_single_copy_disables_copy_price_even_with_auto() {
+        let p = PlacementCostParams {
+            copy_price: 4.6,
+            copy_price_mode: CopyPriceMode::Auto {
+                min: 4.6,
+                max: 1000.0,
+            },
+            l2_single_copy: true,
+            fetch_fixed_ms: 8.0,
+            fetch_ms_per_100k_tokens: 2.0,
+            prefill_rate_tokens_per_s: 85_000.0,
+            ..PlacementCostParams::default()
+        };
+        let auto = AutoPriceInputs {
+            elapsed_s: 500.0,
+            n_p: 24,
+            n_active: 7040,
+            busy: Some(1.0),
+            inflight: Some(293.0),
+            r_hat: Some(85_000.0),
+        };
+        let (resolved, res) = p.resolved(&auto);
+        assert_eq!(resolved.copy_price, 0.0);
+        assert_eq!(res.copy_price_used, 0.0);
+        assert_eq!(res.copy_price_mode, "l2_single_copy");
+
+        // Overloaded L2-only owner vs idle peer: with l2_single_copy=true,
+        // lambda=0 lets the request move freely to the idle peer!
+        let inputs = [
+            CostInput {
+                worker: "http://p0",
+                backlog: 20_000,
+                local_hit: 125_000,
+                uncached: 2_000,
+                pulled: 0,
+                pull_queued: 0,
+                wait: None,
+                bound_s: None,
+                forecast_off: false,
+                cached: 125_000,
+                gpu_hit: Some(0),
+                backlog_s: None,
+            },
+            CostInput {
+                worker: "http://p1",
+                backlog: 0,
+                local_hit: 0,
+                uncached: 2_000,
+                pulled: 125_000,
+                pull_queued: 0,
+                wait: None,
+                bound_s: None,
+                forecast_off: false,
+                cached: 125_000,
+                gpu_hit: Some(0),
+                backlog_s: None,
+            },
+        ];
+        let sel = select_min_cost(&resolved, &inputs);
+        assert_eq!(sel.chosen, 1, "idle rank must win when lambda=0");
+        assert_eq!(sel.costs[1].copy_tokens, 0.0);
+    }
+
+    #[test]
+    fn l1_vs_l2_affinity_prefers_hot_l1_when_light_and_yields_when_loaded() {
+        let p = PlacementCostParams {
+            prefill_rate_tokens_per_s: 85_000.0,
+            fetch_fixed_ms: 8.0,
+            fetch_ms_per_100k_tokens: 2.0,
+            l2_single_copy: true,
+            l2_restore_fixed_ms: 6.0,
+            l2_restore_ms_per_100k_tokens: 2.0,
+            l1_affinity_bonus_ms: 3.0,
+            ..PlacementCostParams::default()
+        };
+        // Case A: Both p0 (hot GPU L1) and p1 (L2-only) are idle -> p0 wins (0 ms restore + L1 bonus).
+        let light = [
+            CostInput {
+                worker: "http://p0",
+                backlog: 0,
+                local_hit: 100_000,
+                uncached: 2_000,
+                pulled: 0,
+                pull_queued: 0,
+                wait: None,
+                bound_s: None,
+                forecast_off: false,
+                cached: 100_000,
+                gpu_hit: Some(100_000),
+                backlog_s: None,
+            },
+            CostInput {
+                worker: "http://p1",
+                backlog: 0,
+                local_hit: 100_000,
+                uncached: 2_000,
+                pulled: 0,
+                pull_queued: 0,
+                wait: None,
+                bound_s: None,
+                forecast_off: false,
+                cached: 100_000,
+                gpu_hit: Some(0),
+                backlog_s: None,
+            },
+        ];
+        let sel_light = select_min_cost(&p, &light);
+        assert_eq!(sel_light.chosen, 0, "hot GPU L1 rank must win when idle");
+        assert_eq!(sel_light.costs[0].pull_s, 0.0);
+        assert!(sel_light.costs[1].pull_s > 0.007, "L2-only pays H2D restore");
+
+        // Case B: p0 (hot GPU L1) has 100ms backlog while p2 (cold, pulls from L2) is idle -> p2 wins!
+        let loaded = [
+            CostInput {
+                backlog: 8_500, // 100 ms at 85k tok/s
+                ..light[0]
+            },
+            CostInput {
+                worker: "http://p2",
+                backlog: 0,
+                local_hit: 0,
+                uncached: 2_000,
+                pulled: 100_000,
+                pull_queued: 0,
+                wait: None,
+                bound_s: None,
+                forecast_off: false,
+                cached: 100_000,
+                gpu_hit: Some(0),
+                backlog_s: None,
+            },
+        ];
+        let sel_loaded = select_min_cost(&p, &loaded);
+        assert_eq!(
+            sel_loaded.chosen, 1,
+            "overloaded GPU L1 rank must yield to idle peer pulling from shared L2"
+        );
+    }
+
+    #[test]
+    fn prefill_time_model_accounts_for_cached_and_uncached_tokens_and_drains() {
+        let m = PrefillTimeModel::v41_gb300();
+        assert!(m.is_active());
+        assert_eq!(m.prefill_time_s(0, 200_000, 85_000.0), 0.0);
+
+        // Same uncached q=2000, huge cached prefix c=500K takes much longer than c=10K.
+        let t_small_c = m.prefill_time_s(2_000, 10_000, 85_000.0);
+        let t_large_c = m.prefill_time_s(2_000, 500_000, 85_000.0);
+        assert!(
+            t_large_c > t_small_c * 2.0,
+            "500K cached prefix ({t_large_c:.4}s) must cost >2x 10K prefix ({t_small_c:.4}s) at equal q"
+        );
+
+        // CC workload mean (q=4132, c=201211) ~ 50 ms (~83K tok/s/GPU).
+        let t_mean = m.prefill_time_s(4_132, 201_211, 85_000.0);
+        assert!(
+            (0.040..=0.060).contains(&t_mean),
+            "CC mean prefill time should be ~50ms, got {:.1}ms",
+            t_mean * 1000.0
+        );
+
+        // Chunked prefill progress drains strictly monotonically down to 0.
+        let input_tokens = 200_000 + 8_000;
+        let c0 = 200_000;
+        let mut prev = m.remaining_prefill_s(8_000, input_tokens, c0, 85_000.0);
+        assert!((prev - m.prefill_time_s(8_000, c0, 85_000.0)).abs() < 1e-12);
+        for rem in [6_000, 4_000, 2_000, 0] {
+            let cur = m.remaining_prefill_s(rem, input_tokens, c0, 85_000.0);
+            assert!(cur < prev, "rem={rem}: {cur} must be < {prev}");
+            prev = cur;
+        }
+        assert_eq!(prev, 0.0);
+
+        // Candidate selection uses predicted backlog_s (true prefill seconds), NOT raw uncached tokens!
+        // p0 has 2,000 uncached backlog over 500K cached (wait_s = 0.041s);
+        // p1 has 3,000 uncached backlog over 0 cached (wait_s = 0.025s).
+        // Raw uncached tokens would wrongly pick p0 (2000 < 3000), while prefill_time_model picks p1!
+        let p = PlacementCostParams {
+            prefill_rate_tokens_per_s: 85_000.0,
+            l2_single_copy: true,
+            prefill_time_model: m,
+            ..PlacementCostParams::default()
+        };
+        let inputs = [
+            CostInput {
+                worker: "http://p0",
+                backlog: 2_000,
+                local_hit: 0,
+                uncached: 2_000,
+                pulled: 0,
+                pull_queued: 0,
+                wait: None,
+                bound_s: None,
+                forecast_off: false,
+                cached: 0,
+                gpu_hit: None,
+                backlog_s: Some(m.prefill_time_s(2_000, 500_000, 85_000.0)),
+            },
+            CostInput {
+                worker: "http://p1",
+                backlog: 3_000,
+                local_hit: 0,
+                uncached: 2_000,
+                pulled: 0,
+                pull_queued: 0,
+                wait: None,
+                bound_s: None,
+                forecast_off: false,
+                cached: 0,
+                gpu_hit: None,
+                backlog_s: Some(m.prefill_time_s(3_000, 0, 85_000.0)),
+            },
+        ];
+        let sel = select_min_cost(&p, &inputs);
+        assert_eq!(
+            sel.chosen, 1,
+            "prefill_time_model must pick p1 (shorter true prefill wait) despite higher raw uncached tokens"
+        );
     }
 }

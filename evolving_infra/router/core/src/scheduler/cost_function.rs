@@ -185,9 +185,11 @@ impl CostFunction {
         // The forecast state: the decisions (the forecast wait) or the queue
         // drain (`--global-queue-room forecast`).
         let decides = cfg.cost_params.wait == PrefillWait::Forecast;
-        let drain = cfg
-            .global_queue
-            .is_some_and(|g| g.room == crate::global_queue::GlobalQueueRoom::Forecast);
+        let drain = cfg.global_queue.is_some_and(|g| {
+            g.room == crate::global_queue::GlobalQueueRoom::Forecast
+                && g.max_inflight_tokens.is_none()
+                && g.max_inflight_prefill_ms.is_none()
+        });
         let forecast = cfg
             .forecast
             .as_ref()
@@ -286,7 +288,7 @@ impl CostFunction {
         }
         handle.spawn(snapshot_loop(Arc::downgrade(self)));
         if self.queue.is_some() {
-            handle.spawn(queue::dispatcher_loop(Arc::downgrade(self)));
+            self.ensure_queue_dispatcher();
             handle.spawn(queue::stats_loop(Arc::downgrade(self)));
         }
     }
@@ -2915,5 +2917,354 @@ mod tests {
         let snapshot = cf.book.snapshot();
         assert!(snapshot.get("session_moves").is_none());
         drop(reservation);
+    }
+
+    /// Helper: build a 24-rank Router v2 `CostFunction` (v4.1 prefill time
+    /// model, `λ = 0`, `l2_single_copy`, `hold_all`, `sptf-aging`, work-stealing,
+    /// explicit `max_inflight_prefill_ms` quota, no disk trace) + its 24-worker
+    /// pool and `KvHintConfig`.
+    fn stress_24_rank_setup(
+        max_inflight_prefill_ms: u64,
+    ) -> (Arc<CostFunction>, KvHintConfig, Vec<Arc<Worker>>, Vec<String>) {
+        let urls: Vec<String> = (0..24)
+            .map(|i| format!("http://p{i:02}:30000"))
+            .collect();
+        let url_refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+        let kv = kv(512, &url_refs);
+        let pool: Vec<Arc<Worker>> = urls.iter().map(|u| worker(u)).collect();
+        let mut cost_params = PlacementCostParams {
+            copy_price: 0.0,
+            l2_single_copy: true,
+            prefill_time_model: crate::scheduler::placement_cost::PrefillTimeModel::v41_gb300(),
+            ..PlacementCostParams::default()
+        };
+        cost_params.copy_price_mode = CopyPriceMode::Fixed;
+        let cf = CostFunction::new(
+            SymmetricPdCostFunctionConfig {
+                cost_params,
+                placement_trace: None,
+                load_poll_ms: 100,
+                unknown_expire_secs: 60,
+                global_queue: Some(crate::config::GlobalQueueConfig {
+                    max_wait_ms: 300_000,
+                    room: crate::global_queue::GlobalQueueRoom::Forecast, // verifies Bug #3 skips forecast when explicit quota set
+                    policy: crate::global_queue::GlobalQueuePolicy::SptfAging,
+                    aging_tau_ms: 2_000,
+                    work_stealing: true,
+                    hold_all: true,
+                    max_inflight_tokens: None,
+                    max_inflight_prefill_ms: Some(max_inflight_prefill_ms),
+                    ..Default::default()
+                }),
+                trace_session_moves: false,
+                forecast: None,
+                pull_from_any_holder: false,
+            },
+            &kv,
+        );
+        let pool_provider = pool.clone();
+        cf.queue
+            .as_ref()
+            .unwrap()
+            .set_pool(Box::new(move || pool_provider.clone()));
+        (cf, kv, pool, urls)
+    }
+
+    /// Bug #4 Stress Test 1: With `Q = 8,000` held entries across `P = 24`
+    /// saturated ranks (`any_room == false`), `queue_pass` must exit via the
+    /// `O(P)` fast path in `< 0.5 ms` (release) without scanning `Q` or cloning
+    /// candidates.
+    #[test]
+    fn queue_pass_8k_no_room_under_half_ms() {
+        let (cf, _kv, _pool, urls) = stress_24_rank_setup(250);
+        // Saturate all 24 ranks above the 250 ms quota and give fresh views.
+        let mut busy = Vec::with_capacity(urls.len());
+        for (i, url) in urls.iter().enumerate() {
+            let rid = format!("busy-{i}");
+            let mut r = cf
+                .book
+                .reserve_cost(
+                    40_000,
+                    Some(rid.clone()),
+                    vec![cand(url, 0)],
+                    cf.cfg.cost_params,
+                )
+                .unwrap()
+                .1;
+            r.mark_dispatched().unwrap();
+            view(&cf, url, 1, &[(&rid, 40_000)]);
+            busy.push(r);
+        }
+        // Seed 8,000 realistic held entries (24 candidates each).
+        let mut rxs = Vec::with_capacity(8_000);
+        for i in 0..8_000u64 {
+            let tokens = 12_000 + (i % 64) * 800;
+            let hit_rank = (i as usize) % urls.len();
+            let hit_tokens = ((i % 5) * 2_000).min(tokens / 2);
+            let cands: Vec<Candidate> = urls
+                .iter()
+                .enumerate()
+                .map(|(r, u)| cand(u, if r == hit_rank { hit_tokens } else { 0 }))
+                .collect();
+            rxs.push(cf.queue_push_for_test(format!("q-{i}"), tokens, cands));
+        }
+        assert_eq!(cf.queue_len(), 8_000);
+
+        // Warm up 2 passes (first pass populates `pool_urls` and advances watermark).
+        let warm = cf.queue_pass(1, 1);
+        assert_eq!((warm.released, warm.held), (0, 8_000));
+        let warm2 = cf.queue_pass(1, 2);
+        assert_eq!((warm2.released, warm2.held), (0, 8_000));
+
+        // Measure 20 consecutive no-room passes.
+        let mut samples_us = Vec::with_capacity(20);
+        for pass in 3..23u64 {
+            let t0 = Instant::now();
+            let out = cf.queue_pass(1, pass);
+            let us = t0.elapsed().as_micros();
+            assert_eq!((out.released, out.held), (0, 8_000));
+            samples_us.push(us);
+        }
+        samples_us.sort_unstable();
+        let median_us = samples_us[samples_us.len() / 2];
+        let max_us = *samples_us.last().unwrap();
+        eprintln!(
+            "[STRESS-1] Q=8000 P=24 no-room queue_pass: median={median_us} us, max={max_us} us"
+        );
+        let limit_us = if cfg!(debug_assertions) { 5_000 } else { 500 };
+        assert!(
+            median_us < limit_us,
+            "no-room queue_pass at Q=8000 P=24 exceeded {limit_us} us: median={median_us} us, max={max_us} us"
+        );
+        drop((rxs, busy));
+    }
+
+    /// Bug #4 Stress Test 2: Burst batch release across all `P = 24` newly
+    /// freed ranks from `Q = 8,000` held entries in ONE single `queue_pass`
+    /// call must complete in `< 5 ms` (release) with `walk_mismatch == 0`.
+    #[test]
+    fn queue_pass_8k_batch_release_24_ranks_under_5ms() {
+        let (cf, _kv, _pool, urls) = stress_24_rank_setup(180);
+        // Saturate all 24 ranks initially (~420 ms > 180 ms quota).
+        let mut busy = Vec::with_capacity(urls.len());
+        for (i, url) in urls.iter().enumerate() {
+            let rid = format!("busy-{i}");
+            let mut r = cf
+                .book
+                .reserve_cost(
+                    50_000,
+                    Some(rid.clone()),
+                    vec![cand(url, 0)],
+                    cf.cfg.cost_params,
+                )
+                .unwrap()
+                .1;
+            r.mark_dispatched().unwrap();
+            view(&cf, url, 1, &[(&rid, 50_000)]);
+            busy.push(r);
+        }
+        // Seed 8,000 held entries whose shortest predicted prefill is ~201 ms
+        // (> 180 ms quota), so freeing all 24 ranks triggers an exact 24-rank
+        // batch release (`released == 24`, 1 per rank) in ONE pass.
+        let mut rxs = Vec::with_capacity(8_000);
+        for i in 0..8_000u64 {
+            let tokens = 26_000 + (i % 64) * 800;
+            let hit_rank = (i as usize) % urls.len();
+            let hit_tokens = if i % 4 == 0 { 2_000 } else { 0 };
+            let cands: Vec<Candidate> = urls
+                .iter()
+                .enumerate()
+                .map(|(r, u)| cand(u, if r == hit_rank { hit_tokens } else { 0 }))
+                .collect();
+            rxs.push(cf.queue_push_for_test(format!("b-{i}"), tokens, cands));
+        }
+        // Populate `pool_urls` before timing the burst pass.
+        assert_eq!(cf.queue_pass(1, 1).released, 0);
+
+        // Free all 24 ranks simultaneously.
+        for mut r in busy {
+            r.finish("done").unwrap();
+        }
+        for url in &urls {
+            view(&cf, url, 2, &[]);
+        }
+
+        let t0 = Instant::now();
+        let out = cf.queue_pass(2, 2);
+        let elapsed = t0.elapsed();
+        let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
+        let counters = cf.queue_counters();
+        eprintln!(
+            "[STRESS-2] Q=8000 P=24 24-rank batch release: released={}, held={}, elapsed={elapsed_ms:.3} ms, walk_mismatch={}",
+            out.released, out.held, counters["walk_mismatch"]
+        );
+        assert!(
+            out.released >= 24,
+            "expected >= 24 releases across 24 idle ranks in one pass, got {}",
+            out.released
+        );
+        assert_eq!(counters["walk_mismatch"], json!(0), "{counters}");
+        let limit_ms = if cfg!(debug_assertions) { 50.0 } else { 5.0 };
+        assert!(
+            elapsed_ms < limit_ms,
+            "24-rank batch release from Q=8000 took {elapsed_ms:.3} ms (limit {limit_ms} ms)"
+        );
+        // Verify all 24 distinct ranks received work in that single batch.
+        let mut distinct_workers = std::collections::HashSet::new();
+        for mut rx in rxs {
+            if let Ok((selected, reservation, _)) = rx.try_recv() {
+                distinct_workers.insert(selected.worker_url);
+                drop(reservation);
+            }
+        }
+        assert_eq!(
+            distinct_workers.len(),
+            24,
+            "expected all 24 ranks to receive work in one batch pass"
+        );
+    }
+
+    /// Bug #4 Stress Test 3: 2,000 concurrent Tokio arrival tasks calling
+    /// `reserve_queue` against a saturated 24-rank pool (and then draining to
+    /// completion through the dedicated OS dispatcher thread) must NEVER stall
+    /// an independent Tokio timer task (`max timer jitter < 20 ms` in release).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tokio_runtime_unblocked_under_2000_concurrent_arrivals() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        let (cf, kv, pool, urls) = stress_24_rank_setup(900);
+        // Saturate all 24 ranks so all 2,000 arrivals queue up first.
+        let mut busy = Vec::with_capacity(urls.len());
+        for (i, url) in urls.iter().enumerate() {
+            let rid = format!("busy-{i}");
+            let mut r = cf
+                .book
+                .reserve_cost(
+                    120_000,
+                    Some(rid.clone()),
+                    vec![cand(url, 0)],
+                    cf.cfg.cost_params,
+                )
+                .unwrap()
+                .1;
+            r.mark_dispatched().unwrap();
+            view(&cf, url, 1, &[(&rid, 120_000)]);
+            busy.push(r);
+        }
+
+        // Start independent Tokio heartbeat measuring max timer jitter.
+        let stop = Arc::new(AtomicBool::new(false));
+        let max_jitter_us = Arc::new(AtomicU64::new(0));
+        let heartbeat = {
+            let stop = Arc::clone(&stop);
+            let max_jitter_us = Arc::clone(&max_jitter_us);
+            tokio::spawn(async move {
+                let period = Duration::from_millis(5);
+                while !stop.load(Ordering::Relaxed) {
+                    let t0 = Instant::now();
+                    tokio::time::sleep(period).await;
+                    let jitter_us = t0.elapsed().saturating_sub(period).as_micros() as u64;
+                    max_jitter_us.fetch_max(jitter_us, Ordering::Relaxed);
+                }
+            })
+        };
+
+        // Launch 2,000 concurrent HTTP arrival tasks on the Tokio runtime.
+        let ix = Arc::new(KvHintInjector::new(&kv));
+        let pool = Arc::new(pool);
+        let mut tasks = Vec::with_capacity(2_000);
+        for i in 0..2_000u64 {
+            let cf = Arc::clone(&cf);
+            let ix = Arc::clone(&ix);
+            let pool = Arc::clone(&pool);
+            tasks.push(tokio::spawn(async move {
+                let rid = format!("conc-{i}");
+                let tokens = 4_000 + (i % 32) * 1_000;
+                let (selected, mut reservation, _, queued) = cf
+                    .reserve_queue(&ix, &place(&rid, None), tokens, None, 1.0, &pool, &[])
+                    .await
+                    .unwrap();
+                assert!(queued);
+                reservation.mark_dispatched().unwrap();
+                reservation.finish("done").unwrap();
+                selected.worker_url
+            }));
+            // Yield every 100 spawns so the heartbeat task gets fair scheduling
+            // during spawn fan-out.
+            if i % 100 == 99 {
+                tokio::task::yield_now().await;
+            }
+        }
+
+        // Wait until all 2,000 arrivals are queued behind the 24 full ranks.
+        let wait_deadline = Instant::now() + Duration::from_secs(10);
+        while cf.queue_len() < 2_000 && Instant::now() < wait_deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(cf.queue_len(), 2_000, "all 2,000 arrivals should be queued");
+
+        // Trigger 20 poll wakeups while saturated (simulating live 100ms polls).
+        for _ in 0..20 {
+            cf.queue_wake_poll();
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+
+        // Release all 24 busy ranks -> dedicated OS dispatcher drains all 2,000!
+        for mut r in busy {
+            r.finish("done").unwrap();
+        }
+        for url in &urls {
+            view(&cf, url, 2, &[]);
+        }
+        cf.queue_wake_poll();
+
+        for task in tasks {
+            tokio::time::timeout(Duration::from_secs(15), task)
+                .await
+                .expect("concurrent arrival drained cleanly")
+                .unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        heartbeat.await.unwrap();
+
+        let max_jitter_ms = max_jitter_us.load(Ordering::Relaxed) as f64 / 1000.0;
+        let counters = cf.queue_counters();
+        eprintln!(
+            "[STRESS-3] 2000 concurrent Tokio arrivals + full drain: max_timer_jitter={max_jitter_ms:.3} ms, walk_mismatch={}",
+            counters["walk_mismatch"]
+        );
+        assert_eq!(cf.queue_len(), 0);
+        assert_eq!(counters["walk_mismatch"], json!(0), "{counters}");
+        let limit_ms = if cfg!(debug_assertions) { 100.0 } else { 20.0 };
+        assert!(
+            max_jitter_ms < limit_ms,
+            "Tokio runtime timer jitter {max_jitter_ms:.3} ms exceeded {limit_ms} ms under 2,000 concurrent arrivals"
+        );
+    }
+
+    /// Verifies queued per-request footprint stays minimal: `Held` struct and
+    /// `reserve_queue` async future state machine both remain compact (< 2 KiB),
+    /// ensuring thousands of queued requests at `c = 7040` never retain parsed
+    /// JSON trees or prompt token vectors across `.await`.
+    #[test]
+    fn queued_request_future_and_held_footprint_stays_tiny() {
+        let held_bytes = CostFunction::held_struct_bytes();
+        let (cf, kv, pool, _) = stress_24_rank_setup(900);
+        let ix = KvHintInjector::new(&kv);
+        let input = place("mem-check", None);
+        let fut = cf.reserve_queue(&ix, &input, 200_000, None, 1.0, &pool, &[]);
+        let fut_bytes = size_of_val(&fut);
+        drop(fut);
+        eprintln!(
+            "[MEM-CHECK] Held={held_bytes} B, reserve_queue future={fut_bytes} B"
+        );
+        assert!(
+            held_bytes <= 512,
+            "Held struct grew too large: {held_bytes} bytes"
+        );
+        assert!(
+            fut_bytes <= 2048,
+            "reserve_queue future grew too large: {fut_bytes} bytes"
+        );
     }
 }

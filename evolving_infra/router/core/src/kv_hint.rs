@@ -453,7 +453,12 @@ impl KvHintInjector {
                     .and_then(|n| u32::try_from(n).ok())
                     .unwrap_or(0)
             };
-            let expected = tier("cpu").max(tier("gpu"));
+            let expected = tier("cpu")
+                .max(tier("gpu"))
+                .max(tier("l2"))
+                .max(tier("l1"))
+                .max(tier("tokens"))
+                .max(tier("matched_tokens"));
             if expected == 0 {
                 continue;
             }
@@ -484,7 +489,48 @@ impl KvHintInjector {
             .iter()
             .filter_map(|(id, summary)| {
                 let instance = self.instances.get(&id.parse::<u64>().ok()?)?;
-                let gpu = u32::try_from(summary.get("gpu")?.as_u64()?).ok()?;
+                let explicit_gpu = summary
+                    .get("gpu")
+                    .or_else(|| summary.get("l1"))
+                    .and_then(|v| v.as_u64())
+                    .and_then(|n| u32::try_from(n).ok());
+                let gpu = match explicit_gpu {
+                    Some(g) => g,
+                    None => {
+                        // Optional tier tag (`"tier": "l1"|"l2"` or `"is_gpu_l1": bool`):
+                        // when present without an explicit `gpu`/`l1` token count, resolve
+                        // L1 to the instance's matched count and L2 to explicit 0 GPU hit.
+                        let is_l1 = if let Some(t) = summary.get("tier").and_then(Value::as_str) {
+                            if t.eq_ignore_ascii_case("l1")
+                                || t.eq_ignore_ascii_case("gpu")
+                                || t.eq_ignore_ascii_case("hbm")
+                            {
+                                Some(true)
+                            } else if t.eq_ignore_ascii_case("l2")
+                                || t.eq_ignore_ascii_case("cpu")
+                                || t.eq_ignore_ascii_case("cpu_pinned")
+                                || t.eq_ignore_ascii_case("dram")
+                            {
+                                Some(false)
+                            } else {
+                                None
+                            }
+                        } else {
+                            summary.get("is_gpu_l1").and_then(Value::as_bool)
+                        }?;
+                        if is_l1 {
+                            summary
+                                .get("tokens")
+                                .or_else(|| summary.get("matched_tokens"))
+                                .or_else(|| summary.get("cpu"))
+                                .or_else(|| summary.get("l2"))
+                                .and_then(Value::as_u64)
+                                .and_then(|n| u32::try_from(n).ok())?
+                        } else {
+                            0
+                        }
+                    }
+                };
                 Some((slot_key(&instance.url, instance.dp_rank), gpu))
             })
             .collect()
@@ -1112,5 +1158,23 @@ mod tests {
         assert_eq!(extract_cache_salt(&json!({"cache_salt": ""})), None);
         assert_eq!(extract_cache_salt(&json!({"cache_salt": 5})), None);
         assert_eq!(extract_cache_salt(&json!({"prompt": "x"})), None);
+    }
+
+    #[test]
+    fn parses_optional_l1_l2_and_is_gpu_l1_tier_fields() {
+        let inj = injector(256, 0);
+        let ans = answer(
+            &inj,
+            json!({"instances": {
+                "1": {"l1": 8192, "l2": 16384},
+                "2": {"tokens": 12288, "tier": "l2"}
+            }}),
+        );
+        assert_eq!(ans.candidates.len(), 2);
+        assert_eq!(ans.candidates[0].expected_hit_tokens, 16384);
+        assert_eq!(ans.candidates[1].expected_hit_tokens, 12288);
+        assert_eq!(ans.observed_gpu_hits.get("http://a:30000"), Some(&8192));
+        // Explicitly tagged L2-only instance reports 0 GPU L1 hit (not absent).
+        assert_eq!(ans.observed_gpu_hits.get("http://b:30000"), Some(&0));
     }
 }

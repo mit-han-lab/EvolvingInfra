@@ -89,6 +89,428 @@ impl Ingress {
     }
 }
 
+/// Streaming zero-`Value` field parser for `prompt` / `input_ids`:
+/// reads a flat non-empty array of `u32` directly into `Vec<u32>` (4 B/tok vs
+/// 32+ B/tok for `serde_json::Value`), records string byte length for text
+/// fallback estimation, and skips all other shapes with zero heap allocations.
+enum FastTokenField {
+    Ids(Vec<u32>),
+    TextLen(usize),
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for FastTokenField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct TokenVisitor;
+        impl<'de> serde::de::Visitor<'de> for TokenVisitor {
+            type Value = FastTokenField;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("token-id array, string, or arbitrary JSON value")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(FastTokenField::TextLen(v.len()))
+            }
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut ids = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                let mut valid = true;
+                while let Some(elem) = seq.next_element::<FastU32Elem>()? {
+                    if valid {
+                        match elem.0 {
+                            Some(id) => ids.push(id),
+                            None => {
+                                valid = false;
+                                ids = Vec::new();
+                            }
+                        }
+                    }
+                }
+                if valid && !ids.is_empty() {
+                    Ok(FastTokenField::Ids(ids))
+                } else {
+                    Ok(FastTokenField::Other)
+                }
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(FastTokenField::Other)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(FastTokenField::Other)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(FastTokenField::Other)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(FastTokenField::Other)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(FastTokenField::Other)
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(FastTokenField::Other)
+            }
+        }
+        deserializer.deserialize_any(TokenVisitor)
+    }
+}
+
+struct FastU32Elem(Option<u32>);
+
+impl<'de> serde::Deserialize<'de> for FastU32Elem {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ElemVisitor;
+        impl<'de> serde::de::Visitor<'de> for ElemVisitor {
+            type Value = FastU32Elem;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("token id integer or ignored JSON value")
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(FastU32Elem(u32::try_from(v).ok()))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(FastU32Elem(u32::try_from(v).ok()))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(FastU32Elem(None))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(FastU32Elem(None))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(FastU32Elem(None))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(FastU32Elem(None))
+            }
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(FastU32Elem(None))
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(FastU32Elem(None))
+            }
+        }
+        deserializer.deserialize_any(ElemVisitor)
+    }
+}
+
+enum FastRidField {
+    Missing,
+    Valid(String),
+    Invalid,
+}
+
+impl Default for FastRidField {
+    fn default() -> Self {
+        Self::Missing
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for FastRidField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct RidVisitor;
+        impl<'de> serde::de::Visitor<'de> for RidVisitor {
+            type Value = FastRidField;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("optional nonempty string rid")
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(FastRidField::Missing)
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                if v.is_empty() {
+                    Ok(FastRidField::Invalid)
+                } else {
+                    Ok(FastRidField::Valid(v.to_string()))
+                }
+            }
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                if v.is_empty() {
+                    Ok(FastRidField::Invalid)
+                } else {
+                    Ok(FastRidField::Valid(v))
+                }
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(FastRidField::Invalid)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(FastRidField::Invalid)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(FastRidField::Invalid)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(FastRidField::Invalid)
+            }
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(FastRidField::Invalid)
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(FastRidField::Invalid)
+            }
+        }
+        deserializer.deserialize_any(RidVisitor)
+    }
+}
+
+#[derive(Default)]
+struct OptString(Option<String>);
+
+impl<'de> serde::Deserialize<'de> for OptString {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = OptString;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("optional string")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(OptString(Some(v.to_string())))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(OptString(Some(v)))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(OptString(None))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptString(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OptString(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OptString(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptString(None))
+            }
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(OptString(None))
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(OptString(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Default)]
+struct OptU32(Option<u32>);
+
+impl<'de> serde::Deserialize<'de> for OptU32 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = OptU32;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("optional u32")
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(OptU32(u32::try_from(v).ok()))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(OptU32(u32::try_from(v).ok()))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptU32(None))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptU32(None))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(OptU32(None))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(OptU32(None))
+            }
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(OptU32(None))
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(OptU32(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct FastCompletionsWire {
+    #[serde(default)]
+    rid: FastRidField,
+    #[serde(default)]
+    prompt: Option<FastTokenField>,
+    #[serde(default)]
+    input_ids: Option<FastTokenField>,
+    #[serde(default)]
+    text: OptString,
+    #[serde(default)]
+    cache_salt: OptString,
+    #[serde(default)]
+    session_id: OptString,
+    #[serde(default)]
+    turn: OptU32,
+}
+
+struct FastCompletionsMeta {
+    rid: String,
+    prompt_ids: Option<Vec<u32>>,
+    text_prompt_len: Option<u64>,
+    cache_salt: Option<String>,
+    session_id: Option<String>,
+    turn: Option<u32>,
+}
+
+/// Zero-`Value` ingress parser for `/v1/completions` and `/generate` under
+/// `symmetric_pd`: extracts token IDs directly into `Vec<u32>` without ever
+/// building a 32-byte/token `serde_json::Value::Array` tree.
+fn parse_spd_completions_meta(
+    body: &mut Bytes,
+    ingress: Ingress,
+) -> Result<FastCompletionsMeta, ApiError> {
+    let wire: FastCompletionsWire = serde_json::from_slice(body).map_err(|_| {
+        ApiError::BadRequest("invalid request: body must be a JSON object".into())
+    })?;
+    let rid = match wire.rid {
+        FastRidField::Valid(r) => r,
+        FastRidField::Missing => {
+            let generated = format!("rid_{}", uuid::Uuid::new_v4().simple());
+            let rid_val = serde_json::Value::String(generated.clone());
+            let has_null_rid_key = body.windows(5).any(|w| w == b"\"rid\"");
+            if !has_null_rid_key {
+                if let Some(patched) = crate::backend::sglang::request::append_json_fields(
+                    body,
+                    &[("rid", &rid_val)],
+                ) {
+                    *body = patched;
+                } else {
+                    let mut val: serde_json::Value =
+                        serde_json::from_slice(body).map_err(|_| {
+                            ApiError::BadRequest(
+                                "invalid request: body must be a JSON object".into(),
+                            )
+                        })?;
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("rid".into(), rid_val);
+                    }
+                    *body = Bytes::from(
+                        serde_json::to_vec(&val).map_err(|e| ApiError::Internal(e.into()))?,
+                    );
+                }
+            } else {
+                let mut val: serde_json::Value = serde_json::from_slice(body).map_err(|_| {
+                    ApiError::BadRequest("invalid request: body must be a JSON object".into())
+                })?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("rid".into(), rid_val);
+                }
+                *body = Bytes::from(
+                    serde_json::to_vec(&val).map_err(|e| ApiError::Internal(e.into()))?,
+                );
+            }
+            generated
+        }
+        FastRidField::Invalid => {
+            return Err(ApiError::BadRequest(
+                "rid must be a nonempty string".into(),
+            ));
+        }
+    };
+    let primary = match ingress {
+        Ingress::Completions => wire.prompt,
+        Ingress::Generate => wire.input_ids,
+        Ingress::Chat => None,
+    };
+    let fallback_text = wire.text.0.map(|s| s.len());
+    let (prompt_ids, primary_text) = match primary {
+        Some(FastTokenField::Ids(ids)) => (Some(ids), None),
+        Some(FastTokenField::TextLen(n)) => (None, Some(n)),
+        _ => (None, None),
+    };
+    let text_prompt_len = fallback_text
+        .or(primary_text)
+        .map(|n| (n as u64).div_ceil(4).max(1));
+    let cache_salt = wire.cache_salt.0.filter(|s| !s.is_empty());
+    Ok(FastCompletionsMeta {
+        rid,
+        prompt_ids,
+        text_prompt_len,
+        cache_salt,
+        session_id: wire.session_id.0,
+        turn: wire.turn.0,
+    })
+}
+
 /// A single flat array of token ids. Text prompts, string arrays and nested
 /// (batched) arrays return `None` — the engine handles those shapes; the
 /// router just loses token-aware routing for them.
@@ -167,146 +589,189 @@ async fn dispatch(
         .get(&model_id)
         .ok_or_else(|| ApiError::ModelNotFound(model_str.clone()))?;
 
-    // Parse the body when anything downstream wants to look inside it:
-    // token-aware routing, the kv-pull-hint query (token ids + cache_salt),
-    // symmetric P/D placement (hits + backlog need the ids), or PD bootstrap
-    // injection. Load-only plain-mode deployments skip the parse entirely,
-    // mirroring the chat route.
-    let want_value = headers.contains_key(crate::agent_identity::CONTEXT_HEADER)
-        || policy.needs_request_tokens()
-        || ctx.decode_tokens.is_some()
-        || ctx.kv_hint.is_some()
-        || ctx.symmetric_pd.is_some()
-        || ctx.late_bind.is_some()
-        || ctx.kv_sessions.is_some()
-        || ctx.config.proxy.image_layout.is_some();
-    let mut request_value: Option<serde_json::Value> = if want_value {
-        Some(serde_json::from_slice(&body).map_err(|_| {
-            ApiError::BadRequest("invalid request: body must be a JSON object".into())
-        })?)
-    } else {
-        None
-    };
-    if crate::agent_identity::apply(&headers, request_value.as_mut())? {
-        // Plain-mode forwarding can keep the original bytes, so synchronize
-        // them when a header-only client needed its RID inserted.
-        body = Bytes::from(
-            serde_json::to_vec(&request_value).map_err(|e| ApiError::Internal(e.into()))?,
-        );
-    }
-    ensure_progress_rid(&ctx, request_value.as_mut())?;
-    // External role control: the controller's workload sums count this
-    // request from its replies (see `backend::plain_usage`). A native
-    // `/generate` reply has no OpenAI usage and is not counted.
-    let usage_asked = match (ctx.external_workload.as_ref(), request_value.as_mut()) {
-        (Some(_), Some(value))
-            if ctx.symmetric_pd.is_some() && !matches!(ingress, Ingress::Generate) =>
-        {
-            let asked = crate::backend::plain_usage::ask(value, streaming);
-            body =
-                Bytes::from(serde_json::to_vec(value).map_err(|e| ApiError::Internal(e.into()))?);
-            Some(asked)
-        }
-        _ => None,
-    };
-    if ctx.late_bind.is_some() {
-        super::late_d::prepare_request(request_value.as_mut())?;
-    }
-    // `--kv-session-retention`: read the `x-kv-session-context` identity and
-    // refuse a client `kv_session`, before admission. Never touches the rid.
-    let kv_session_identity = if ctx.kv_sessions.is_some() {
-        super::kv_session::ingress(&headers, request_value.as_ref())?
-    } else {
-        None
-    };
+    // Fast zero-`Value` ingress path for `/v1/completions` and `/generate`
+    // under `symmetric_pd`: avoids building a 32-byte/token `serde_json::Value`
+    // tree over 100K-260K token arrays (cutting queued RAM ~20x at c=7040).
+    let fast_spd_ingress = ctx
+        .symmetric_pd
+        .as_ref()
+        .is_some_and(|spd| spd.kv_sessions().is_none())
+        && matches!(ingress, Ingress::Completions | Ingress::Generate)
+        && !headers.contains_key(crate::agent_identity::CONTEXT_HEADER)
+        && ctx.external_workload.is_none()
+        && ctx.late_bind.is_none()
+        && ctx.kv_sessions.is_none()
+        && ctx.config.proxy.image_layout.is_none()
+        && !policy.needs_request_tokens()
+        && ctx.decode_tokens.is_none();
 
-    // Token ids come straight from an array-form `prompt`; unlike chat there
-    // is no router-side tokenization and the ids are engine-equivalent by
-    // definition (the engine reads the same array). They are NOT re-injected
-    // as `input_ids` — the forwarded `prompt` already carries them.
-    let mut prompt_ids: Option<Vec<u32>> =
-        request_value.as_ref().and_then(|v| ingress.token_ids(v));
-    if let (Ingress::Chat, Some(value)) = (ingress, request_value.as_mut()) {
-        // Late D choose binds one request: `n` choices are one engine batch.
-        if value.get("n").and_then(serde_json::Value::as_u64) > Some(1) {
-            return Err(ApiError::LateDBatchUnsupported);
+    let mut request_value: Option<serde_json::Value>;
+    let mut prompt_ids: Option<Vec<u32>>;
+    let usage_asked;
+    let kv_session_identity: Option<crate::agent_identity::RequestIdentity>;
+    let route_cache_salt_owned: Option<String>;
+    let mut spd_rid: Option<String>;
+    let spd_session: (Option<String>, Option<u32>);
+    let fast_text_prompt_len: Option<u64>;
+
+    if fast_spd_ingress {
+        let meta = parse_spd_completions_meta(&mut body, ingress)?;
+        request_value = None;
+        prompt_ids = meta.prompt_ids;
+        usage_asked = None;
+        kv_session_identity = None;
+        route_cache_salt_owned = meta.cache_salt;
+        spd_rid = Some(meta.rid);
+        spd_session = (meta.session_id, meta.turn);
+        fast_text_prompt_len = meta.text_prompt_len;
+    } else {
+        // Parse the body when anything downstream wants to look inside it:
+        // token-aware routing, the kv-pull-hint query (token ids + cache_salt),
+        // symmetric P/D placement (hits + backlog need the ids), or PD bootstrap
+        // injection. Load-only plain-mode deployments skip the parse entirely,
+        // mirroring the chat route.
+        let want_value = headers.contains_key(crate::agent_identity::CONTEXT_HEADER)
+            || policy.needs_request_tokens()
+            || ctx.decode_tokens.is_some()
+            || ctx.kv_hint.is_some()
+            || ctx.symmetric_pd.is_some()
+            || ctx.late_bind.is_some()
+            || ctx.kv_sessions.is_some()
+            || ctx.config.proxy.image_layout.is_some();
+        request_value = if want_value {
+            Some(serde_json::from_slice(&body).map_err(|_| {
+                ApiError::BadRequest("invalid request: body must be a JSON object".into())
+            })?)
+        } else {
+            None
+        };
+        let mut body_dirty = crate::agent_identity::apply(&headers, request_value.as_mut())?;
+        if ensure_progress_rid(&ctx, request_value.as_mut())? {
+            body_dirty = true;
         }
-        let tokens = super::chat::chat_request_tokens(&ctx, &model_id, value, &workers).await;
-        // Engine-equivalent ids ride on every leg as `input_ids`, so the
-        // prefill and each decode candidate skip tokenizing the same prompt.
-        if let (Some(t), Some(obj)) = (tokens.as_ref(), value.as_object_mut()) {
-            if t.engine_equivalent
-                && super::chat::input_ids_safe_to_forward(&serde_json::Value::Object(obj.clone()))
+        // External role control: the controller's workload sums count this
+        // request from its replies (see `backend::plain_usage`). A native
+        // `/generate` reply has no OpenAI usage and is not counted.
+        usage_asked = match (ctx.external_workload.as_ref(), request_value.as_mut()) {
+            (Some(_), Some(value))
+                if ctx.symmetric_pd.is_some() && !matches!(ingress, Ingress::Generate) =>
             {
-                obj.insert("input_ids".to_string(), serde_json::json!(t.ids));
+                let asked = crate::backend::plain_usage::ask(value, streaming);
+                body_dirty = true;
+                Some(asked)
+            }
+            _ => None,
+        };
+        if ctx.late_bind.is_some() && super::late_d::prepare_request(request_value.as_mut())? {
+            body_dirty = true;
+        }
+        if body_dirty {
+            // Keep raw `body` bytes synchronized so dropping `request_value`
+            // before `spd.admit(...).await` never loses router-inserted fields.
+            if let Some(value) = request_value.as_ref() {
                 body = Bytes::from(
-                    serde_json::to_vec(&*obj).map_err(|e| ApiError::Internal(e.into()))?,
+                    serde_json::to_vec(value).map_err(|e| ApiError::Internal(e.into()))?,
                 );
             }
         }
-        prompt_ids = tokens.map(|t| t.ids);
-    }
-    // `--image-layout-config`: a token-id prompt with uploaded screenshots
-    // routes on the engine's radix view (placeholders expanded to the
-    // images' layout pad values), and the forwarded body carries the
-    // `prepared_image_layout` that makes the engine use the same pad values.
-    if let (Some(layout), Some(ids)) = (ctx.config.proxy.image_layout, prompt_ids.as_ref()) {
-        if request_value
-            .as_ref()
-            .is_some_and(|v| v.get("image_data").is_some_and(|d| !d.is_null()))
-        {
-            if let Some(value) = request_value.take() {
-                let ids = ids.clone();
-                let t0 = std::time::Instant::now();
-                // Base64 decode + sha256 of every screenshot: off the async workers.
-                let (value, outcome) = tokio::task::spawn_blocking(move || {
-                    let outcome = layout.prepare(&value, &ids);
-                    (value, outcome)
-                })
-                .await
-                .map_err(|e| ApiError::Internal(e.into()))?;
-                crate::image_layout::record(&outcome, t0.elapsed().as_micros() as u64);
-                let mut value = value;
-                match outcome {
-                    Ok(Some(prepared)) => {
-                        if let Some(inject) = prepared.inject {
-                            if let Some(obj) = value.as_object_mut() {
-                                obj.insert("prepared_image_layout".to_string(), inject);
+        // `--kv-session-retention`: read the `x-kv-session-context` identity and
+        // refuse a client `kv_session`, before admission. Never touches the rid.
+        kv_session_identity = if ctx.kv_sessions.is_some() {
+            super::kv_session::ingress(&headers, request_value.as_ref())?
+        } else {
+            None
+        };
+
+        // Token ids come straight from an array-form `prompt`; unlike chat there
+        // is no router-side tokenization and the ids are engine-equivalent by
+        // definition (the engine reads the same array). They are NOT re-injected
+        // as `input_ids` — the forwarded `prompt` already carries them.
+        prompt_ids = request_value.as_ref().and_then(|v| ingress.token_ids(v));
+        if let (Ingress::Chat, Some(value)) = (ingress, request_value.as_mut()) {
+            // Late D choose binds one request: `n` choices are one engine batch.
+            if value.get("n").and_then(serde_json::Value::as_u64) > Some(1) {
+                return Err(ApiError::LateDBatchUnsupported);
+            }
+            let tokens = super::chat::chat_request_tokens(&ctx, &model_id, value, &workers).await;
+            // Engine-equivalent ids ride on every leg as `input_ids`, so the
+            // prefill and each decode candidate skip tokenizing the same prompt.
+            if let (Some(t), Some(obj)) = (tokens.as_ref(), value.as_object_mut()) {
+                if t.engine_equivalent
+                    && super::chat::input_ids_safe_to_forward(&serde_json::Value::Object(
+                        obj.clone(),
+                    ))
+                {
+                    obj.insert("input_ids".to_string(), serde_json::json!(t.ids));
+                    body = Bytes::from(
+                        serde_json::to_vec(&*obj).map_err(|e| ApiError::Internal(e.into()))?,
+                    );
+                }
+            }
+            prompt_ids = tokens.map(|t| t.ids);
+        }
+        // `--image-layout-config`: a token-id prompt with uploaded screenshots
+        // routes on the engine's radix view (placeholders expanded to the
+        // images' layout pad values), and the forwarded body carries the
+        // `prepared_image_layout` that makes the engine use the same pad values.
+        if let (Some(layout), Some(ids)) = (ctx.config.proxy.image_layout, prompt_ids.as_ref()) {
+            if request_value
+                .as_ref()
+                .is_some_and(|v| v.get("image_data").is_some_and(|d| !d.is_null()))
+            {
+                if let Some(value) = request_value.take() {
+                    let ids = ids.clone();
+                    let t0 = std::time::Instant::now();
+                    // Base64 decode + sha256 of every screenshot: off the async workers.
+                    let (value, outcome) = tokio::task::spawn_blocking(move || {
+                        let outcome = layout.prepare(&value, &ids);
+                        (value, outcome)
+                    })
+                    .await
+                    .map_err(|e| ApiError::Internal(e.into()))?;
+                    crate::image_layout::record(&outcome, t0.elapsed().as_micros() as u64);
+                    let mut value = value;
+                    match outcome {
+                        Ok(Some(prepared)) => {
+                            if let Some(inject) = prepared.inject {
+                                if let Some(obj) = value.as_object_mut() {
+                                    obj.insert("prepared_image_layout".to_string(), inject);
+                                }
+                                // Every leg (including the untouched-bytes paths) forwards it.
+                                body = Bytes::from(
+                                    serde_json::to_vec(&value)
+                                        .map_err(|e| ApiError::Internal(e.into()))?,
+                                );
                             }
-                            // Every leg (including the untouched-bytes paths) forwards it.
-                            body = Bytes::from(
-                                serde_json::to_vec(&value)
-                                    .map_err(|e| ApiError::Internal(e.into()))?,
+                            prompt_ids = Some(prepared.ids);
+                        }
+                        Ok(None) => {}
+                        Err(skip) => {
+                            tracing::debug!(
+                                outcome = crate::image_layout::skip_label(skip),
+                                "image layout skipped; routing on the placeholder ids"
                             );
                         }
-                        prompt_ids = Some(prepared.ids);
                     }
-                    Ok(None) => {}
-                    Err(skip) => {
-                        tracing::debug!(
-                            outcome = crate::image_layout::skip_label(skip),
-                            "image layout skipped; routing on the placeholder ids"
-                        );
-                    }
+                    request_value = Some(value);
                 }
-                request_value = Some(value);
             }
         }
+        route_cache_salt_owned = request_value
+            .as_ref()
+            .and_then(crate::kv_hint::extract_cache_salt)
+            .map(str::to_string);
+        spd_rid = extract_rid(request_value.as_ref());
+        spd_session = extract_session(request_value.as_ref());
+        fast_text_prompt_len = None;
     }
 
     let routing_key = crate::policies::sticky::routing_key(&ctx.config.model, &headers);
-    // Salted requests publish KV events under a salt-seeded hash chain; the
-    // cache-aware policy needs the salt to hash a matching query. Extracted
-    // here (whenever the body was parsed) so the policy never re-parses.
-    let route_cache_salt = request_value
-        .as_ref()
-        .and_then(crate::kv_hint::extract_cache_salt);
     let external_prefix = if let Some(index) = &ctx.dynamo_prefix {
         Some(
             crate::dynamo_prefix::query(
                 index,
                 prompt_ids.as_deref(),
-                route_cache_salt,
+                route_cache_salt_owned.as_deref(),
                 &model_str,
                 ctx.block_size_oracle.get(),
                 ctx.block_size_oracle.is_bigram(),
@@ -316,10 +781,27 @@ async fn dispatch(
     } else {
         None
     };
-    let selection_ctx = SelectionContext::with_routing_key(&model_id, Some(&body), routing_key)
-        .with_request_tokens(prompt_ids.as_deref())
-        .with_external_prefix(external_prefix.as_ref())
-        .with_cache_salt(route_cache_salt);
+
+    // Extract tiny scalar token counts BEFORE dropping `request_value` and
+    // moving `prompt_ids` into `spd.admit(...).await`.
+    let prompt_ids_len: Option<u64> = prompt_ids.as_ref().map(|ids| ids.len() as u64);
+    let prefill_load = prompt_ids
+        .as_ref()
+        .map(|ids| ids.len().max(1))
+        .unwrap_or_else(|| estimate_prefill_tokens(&body));
+    let decode_charge_tokens = ctx.decode_charge_tokens(
+        || {
+            prompt_ids_len
+                .or_else(|| {
+                    request_value
+                        .as_ref()
+                        .map(|v| crate::scheduler::estimate_prompt_len(v, None))
+                })
+                .unwrap_or_else(|| estimate_prefill_tokens(&body) as u64)
+        },
+        request_value.as_ref(),
+    );
+
     // Worker selection: symmetric_pd admission (router-side queue, backlog
     // cap and the pull decided with the placement) when configured,
     // `Policy::select` otherwise. The admission may HOLD the request here
@@ -332,23 +814,31 @@ async fn dispatch(
     let worker = if let Some(spd) = ctx.symmetric_pd.as_ref() {
         // symmetric_pd placement: the token-id prompt IS the prompt length and
         // the indexer key (the text-prompt fallback estimates from bytes).
-        let prompt_len = spd_prompt_len(
-            request_value.as_ref(),
-            prompt_ids.as_deref(),
-            &body,
-            spd.cost_function_enabled(),
-        );
-        let (session_id, turn) = extract_session(request_value.as_ref());
+        let prompt_len = if let Some(ids) = prompt_ids.as_deref() {
+            ids.len() as u64
+        } else if spd.cost_function_enabled() {
+            estimate_prefill_tokens(&body) as u64
+        } else if let Some(text_len) = fast_text_prompt_len {
+            text_len
+        } else {
+            spd_prompt_len(request_value.as_ref(), None, &body, false)
+        };
+        let (session_id, turn) = spd_session;
+        // Drop parsed JSON tree (`~32 B/tok`) and move `prompt_ids` directly
+        // into `PlaceInput` BEFORE awaiting admission so queued tasks retain
+        // ONLY compact raw `body: Bytes` across `.await`!
+        drop(request_value.take());
+        let admit_tokens = prompt_ids.take();
         let d = spd
             .admit(crate::scheduler::PlaceInput {
-                tokens: prompt_ids.clone(),
+                tokens: admit_tokens,
                 hashes: None,
                 prompt_len,
-                cache_salt: route_cache_salt.map(str::to_string),
+                cache_salt: route_cache_salt_owned.clone(),
                 model_id: Some(model_str.clone()),
                 session_id,
                 turn,
-                rid: extract_rid(request_value.as_ref()),
+                rid: spd_rid.clone(),
                 routing_key: replay_routing_key(spd.replay_header(), &headers),
                 ingress_ms: start.elapsed().as_secs_f64() * 1e3,
                 // The cost function's copy price auto (N_active) and
@@ -383,12 +873,15 @@ async fn dispatch(
         spd_decision = Some(d);
         w
     } else {
+        let selection_ctx = SelectionContext::with_routing_key(&model_id, Some(&body), routing_key)
+            .with_request_tokens(prompt_ids.as_deref())
+            .with_external_prefix(external_prefix.as_ref())
+            .with_cache_salt(route_cache_salt_owned.as_deref());
         let pinned = ctx.pd_replay.as_ref().and_then(|replay| {
             let prompt_len = request_value
                 .as_ref()
                 .map(|v| crate::scheduler::estimate_prompt_len(v, prompt_ids.as_deref()))
                 .unwrap_or_else(|| estimate_prefill_tokens(&body) as u64);
-            let rid = extract_rid(request_value.as_ref());
             super::pd_replay::pick(
                 &ctx,
                 replay,
@@ -396,7 +889,7 @@ async fn dispatch(
                 prompt_len,
                 &workers,
                 &model_id,
-                rid.as_deref(),
+                spd_rid.as_deref(),
             )
         });
         match pinned {
@@ -419,20 +912,6 @@ async fn dispatch(
     // Token-charged decode policies: charge = prompt ids (else the chars/4
     // estimate) + capped output, taken at selection, released with the
     // decode LoadGuard (see the chat route).
-    let decode_charge_tokens = ctx.decode_charge_tokens(
-        || {
-            prompt_ids
-                .as_ref()
-                .map(|ids| ids.len() as u64)
-                .or_else(|| {
-                    request_value
-                        .as_ref()
-                        .map(|v| crate::scheduler::estimate_prompt_len(v, None))
-                })
-                .unwrap_or_else(|| estimate_prefill_tokens(&body) as u64)
-        },
-        request_value.as_ref(),
-    );
     let mut decode_charge: Option<crate::workers::DecodeTokenCharge> = None;
     let mut decode_token_log: Option<crate::policies::decode_tokens::DecodeTokenLog> = None;
     // Late D choose: the decode is chosen when the prefill binds; this is
@@ -497,10 +976,6 @@ async fn dispatch(
         _ => None,
     };
     let guard = worker.load_guard();
-    let prefill_load = prompt_ids
-        .as_ref()
-        .map(|ids| ids.len().max(1))
-        .unwrap_or_else(|| estimate_prefill_tokens(&body));
     let active_guard =
         ctx.active_load
             .register(worker.id.clone(), worker.url.clone(), prefill_load, 0);
@@ -568,6 +1043,22 @@ async fn dispatch(
         (hint, None, None)
     };
 
+    // Lazily re-parse `body` AFTER admission ONLY for dispatch arms that need
+    // mutable `serde_json::Value` (late-D body splitting or KV session tag
+    // injection); standard symmetric_pd dispatches keep `request_value = None`
+    // and use zero-parse byte splicing in `build_leg_bodies`.
+    let need_post_admit_value = spd_late.is_some()
+        || late_choose.is_some()
+        || ctx
+            .symmetric_pd
+            .as_ref()
+            .is_some_and(|spd| spd.kv_sessions().is_some());
+    if need_post_admit_value && request_value.is_none() {
+        request_value = Some(serde_json::from_slice(&body).map_err(|_| {
+            ApiError::BadRequest("invalid request: body must be a JSON object".into())
+        })?);
+    }
+
     // symmetric_pd session retention. Late D: the P registers alone and its tag
     // rides on the P-leg body only; the admitted decode gets it in the
     // ADMIT frame.
@@ -606,7 +1097,7 @@ async fn dispatch(
 
     // One common RID-keyed record for every arm, before upstream dispatch.
     // queue_wait excludes ingress parsing/indexer lookup; elapsed includes them.
-    let rid = extract_rid(request_value.as_ref());
+    let rid = spd_rid.take().or_else(|| extract_rid(request_value.as_ref()));
     // `--kv-session-retention`, after P selection: register (P, P) for a PD
     // dispatch and keep the tag for the P-leg body only (below). A
     // registration error sends the request untagged.
@@ -696,9 +1187,7 @@ async fn dispatch(
     // each candidate's index to one shared body.
     let late_charge_tokens = late_choose.as_ref().map(|c| {
         c.late.request_charge(
-            prompt_ids
-                .as_ref()
-                .map(|ids| ids.len() as u64)
+            prompt_ids_len
                 .or_else(|| {
                     request_value
                         .as_ref()
@@ -1120,10 +1609,10 @@ pub(crate) fn extract_session(v: Option<&serde_json::Value>) -> (Option<String>,
 pub(crate) fn ensure_progress_rid(
     ctx: &AppContext,
     value: Option<&mut serde_json::Value>,
-) -> Result<(), ApiError> {
+) -> Result<bool, ApiError> {
     let uncached_ledger = ctx.symmetric_pd.is_some();
     if !uncached_ledger {
-        return Ok(());
+        return Ok(false);
     }
     let object = value
         .and_then(serde_json::Value::as_object_mut)
@@ -1134,11 +1623,11 @@ pub(crate) fn ensure_progress_rid(
                 "rid".into(),
                 serde_json::json!(format!("rid_{}", uuid::Uuid::new_v4().simple())),
             );
+            Ok(true)
         }
-        Some(serde_json::Value::String(rid)) if !rid.is_empty() => {}
-        _ => return Err(ApiError::BadRequest("rid must be a nonempty string".into())),
+        Some(serde_json::Value::String(rid)) if !rid.is_empty() => Ok(false),
+        _ => Err(ApiError::BadRequest("rid must be a nonempty string".into())),
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1192,5 +1681,49 @@ mod tests {
         let ids = [1_u32, 2, 3];
         assert_eq!(spd_prompt_len(Some(&tv), Some(&ids), &tbody, true), 3);
         assert_eq!(spd_prompt_len(Some(&tv), Some(&ids), &tbody, false), 3);
+    }
+
+    /// Zero-`Value` fast ingress parser extracts flat `[u32]` prompt / input_ids
+    /// directly without building a `serde_json::Value` tree, splices missing
+    /// `rid` cleanly into raw `body`, rejects invalid `rid`, and preserves
+    /// `cache_salt`, `session_id`, `turn`, and text-prompt fallback length.
+    #[test]
+    fn parse_spd_completions_meta_zero_value_and_rid_splice() {
+        let mut body = Bytes::from_static(
+            br#"{"model":"m","prompt":[10,20,30,40],"cache_salt":"s1","session_id":"sess","turn":4,"extra":{"nested":[1,"a",true]}}"#,
+        );
+        let meta = parse_spd_completions_meta(&mut body, Ingress::Completions).unwrap();
+        assert!(meta.rid.starts_with("rid_"));
+        assert_eq!(meta.prompt_ids, Some(vec![10, 20, 30, 40]));
+        assert_eq!(meta.cache_salt.as_deref(), Some("s1"));
+        assert_eq!(meta.session_id.as_deref(), Some("sess"));
+        assert_eq!(meta.turn, Some(4));
+        // Generated `rid` was spliced into `body` as valid JSON.
+        let reparsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(reparsed["rid"].as_str(), Some(meta.rid.as_str()));
+
+        // Existing `rid` leaves `body` byte-identical (zero reallocation).
+        let orig = Bytes::from_static(br#"{"input_ids":[7,8],"rid":"keep-me","cache_salt":""}"#);
+        let mut gen_body = orig.clone();
+        let gen_meta = parse_spd_completions_meta(&mut gen_body, Ingress::Generate).unwrap();
+        assert_eq!(gen_meta.rid, "keep-me");
+        assert_eq!(gen_meta.prompt_ids, Some(vec![7, 8]));
+        assert_eq!(gen_meta.cache_salt, None);
+        assert_eq!(gen_body, orig);
+
+        // Null `rid` is overwritten cleanly without duplicate keys.
+        let mut null_rid = Bytes::from_static(br#"{"prompt":"hello world!","rid":null}"#);
+        let m = parse_spd_completions_meta(&mut null_rid, Ingress::Completions).unwrap();
+        assert!(m.rid.starts_with("rid_"));
+        assert_eq!(m.prompt_ids, None);
+        assert_eq!(m.text_prompt_len, Some(3));
+        let v: serde_json::Value = serde_json::from_slice(&null_rid).unwrap();
+        assert_eq!(v["rid"].as_str(), Some(m.rid.as_str()));
+
+        // Empty or non-string `rid` is rejected with BadRequest.
+        let mut empty_rid = Bytes::from_static(br#"{"prompt":[1],"rid":""}"#);
+        assert!(parse_spd_completions_meta(&mut empty_rid, Ingress::Completions).is_err());
+        let mut int_rid = Bytes::from_static(br#"{"prompt":[1],"rid":123}"#);
+        assert!(parse_spd_completions_meta(&mut int_rid, Ingress::Completions).is_err());
     }
 }

@@ -605,6 +605,7 @@ impl SymmetricPdRuntime {
                 cfg.load_poll_ms,
                 cfg.kv_session_retention,
                 cfg.kv_session_key_file.as_deref(),
+                cfg.kv_block_refcount_scope,
                 // Unknown P reservations (a P-leg that ended in a transport
                 // error, a cancel without terminal evidence, an aborted P-leg
                 // after a drain migrated its D-leg) leave the ledger on engine
@@ -1170,7 +1171,7 @@ impl SymmetricPdRuntime {
     /// The caller must retire/hand off the reservation. The cost function and the gateway
     /// cache-aware selection bypass HOLD; the other modes may wait up to the configured
     /// deadline before forced placement.
-    pub async fn admit(&self, input: PlaceInput) -> Result<Decision, SymmetricPdError> {
+    pub async fn admit(&self, mut input: PlaceInput) -> Result<Decision, SymmetricPdError> {
         let arrived = Instant::now();
         // The prompt's pages in the placement record (with the indexer, for token-id prompts).
         let record_hashes = self
@@ -1179,6 +1180,12 @@ impl SymmetricPdRuntime {
             .and(input.tokens.as_deref())
             .map(super::placement_record::page_hashes);
         let (mut hits, indexer_ms, reply) = self.lookup(&input, record_hashes.as_deref()).await;
+        // Drop the prompt token Vec<u32> (~4 B/token) immediately after the
+        // indexer lookup completes so requests waiting in the global queue or
+        // HOLD queue retain 0 token-id RAM across `.await`.
+        if self.gateway_ca.is_none() {
+            input.tokens = None;
+        }
         let deadline = arrived + Duration::from_millis(self.cfg.max_queue_wait_ms);
         let prompt_len = input.prompt_len.max(1);
         let (pin, replay) = match &self.replay {
