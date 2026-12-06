@@ -539,6 +539,9 @@ class SparseTableBackend:
 
     def _get_request_ids(self, inputs: DecodeInputs, rows: int, device: torch.device):
         if inputs.is_verify:
+            q_idx = inputs.paged_metadata.query_indices
+            if q_idx is not None:
+                return q_idx[:rows]
             return inputs.req_rows[:rows].to(torch.int32).contiguous()
         buf = self._cached_row_ids
         if buf is None or buf.numel() < rows:

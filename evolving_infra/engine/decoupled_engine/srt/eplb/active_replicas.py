@@ -558,6 +558,16 @@ def build_active_map_with_redundant_rows(
     )
     num_valid_out = np.zeros((num_layers, num_logical_experts), dtype=np.int64)
 
+    from decoupled_engine.srt.environ import envs
+
+    fast_plan = bool(envs.SGLANG_OPT_EPLB_FAST_PLAN.get())
+    if fast_plan:
+        is_xq_by_bg = [gpu_of != q for q in range(num_gpus_per_node)]
+        tmp_loads = np.empty((ep_size, num_buckets), dtype=np.float64)
+        scores_buf = np.empty(ep_size, dtype=np.float64)
+        hall_ok_buf = np.empty(ep_size, dtype=bool)
+        gpu_of_list = gpu_of.tolist()
+
     for l_idx in range(num_layers):
         bg_layer = base_gpu[l_idx]
         cur_red_2d = current_red[l_idx].reshape(ep_size, num_redundant_per_rank)
@@ -574,6 +584,7 @@ def build_active_map_with_redundant_rows(
             (-totals[l_idx], -(counts[l_idx] > 1).astype(np.int64))
         )
         loads = np.zeros((ep_size, num_buckets), dtype=np.float64)
+        load_totals = np.zeros(ep_size, dtype=np.float64)
         peaks = np.zeros(num_buckets, dtype=np.float64)
         occ = np.zeros(ep_size, dtype=np.int64)
         xq = np.zeros(ep_size, dtype=np.int64)
@@ -588,6 +599,10 @@ def build_active_map_with_redundant_rows(
             nnodes * min(slots_per_rank, num_redundant_per_rank),
             dtype=np.int64,
         )
+        if fast_plan:
+            rem_q_list = rem_by_q.tolist()
+            free_q_list = free_by_q.tolist()
+            xq_q_list = xq_free_by_q.tolist()
 
         assigned_ranks: list[list[int]] = [[] for _ in range(num_logical_experts)]
         rank_xq_experts: list[list[int]] = [[] for _ in range(ep_size)]
@@ -598,7 +613,8 @@ def build_active_map_with_redundant_rows(
             c_e = int(counts[l_idx, e_idx])
             bg = int(bg_layer[e_idx])
             v = vectors[l_idx, e_idx]
-            is_xq = gpu_of != bg
+            e_total = float(totals[l_idx, e_idx])
+            is_xq = is_xq_by_bg[bg] if fast_plan else (gpu_of != bg)
             for _ in range(c_e):
                 cand = (occ < slots_per_rank) & (~holds[e_idx]) & (
                     (~is_xq) | (xq < num_redundant_per_rank)
@@ -606,6 +622,114 @@ def build_active_map_with_redundant_rows(
                 if not cand.any():
                     feasible_layer = False
                     break
+                if fast_plan:
+                    # O(1) exact Hall slack check: removing 1 job from bg and 1 free slot
+                    # (+ <=1 xq slot) from rq changes (export_need - import_cap) by <= 2.
+                    base_export = 0
+                    base_import = 0
+                    for q in range(num_gpus_per_node):
+                        rq_rem = rem_q_list[q]
+                        rq_free = free_q_list[q]
+                        if rq_rem > rq_free:
+                            base_export += rq_rem - rq_free
+                        elif rq_free > rq_rem:
+                            xq_q = xq_q_list[q]
+                            diff_q = rq_free - rq_rem
+                            base_import += xq_q if xq_q < diff_q else diff_q
+                    if base_export + 2 <= base_import:
+                        elig = cand
+                    else:
+                        hall_ok_buf.fill(False)
+                        for rq_val in range(num_gpus_per_node):
+                            if rq_val != bg:
+                                exp_n = 0
+                                imp_c = 0
+                                for q in range(num_gpus_per_node):
+                                    rq_rem = rem_q_list[q] - (1 if q == bg else 0)
+                                    rq_free = free_q_list[q] - (1 if q == rq_val else 0)
+                                    if rq_rem > rq_free:
+                                        exp_n += rq_rem - rq_free
+                                    elif rq_free > rq_rem:
+                                        xq_q = xq_q_list[q] - (1 if q == rq_val else 0)
+                                        diff_q = rq_free - rq_rem
+                                        imp_c += xq_q if xq_q < diff_q else diff_q
+                                if exp_n <= imp_c:
+                                    hall_ok_buf |= cand & (gpu_of == rq_val)
+                            else:
+                                for d_val in (0, 1):
+                                    exp_n = 0
+                                    imp_c = 0
+                                    for q in range(num_gpus_per_node):
+                                        rq_rem = rem_q_list[q] - (1 if q == bg else 0)
+                                        rq_free = free_q_list[q] - (1 if q == rq_val else 0)
+                                        if rq_rem > rq_free:
+                                            exp_n += rq_rem - rq_free
+                                        elif rq_free > rq_rem:
+                                            xq_q = xq_q_list[q] - (d_val if q == rq_val else 0)
+                                            diff_q = rq_free - rq_rem
+                                            imp_c += xq_q if xq_q < diff_q else diff_q
+                                    if exp_n <= imp_c:
+                                        if d_val == 1:
+                                            hall_ok_buf |= (
+                                                cand
+                                                & (gpu_of == rq_val)
+                                                & ((slots_per_rank - occ) <= (num_redundant_per_rank - xq))
+                                            )
+                                        else:
+                                            hall_ok_buf |= (
+                                                cand
+                                                & (gpu_of == rq_val)
+                                                & ((slots_per_rank - occ) > (num_redundant_per_rank - xq))
+                                            )
+                        elig = hall_ok_buf if hall_ok_buf.any() else cand
+
+                    np.add(loads, v[None, :], out=tmp_loads)
+                    np.maximum(tmp_loads, peaks[None, :], out=tmp_loads)
+                    np.sum(tmp_loads, axis=-1, out=scores_buf)
+                    scores_buf[~elig] = np.inf
+                    best = float(scores_buf.min())
+                    thresh = best * (1.0 + 1e-6)
+                    ties = np.isfinite(scores_buf) & (scores_buf <= thresh)
+                    home_ties = ties & (~is_xq)
+                    if home_ties.any():
+                        pool = home_ties
+                    else:
+                        sticky_ties = ties & sticky[e_idx]
+                        pool = sticky_ties if sticky_ties.any() else ties
+                    pool_idx = np.flatnonzero(pool)
+                    if len(pool_idx) == 1:
+                        pick = int(pool_idx[0])
+                    else:
+                        best_p = int(pool_idx[0])
+                        best_lt = float(load_totals[best_p])
+                        best_occ = int(occ[best_p])
+                        for p_np in pool_idx[1:]:
+                            p_i = int(p_np)
+                            lt_i = float(load_totals[p_i])
+                            occ_i = int(occ[p_i])
+                            if lt_i < best_lt or (lt_i == best_lt and occ_i < best_occ):
+                                best_p = p_i
+                                best_lt = lt_i
+                                best_occ = occ_i
+                        pick = best_p
+
+                    rq = gpu_of_list[pick]
+                    old_cap = min(int(slots_per_rank - occ[pick]), int(num_redundant_per_rank - xq[pick]))
+                    occ[pick] += 1
+                    holds[e_idx, pick] = True
+                    if rq != bg:
+                        xq[pick] += 1
+                        rank_xq_experts[pick].append(e_idx)
+                    new_cap = min(int(slots_per_rank - occ[pick]), int(num_redundant_per_rank - xq[pick]))
+                    rem_q_list[bg] -= 1
+                    free_q_list[rq] -= 1
+                    xq_q_list[rq] -= old_cap - new_cap
+                    loads[pick] += v
+                    load_totals[pick] += e_total
+                    np.maximum(peaks, loads[pick], out=peaks)
+                    assigned_ranks[e_idx].append(pick)
+                    continue
+
                 # Exact Hall feasibility depends only on (rq, delta_xq):
                 # for rq != bg, delta_xq is always 1; for rq == bg, 0 or 1.
                 rem_slots_arr = slots_per_rank - occ

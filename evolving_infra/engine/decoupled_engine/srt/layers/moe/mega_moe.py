@@ -66,8 +66,29 @@ _DECODE_FP8FP4_TILES_SMALL = "2,128,32,128,2"
 _DECODE_FP8FP4_TILES_MID = "2,192,32,128,2"
 
 
-def _mega_moe_decode_tile_override(mma_type: str, num_tokens: int) -> Optional[str]:
-    """Return GB300-tuned FP8xFP4 decode tile override, or None for DeepGEMM default."""
+def _mega_moe_decode_tile_override(
+    mma_type: str,
+    num_tokens: int,
+    *,
+    experts_per_rank: Optional[int] = None,
+) -> Optional[str]:
+    """Return GB300-tuned FP8xFP4 decode tile override, or None for DeepGEMM default.
+
+    The raw-token thresholds (<=400 -> 128, 401..768 -> 192) were profiled for
+    high-EP configs (<=8 experts/rank). GB300 fused-shared-expert benchmarks
+    across EP24 (17 experts/rank), EP20 (20 experts/rank), and EP4 (96
+    experts/rank) show:
+    - At M <= 160, DeepGEMM's heuristic drops to block_m <= 64 (16 on EP4, 64 on
+      EP20/EP24), regressing the fused shared expert by +0.53..+2.53 ms/step
+      across 40 MoE layers; keep block_m=128 there.
+    - At EP16..EP32 (9..31 experts/rank) for M > 160, DeepGEMM's built-in
+      per-(ranks, experts, M) heuristic selects block_m in {128, 192, 240} and
+      beats the fixed 128/192 clamp by 0.4-0.9 ms/step across 40 MoE layers.
+    - At EP4..EP8 (>=32 experts/rank) for M <= 400, DeepGEMM selects block_m=32,
+      which thrashes hot experts under real skewed routing (+1.2..2.2 ms/step at
+      bs=64..96); keep block_m=128 for M <= 400 and defer to DeepGEMM (block_m=64)
+      for M > 400 where it beats forced block_m=192 by -1.2..-1.8 ms/step.
+    """
     if not envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_DECODE_TILES.get():
         return None
     if mma_type != "fp8xfp4" or os.environ.get(_MEGA_MOE_TILES_ENV):
@@ -75,9 +96,26 @@ def _mega_moe_decode_tile_override(mma_type: str, num_tokens: int) -> Optional[s
         return None
     if num_tokens <= 0 or num_tokens > 768:
         return None
+    if experts_per_rank is not None and experts_per_rank > 8:
+        if num_tokens <= 160:
+            return _DECODE_FP8FP4_TILES_SMALL
+        if experts_per_rank >= 32 and num_tokens <= 400:
+            return _DECODE_FP8FP4_TILES_SMALL
+        return None
     if num_tokens <= 400:
         return _DECODE_FP8FP4_TILES_SMALL
     return _DECODE_FP8FP4_TILES_MID
+
+
+def _mega_moe_decode_tile_override_for_buf(buf, num_tokens: int) -> Optional[str]:
+    """Single source of truth for decode tile overrides across both
+    ``mega_moe_input_target`` (shared_l1_acts_sf swizzle) and
+    ``run_mega_routed_experts`` (fp8_fp4_mega_moe launch) so their ``block_m``
+    can never diverge."""
+    experts_per_rank = buf.num_experts // max(buf.group.size(), 1)
+    return _mega_moe_decode_tile_override(
+        buf.mma_type, max(num_tokens, 1), experts_per_rank=experts_per_rank
+    )
 
 
 @contextmanager
@@ -534,7 +572,7 @@ def mega_moe_input_target(
     routed_sf = buf.x_sf[:num_tokens]
     if not routed_sf.is_contiguous():
         return None
-    tile_override = _mega_moe_decode_tile_override(buf.mma_type, max(num_tokens, 1))
+    tile_override = _mega_moe_decode_tile_override_for_buf(buf, num_tokens)
     with _megamoe_tiles(tile_override):
         shared_block_m = deep_gemm.get_block_m_for_mega_moe(
             num_ranks=buf.group.size(),
@@ -772,7 +810,7 @@ def run_mega_routed_experts(
         topk_weights_in = topk_weights_in * routed_scaling_factor
 
     mega_kwargs = {"recipe": (1, 1, 32)}
-    tile_override = _mega_moe_decode_tile_override(buf.mma_type, max(num_tokens, 1))
+    tile_override = _mega_moe_decode_tile_override_for_buf(buf, num_tokens)
     if mma_type == "nvfp4xnvfp4":
         # Per-token outer scales go to buf.x_scales; the kernel folds them with
         # the per-expert alphas in the L1 / L2 epilogues.

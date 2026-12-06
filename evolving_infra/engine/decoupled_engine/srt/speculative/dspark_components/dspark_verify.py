@@ -187,6 +187,18 @@ class TargetVerifyExecutor:
         self._strided_hidden_buf: Optional[torch.Tensor] = None
         self._last_compact_logits_buf: Optional[torch.Tensor] = None
         self._last_compact_hidden_buf: Optional[torch.Tensor] = None
+        self._last_compact_positions: Optional[torch.Tensor] = None
+        self._last_compact_cache_loc: Optional[torch.Tensor] = None
+        self._last_compact_window_index: Optional[torch.Tensor] = None
+        self._last_verify_was_compact: bool = False
+
+    def _reset_compact_state(self) -> None:
+        self._last_compact_logits_buf = None
+        self._last_compact_hidden_buf = None
+        self._last_compact_positions = None
+        self._last_compact_cache_loc = None
+        self._last_compact_window_index = None
+        self._last_verify_was_compact = False
 
     def _scatter_compact_into_scratch(
         self,
@@ -346,6 +358,7 @@ class TargetVerifyExecutor:
     ) -> None:
         """Run a dummy target-verify forward so an idle DP rank joins the
         token-keyed collective ops of the busy ranks' verify step."""
+        self._reset_compact_state()
         device = self.model_runner.device
         if self.verify_epilogue is not None:
             self.verify_epilogue.begin_step(None, armed=False)
@@ -398,6 +411,7 @@ class TargetVerifyExecutor:
         verify_window: VerifyWindow,
         sampling_info,
     ) -> TargetVerifyResult:
+        self._reset_compact_state()
         verify_w = self.verify_num_draft_tokens
         positions_2d = verify_window.positions_2d
         verify_cache_loc = verify_window.verify_cache_loc
@@ -588,9 +602,11 @@ class TargetVerifyExecutor:
         verify_ids_2d: Optional[torch.Tensor] = None,
         verify_start_evt=None,
         verify_end_evt=None,
+        allow_compact_accept: bool = False,
     ) -> tuple[TargetVerifyResult, torch.Tensor]:
         stride = self.verify_num_draft_tokens
         fast_prep = envs.SGLANG_OPT_DSV41_FAST_RAGGED_VERIFY_PREP.get()
+        ragged_window: Optional[RaggedVerifyWindow] = None
         if layout.is_uniform_full and verify_ids_2d is not None:
             if self.verify_epilogue is not None and not (
                 fast_prep and self.verify_epilogue.capture_io_only
@@ -658,8 +674,7 @@ class TargetVerifyExecutor:
                 verify_end_evt.record()
         logits_output = target_verify.logits_output
 
-        self._last_compact_logits_buf = None
-        self._last_compact_hidden_buf = None
+        self._reset_compact_state()
         if (
             self.verify_epilogue is not None
             and not self.verify_epilogue.capture_io_only
@@ -686,27 +701,56 @@ class TargetVerifyExecutor:
                 and self.verify_epilogue.capture_io_only
                 and target_verify.can_run_cuda_graph
             ):
-                cap_pair = self.verify_epilogue.ragged_io.get(layout.graph_num_tokens)
-                if (
-                    cap_pair is not None
-                    and cap_pair[0].data_ptr() == strided_logits.data_ptr()
-                    and cap_pair[1].data_ptr() == hidden_strided.data_ptr()
-                ):
+                cap_pair = self.verify_epilogue.find_ragged_io(
+                    layout.graph_num_tokens, strided_logits, hidden_strided
+                )
+                if cap_pair is not None:
                     self._last_compact_logits_buf = cap_pair[0]
                     self._last_compact_hidden_buf = cap_pair[1]
         else:
             compact_logits = logits_output.next_token_logits
+            compact_hidden = logits_output.hidden_states
+            if compact_hidden is None:
+                raise RuntimeError(
+                    "DSpark verify requires target hidden states, got None."
+                )
+            cap_pair = (
+                self.verify_epilogue.find_ragged_io(
+                    layout.graph_num_tokens, compact_logits, compact_hidden
+                )
+                if (
+                    allow_compact_accept
+                    and self.verify_epilogue is not None
+                    and self.verify_epilogue.capture_io_only
+                    and self.verify_epilogue.deferred_commit is None
+                    and target_verify.can_run_cuda_graph
+                    and ragged_window is not None
+                    and verify_logits_adjustments_are_noop(sampling_info)
+                )
+                else None
+            )
+            if (
+                cap_pair is not None
+                and cap_pair[0].shape[0] == layout.graph_num_tokens
+                and cap_pair[1].shape[0] == layout.graph_num_tokens
+            ):
+                # Zero-scatter compact path: keep [M, V] logits and [M, H] hidden in place
+                # for DsparkSamplingAcceptGraph.run_ragged_compact.
+                self._last_compact_logits_buf = cap_pair[0]
+                self._last_compact_hidden_buf = cap_pair[1]
+                self._last_compact_positions = ragged_window.positions
+                self._last_compact_cache_loc = ragged_window.verify_cache_loc
+                self._last_compact_window_index = ragged_window.window_index
+                self._last_verify_was_compact = True
+                logits_output.next_token_logits = compact_logits
+                logits_output.hidden_states = compact_hidden
+                return target_verify, compact_hidden
             strided_logits = self._scatter_compact_into_scratch(
                 compact=compact_logits,
                 layout=layout,
                 stride=stride,
                 kind="logits",
             )
-            compact_hidden = logits_output.hidden_states
-            if compact_hidden is None:
-                raise RuntimeError(
-                    "DSpark verify requires target hidden states, got None."
-                )
             hidden_strided = self._scatter_compact_into_scratch(
                 compact=compact_hidden,
                 layout=layout,
@@ -723,6 +767,38 @@ class TargetVerifyExecutor:
         logits_output.next_token_logits = strided_logits
         logits_output.hidden_states = hidden_strided
         return target_verify, hidden_strided
+
+    def materialize_strided_from_compact(
+        self,
+        *,
+        layout: RaggedVerifyLayout,
+        logits_output,
+        sampling_info,
+    ) -> torch.Tensor:
+        """Lazy fallback if zero-scatter compact accept declines to run: scatter the
+        compact [M, V] / [M, H] outputs into the strided scratch buffers."""
+        stride = self.verify_num_draft_tokens
+        strided_logits = self._scatter_compact_into_scratch(
+            compact=logits_output.next_token_logits,
+            layout=layout,
+            stride=stride,
+            kind="logits",
+        )
+        hidden_strided = self._scatter_compact_into_scratch(
+            compact=logits_output.hidden_states,
+            layout=layout,
+            stride=stride,
+            kind="hidden",
+        )
+        apply_logits_adjustments_strided(
+            next_token_logits=strided_logits,
+            sampling_info=sampling_info,
+            verify_num_draft_tokens=stride,
+        )
+        logits_output.next_token_logits = strided_logits
+        logits_output.hidden_states = hidden_strided
+        self._last_verify_was_compact = False
+        return hidden_strided
 
     def _verify_backend_self_adds_seq_lens(self) -> bool:
         if self._verify_backend_self_adds_seq_lens_cache is None:
@@ -763,6 +839,12 @@ class StaticVerifyIO(msgspec.Struct, frozen=True):
     req_pool_indices: torch.Tensor
     out_cache_loc: torch.Tensor
     positions: torch.Tensor
+    # Optional compact ragged-verify row maps ([bs] int32, [M] int32, [M] int32).
+    # When set, logits/hidden/out_cache_loc/positions hold M packed rows instead
+    # of bs * stride strided rows.
+    compact_extend_start_loc: Optional[torch.Tensor] = None
+    compact_row_to_req: Optional[torch.Tensor] = None
+    compact_row_within: Optional[torch.Tensor] = None
 
 
 class DsparkVerifyEpilogue:
@@ -867,7 +949,34 @@ class DsparkVerifyEpilogue:
         # Per captured static batch size; the sampling-accept region's replays read them.
         self.static_io: dict[int, StaticVerifyIO] = {}
         # Per captured ragged num_tokens tier (when capture_io_only=True): (logits, hidden).
+        # Multiple attention variants (e.g., ``candidate_unfiltered`` for seq_len<=16K and
+        # full sparse attention for >16K) capture distinct output buffers at the same
+        # ``num_tokens``, so keep a pointer-keyed index alongside the latest-per-tier map.
         self.ragged_io: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._ragged_io_by_ptr: dict[
+            tuple[int, int, int], tuple[torch.Tensor, torch.Tensor]
+        ] = {}
+
+    def find_ragged_io(
+        self,
+        num_tokens: int,
+        logits: torch.Tensor,
+        hidden: torch.Tensor,
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+        nt = int(num_tokens)
+        l_ptr = logits.data_ptr()
+        h_ptr = hidden.data_ptr()
+        pair = self._ragged_io_by_ptr.get((nt, l_ptr, h_ptr))
+        if pair is not None:
+            return pair
+        fallback = self.ragged_io.get(nt)
+        if (
+            fallback is not None
+            and fallback[0].data_ptr() == l_ptr
+            and fallback[1].data_ptr() == h_ptr
+        ):
+            return fallback
+        return None
 
     def capture_hook(self, runner, out, forward_batch, num_tokens) -> None:
         if (
@@ -889,10 +998,12 @@ class DsparkVerifyEpilogue:
                 torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
             )
             if capturing:
-                self.ragged_io[int(num_tokens)] = (
-                    out.next_token_logits,
-                    out.hidden_states,
-                )
+                nt = int(num_tokens)
+                pair = (out.next_token_logits, out.hidden_states)
+                self.ragged_io[nt] = pair
+                self._ragged_io_by_ptr[
+                    (nt, out.next_token_logits.data_ptr(), out.hidden_states.data_ptr())
+                ] = pair
             return
         self(
             compact_logits=out.next_token_logits,
@@ -1008,8 +1119,9 @@ class DsparkVerifyEpilogue:
                 torch.cuda.current_stream().wait_event(overlap_proj_event)
             return committed_engram
         cache_loc = io.out_cache_loc if cache_loc_override is None else cache_loc_override
+        is_compact_io = io.compact_row_to_req is not None
         state_slot = None
-        if self.commit_ctx.kv_injector.swa_ring_size is not None:
+        if not is_compact_io and self.commit_ctx.kv_injector.swa_ring_size is not None:
             state_slot = (
                 io.req_pool_indices.view(-1, 1).expand(bs, self.stride).reshape(-1)
             )
@@ -1018,10 +1130,13 @@ class DsparkVerifyEpilogue:
             self.commit_ctx.kv_injector.store_preprojected_target_hidden(
                 kvs=preprojected_kvs,
                 cache_loc=cache_loc,
-                cache_loc_2d=cache_loc.view(bs, self.stride),
+                cache_loc_2d=None if is_compact_io else cache_loc.view(bs, self.stride),
                 positions=io.positions,
                 commit_lens=gated_commit_lens,
                 state_slot=state_slot,
+                compact_row_to_req=io.compact_row_to_req,
+                compact_row_within=io.compact_row_within,
+                compact_req_pool_indices=io.req_pool_indices if is_compact_io else None,
             )
             return committed_engram
         if commit is not None and (kv_projected or commit.join_projection()):
@@ -1035,10 +1150,13 @@ class DsparkVerifyEpilogue:
         self.commit_ctx.kv_injector.inject_target_hidden(
             target_hidden=io.hidden,
             cache_loc=cache_loc,
-            cache_loc_2d=cache_loc.view(bs, self.stride),
+            cache_loc_2d=None if is_compact_io else cache_loc.view(bs, self.stride),
             positions=io.positions,
             commit_lens=gated_commit_lens,
             state_slot=state_slot,
+            compact_row_to_req=io.compact_row_to_req,
+            compact_row_within=io.compact_row_within,
+            compact_req_pool_indices=io.req_pool_indices if is_compact_io else None,
         )
         return committed_engram
 
@@ -1618,6 +1736,9 @@ def accept_draft_tokens(
     block_verification: bool = False,
     rejection_noise: Optional[RejectionNoise] = None,
     oracle_markers: Optional[SyntheticOracleMarkers] = None,
+    compact_extend_start_loc: Optional[torch.Tensor] = None,
+    compact_row_to_req: Optional[torch.Tensor] = None,
+    compact_row_within: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     greedy_mask = draft_block.greedy_mask
     if cutoff_verify_lens is None and cutoff_layout is not None:
@@ -1655,6 +1776,7 @@ def accept_draft_tokens(
                 stride=verify_num_draft_tokens,
                 width=draft_input.max_top_k,
                 uniform_top_k=draft_input.uniform_top_k_value,
+                row_to_req=compact_row_to_req,
             )
         sampled = BlockwiseRejection.execute(
             candidates=candidates,
@@ -1675,6 +1797,9 @@ def accept_draft_tokens(
                 if draft_block.greedy_draft
                 else draft_block.draft_vocab_orig_to_sub
             ),
+            extend_start_loc=compact_extend_start_loc,
+            row_to_req=compact_row_to_req,
+            row_within=compact_row_within,
         )
     else:
         sampled = AcceptSampling.execute(

@@ -3279,6 +3279,15 @@ class Envs:
     # MegaMoE L0 barrier-spin noise does not inflate sampler_ms and oversize buckets.
     # Default off.
     SGLANG_OPT_DSV41_MTP_VARLEN_MIN_ESTIMATOR = EnvBool(False)
+    # Opt-in: keep compact ragged-verify target logits [M, V] and hidden states [M, H]
+    # compact end-to-end through top-k thresholds, block-wise rejection, and draft SWA
+    # KV commit inside DsparkSamplingAcceptGraph instead of scattering into [bs*stride, ...]
+    # scratch buffers. Bit-exact acceptance distribution; saves scatter + 33% accept/commit HBM.
+    SGLANG_OPT_DSV41_COMPACT_RAGGED_ACCEPT = EnvBool(False)
+    # Opt-in: accelerate EPLB multi-node redundant-row + active-replica CPU planning
+    # (fast Hall-check + optional rank-0 background pre-planning) to cut the periodic
+    # rebalance stop-the-world pause. Default off.
+    SGLANG_OPT_EPLB_FAST_PLAN = EnvBool(False)
     # Opt-in: fuse ragged verify top-k length scheduling + qo_indptr into a single
     # Triton launch with persistent scratch buffers, reuse scratch buffers in
     # build_ragged_verify_window_triton, skip redundant kv_loc_plan._cols recomputation
