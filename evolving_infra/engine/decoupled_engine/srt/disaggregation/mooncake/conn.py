@@ -369,7 +369,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     "SGLANG_FAILED_SESSION_IDLE_TIMEOUT_S must be positive"
                 )
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
+            # Consecutive failed sends per decode session; at
+            # failed_session_threshold the session joins failed_sessions.
             self.session_failures = defaultdict(int)
+            self.failed_session_threshold = max(
+                1, envs.SGLANG_FAILED_SESSION_CONSECUTIVE_FAILURES.get()
+            )
             self.failed_sessions = set()
             # Only the probe loop fills this; empty when the probe is off.
             self.failed_session_probes: Dict[str, FailedSessionProbe] = {}
@@ -2642,6 +2647,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
                 polls = []
                 dst_ranks_infos = []
+                # Decode ranks that received this chunk, if it is not the last.
+                progress_targets: List[Tuple[str, int]] = []
                 # When staging transfer is not yet ready (watermark/allocation pending),
                 # the chunk is re-enqueued and we break out of the req loop to retry later.
                 staging_deferred = False
@@ -2719,11 +2726,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         skip_kv, skip_state = self._get_dsa_cache_transfer_skip_flags(
                             target_rank_registration_info
                         )
-                        if (
+                        sent_kv = not (
                             len(kv_chunk.prefill_kv_indices) == 0
                             or not self.kv_args.kv_data_ptrs
                             or skip_kv
-                        ):
+                        )
+                        if not sent_kv:
                             ret = 0
                         elif is_dcp_transfer:
                             dcp_token_item_lens = (
@@ -2806,14 +2814,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 target_rank_registration_info.dst_kv_layer_ids,
                             )
                         if ret != 0:
-                            with self.session_lock:
-                                self.session_failures[req.mooncake_session_id] += 1
-                                # Failures should never happen if the session is not dead, if the session fails once, mark it as failed
-                                if self.session_failures[req.mooncake_session_id] >= 1:
-                                    self.failed_sessions.add(req.mooncake_session_id)
-                                    logger.error(
-                                        f"Session {req.mooncake_session_id} failed."
-                                    )
+                            self._record_failed_send(req.mooncake_session_id)
                             self._poison_unsettled_send(kv_chunk.room)
                             self.conclude_failure(
                                 bootstrap_room=kv_chunk.room,
@@ -2823,6 +2824,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 ),
                             )
                             break
+                        if sent_kv:
+                            self._record_session_send_ok(req.mooncake_session_id)
+                        if not kv_chunk.is_last_chunk:
+                            progress_targets.append((req.endpoint, req.dst_port))
 
                         if kv_chunk.is_last_chunk:
                             if kv_chunk.state_indices and not skip_state:
@@ -2844,13 +2849,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 ):
                                     break
                                 if state_rc != 0:
-                                    with self.session_lock:
-                                        self.session_failures[
-                                            req.mooncake_session_id
-                                        ] += 1
-                                        self.failed_sessions.add(
-                                            req.mooncake_session_id
-                                        )
+                                    self._record_failed_send(req.mooncake_session_id)
                                     self.conclude_failure(
                                         bootstrap_room=kv_chunk.room,
                                         failure_reason=(
@@ -2910,6 +2909,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 if staging_deferred:
                     continue
 
+                if (
+                    progress_targets
+                    and self.request_status.get(kv_chunk.room, KVPoll.Failed)
+                    != KVPoll.Failed
+                ):
+                    self.report_transfer_progress(
+                        kv_chunk.room, list(dict.fromkeys(progress_targets))
+                    )
                 self._staging_outstanding[kv_chunk.room] -= 1
                 if self.enable_deferred_decode_kv_release:
                     # In-flight write finished; if aborted and nothing outstanding,
@@ -3351,6 +3358,45 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self.session_failures.pop(session_id, None)
         self.failed_session_probes.pop(session_id, None)
 
+    def _record_failed_send(self, session_id: str) -> None:
+        """A transfer to decode session ``session_id`` failed; the caller fails
+        its room. The session itself is marked failed, which fails every later
+        transfer to it at once, only at failed_session_threshold consecutive
+        failures. Below that, the probe loop probes it, and a failed probe
+        marks it failed."""
+        with self.session_lock:
+            failures = self.session_failures[session_id] + 1
+            self.session_failures[session_id] = failures
+            marked = (
+                failures >= self.failed_session_threshold
+                and session_id not in self.failed_sessions
+            )
+            if marked:
+                self.failed_sessions.add(session_id)
+        if marked:
+            logger.error(
+                "Session %s failed: %d consecutive failed transfers.",
+                session_id,
+                failures,
+            )
+        elif failures < self.failed_session_threshold:
+            logger.warning(
+                "Transfer to session %s failed (%d consecutive; the session is "
+                "marked failed at %d or when a probe fails).",
+                session_id,
+                failures,
+                self.failed_session_threshold,
+            )
+
+    def _record_session_send_ok(self, session_id: str) -> None:
+        """A transfer to ``session_id`` succeeded: earlier failures are no
+        longer consecutive."""
+        if not self.session_failures.get(session_id):
+            return
+        with self.session_lock:
+            if session_id not in self.failed_sessions:
+                self.session_failures.pop(session_id, None)
+
     def _send_probe(self, session_id: str) -> int:
         try:
             return self.engine.send_probe(session_id)
@@ -3362,10 +3408,17 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         """Probe due sessions with per-session exponential backoff, and drop
         sessions no request has targeted within the idle timeout: a restarted
         decode comes back under a new session id, so its old one never
-        re-registers."""
+        re-registers. Also probe each session with failed transfers that is
+        not marked failed yet: a failed probe marks it failed, a successful
+        one clears its failures."""
         now = time.monotonic()
         due = []
         with self.session_lock:
+            suspects = [
+                session_id
+                for session_id, failures in self.session_failures.items()
+                if failures > 0 and session_id not in self.failed_sessions
+            ]
             for session_id in list(self.failed_session_probes):
                 if session_id not in self.failed_sessions:
                     del self.failed_session_probes[session_id]
@@ -3408,6 +3461,26 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 FAILED_SESSION_RECOVERIES.inc()
             elif rc != 0:
                 logger.debug("Probe still failing for %s (rc=%d)", session_id, rc)
+        for session_id in suspects:
+            rc = self._send_probe(session_id)
+            with self.session_lock:
+                # A transfer may have succeeded, or the session been marked
+                # failed, while the probe ran.
+                pending = (
+                    session_id not in self.failed_sessions
+                    and self.session_failures.get(session_id, 0) > 0
+                )
+                if pending and rc == 0:
+                    self.session_failures.pop(session_id, None)
+                elif pending:
+                    self.failed_sessions.add(session_id)
+            if pending and rc != 0:
+                logger.error(
+                    "Session %s failed: the probe after a failed transfer "
+                    "failed (rc=%d).",
+                    session_id,
+                    rc,
+                )
 
     def _failed_session_probe_loop(self) -> None:
         logger.info(

@@ -304,6 +304,11 @@ class BaseKVReceiver(ABC):
         """
         ...
 
+    def poll_awaiting_metadata(self) -> KVPoll:
+        """Poll of a room this rank polled Success while its metadata buffer is
+        still empty (the decode metadata gate): keep waiting."""
+        return KVPoll.Transferring
+
     @abstractmethod
     def failure_exception(self):
         """
