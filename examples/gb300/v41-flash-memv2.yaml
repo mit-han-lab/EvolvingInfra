@@ -10,17 +10,20 @@ base: v41-flash-6p1d-ep24.yaml
 mooncake_l2:
   master_port: 50051
   metrics_port: 9003
-  # 200 GiB on head node 0 (co-hosting router + mooncake_master + indexer + w0)
-  # + 340 GiB/node on nodes 1..11 = 3.94 TiB (~3.85 TB) Shared L2 across all 12 hosts,
-  # keeping >= 180-260 GiB MemAvailable on every 929 GiB GB300 node even at c=7040.
+  # 220 GiB on head node 0 (co-hosting router + mooncake_master + indexer + w0)
+  # + 360 GiB/node on nodes 1..11 = 4.18 TiB (~4.08 TB) Shared L2 across all 12 hosts,
+  # keeping >= 150-200 GiB MemAvailable on every 929 GiB GB300 node even at c=7040.
   # (On 1.8 TB GB300 nodes, can be raised to segment_gb_per_node: 640, head_segment_gb: 480.)
-  segment_gb_per_node: 340
-  head_segment_gb: 200
+  segment_gb_per_node: 360
+  head_segment_gb: 220
   per_nic_segments: true
   allocation_strategy: local_first
-  eviction_high_watermark_ratio: 0.92
-  eviction_ratio: 0.05
+  eviction_high_watermark_ratio: 0.94
+  # 0.5% incremental eviction avoids 16-24s multi-million-key BatchEvict lock holds.
+  eviction_ratio: 0.005
   rpc_thread_num: 64
+  rpc_enable_tcp_no_delay: true
+  drop_log_memory: true
   default_kv_lease_ttl: 5000
   whole_batch_load: true
   metadata_server: P2PHANDSHAKE
@@ -28,11 +31,11 @@ roles:
   prefill:
     engine_env:
       # Lookahead async GPUDirect RDMA prefetch overlapping the next batch behind prefill forward.
-      # 2M-token cap ensures 100K-525K long-context hits overlap completely instead of falling back
-      # to synchronous batch_get_v2 inside run_batch (still dynamically bounded by live HBM capacity).
+      # 1M-token cap keeps each lookahead RDMA batch <= ~20 ms so it hides completely inside a
+      # 70-140 ms prefill forward without tail stalls at host_prefetch.finish().
       SGLANG_HICACHE_PREFETCH_NEXT_BATCH: 1
       SGLANG_HICACHE_PREFETCH_LOOKAHEAD_BATCHES: 1
-      SGLANG_HICACHE_PREFETCH_MAX_TOKENS: 2097152
+      SGLANG_HICACHE_PREFETCH_MAX_TOKENS: 1048576
       # Defer finished-request tree checkpoint/insert + offload submit into GPU forward shadow
       # while immediately publishing KV events so router sees hits with ~0 ms pre-launch stall.
       SGLANG_PREFILL_DEFER_WRITE_SUBMIT: 1
@@ -52,7 +55,11 @@ roles:
       SGLANG_SWA_DELTA_R_CHECKPOINT: 1
       SGLANG_KV_RETENTION_R_WEIGHTED: 1
 router_args:
-  # Flat Unified Shared L2 pool: zero cross-rank copy penalty (λ = 0) and direct Host->GPU RDMA latency.
-  - --copy-price=0
-  - --fetch-fixed-ms=10
-  - --fetch-ms-per-100k-tokens=5
+  # Preserve GPU HBM L1 locality (~95-99% 0.0 ms L1 hits, avoiding 24x HBM duplication) while
+  # pricing remote Mooncake GPUDirect RDMA accurately (~12 ms + 15 ms/100K vs 135 ms + 35 ms/100K
+  # PeerKVServicer) and capping auto copy-price so severe hot-spot spikes shed cleanly onto Shared L2.
+  - --copy-price=auto
+  - --copy-price-min=4.6
+  - --copy-price-max=32.0
+  - --fetch-fixed-ms=12
+  - --fetch-ms-per-100k-tokens=15

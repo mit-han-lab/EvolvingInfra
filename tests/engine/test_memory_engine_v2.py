@@ -706,11 +706,15 @@ def test_v41_flash_memv2_yaml_and_stack_generation(tmp_path):
 
     repo = Path(__file__).resolve().parents[2]
     cfg = load_config(repo / "examples/gb300/v41-flash-memv2.yaml")
-    assert cfg["mooncake_l2"]["segment_gb_per_node"] == 340
-    assert cfg["mooncake_l2"]["head_segment_gb"] == 200
+    assert cfg["mooncake_l2"]["segment_gb_per_node"] == 360
+    assert cfg["mooncake_l2"]["head_segment_gb"] == 220
+    assert cfg["mooncake_l2"]["eviction_ratio"] == pytest.approx(0.005)
+    assert cfg["mooncake_l2"]["rpc_enable_tcp_no_delay"] is True
     assert "--ep-placement-scope=node" in cfg["engine_args"]
+    assert "--copy-price=auto" in cfg["router_args"]
+    assert "--copy-price=0" not in cfg["router_args"]
     assert cfg["roles"]["prefill"]["engine_env"]["SGLANG_HICACHE_PREFETCH_NEXT_BATCH"] == 1
-    assert cfg["roles"]["prefill"]["engine_env"]["SGLANG_HICACHE_PREFETCH_MAX_TOKENS"] == 2097152
+    assert cfg["roles"]["prefill"]["engine_env"]["SGLANG_HICACHE_PREFETCH_MAX_TOKENS"] == 1048576
     assert cfg["roles"]["prefill"]["engine_env"]["SGLANG_PREFILL_DEFER_WRITE_SUBMIT"] == 1
     assert cfg["roles"]["decode"]["engine_env"]["SGLANG_DECODE_DELTA_ONLY_OFFLOAD"] == 1
 
@@ -1716,7 +1720,7 @@ def test_head_segment_gb_override_in_stack_start_mooncake_l2(tmp_path):
     hosts = [f"10.0.0.{i + 1}" for i in range(12)]
     nics = {0: "mlx5_0", 1: "mlx5_1", 2: "mlx5_4", 3: "mlx5_5"}
 
-    def _capture_seg_gb(rank: int) -> list[float]:
+    def _capture_started(rank: int) -> tuple[list[float], list[str]]:
         started = []
         with (
             mock.patch("evolving_infra.launch.hardware.gpu_count", return_value=4),
@@ -1734,15 +1738,21 @@ def test_head_segment_gb_override_in_stack_start_mooncake_l2(tmp_path):
             stack = Stack(cfg, hosts, rank=rank, work_dir=tmp_path / f"r{rank}")
             stack.start_mooncake_l2(nics)
         seg_sizes = []
+        master_argv: list[str] = []
         for name, argv in started:
             if name.startswith("mooncake-seg-"):
                 seg_sizes.append(float(argv[argv.index("--segment-gb") + 1]))
-        return seg_sizes
+            elif name == "mooncake-master":
+                master_argv = list(argv)
+        return seg_sizes, master_argv
 
-    head_segs = _capture_seg_gb(0)
-    worker_segs = _capture_seg_gb(1)
-    assert len(head_segs) == 4 and sum(head_segs) == pytest.approx(200.0)
-    assert len(worker_segs) == 4 and sum(worker_segs) == pytest.approx(340.0)
+    head_segs, master_argv = _capture_started(0)
+    worker_segs, _ = _capture_started(1)
+    assert len(head_segs) == 4 and sum(head_segs) == pytest.approx(220.0)
+    assert len(worker_segs) == 4 and sum(worker_segs) == pytest.approx(360.0)
+    assert "--eviction_ratio=0.005" in master_argv
+    assert "--rpc_enable_tcp_no_delay=true" in master_argv
+    assert "--drop_log_memory=true" in master_argv
 
 
 def test_batch_exists_v2_two_stage_miss_short_circuit_and_swa_tail_window():
@@ -1936,5 +1946,121 @@ def test_prelookup_waiting_requests_eliminates_sync_match_rpc():
         assert wrapper.prelookup_waiting_requests([req_unaligned]) == 0
     finally:
         wrapper.close()
+
+
+def test_fast_miss_head_probe_cold_short_delta_and_deep_l2_hit():
+    from decoupled_engine.srt.mem_cache.base_prefix_cache import MatchResult
+    from decoupled_engine.srt.mem_cache.hicache_storage import (
+        PoolHitPolicy,
+        PoolName,
+        PoolTransfer,
+    )
+    from decoupled_engine.srt.mem_cache.radix_cache import RadixKey
+    from decoupled_engine.srt.mem_cache.unified_cache.components import ComponentType
+    from decoupled_engine.srt.mem_cache.unified_cache.unified_cache_linker import (
+        UnifiedCacheLinkerWrapper,
+    )
+
+    page = 4
+    total_pages = 100
+    full_tokens = list(range(1, total_pages * page + 1))
+
+    class FakeComp:
+        component_type = ComponentType.FULL
+        sliding_window_size = 0
+
+        def build_external_linker_transfer(self, phase, indices, keys):
+            return PoolTransfer(
+                name=PoolName.KV,
+                device_indices=None,
+                keys=list(keys),
+                hit_policy=PoolHitPolicy.ALL_PAGES,
+            )
+
+    hit_depth_box = [0]
+    lookup_key_counts: list[int] = []
+
+    class FakeBackend:
+        pools = {PoolName.KV: object()}
+        layer_done_counter = object()
+        stats = {
+            "lookup_memo_hits": 0,
+            "lookup_memo_misses": 0,
+            "lookup_prelookup_hits": 0,
+            "lookup_fast_miss_probes": 0,
+            "exact_hits": 0,
+            "swa_branch_replays": 0,
+        }
+
+        def lookup_with_full_prefix(self, rid, transfers, *, trailing_tail_window=0):
+            n = len(transfers[0].keys)
+            lookup_key_counts.append(n)
+            depth = min(n, hit_depth_box[0])
+            return list(range(1, depth + 1)), depth
+
+        def close(self):
+            pass
+
+        def reset(self):
+            pass
+
+    fake_cache = types.SimpleNamespace(
+        tree_components={ComponentType.FULL},
+        components={ComponentType.FULL: FakeComp()},
+        _components_tuple=(FakeComp(),),
+        page_size=page,
+        tree_core=types.SimpleNamespace(
+            root_node=types.SimpleNamespace(children={}),
+            is_eagle=False,
+            enable_external_cache_linker=False,
+        ),
+        swa_reprefill_tail_tokens=lambda req: 0,
+        get_last_hash_value=lambda node: None,
+        _all_reduce_attn_groups=lambda t, op: None,
+    )
+    backend = FakeBackend()
+    wrapper = UnifiedCacheLinkerWrapper(fake_cache, backend)
+    base_match = MatchResult(
+        device_prefix_len=0,
+        last_device_node=0,
+        last_host_node=0,
+        host_hit_length=0,
+        best_match_node=0,
+    )
+    try:
+        # 1) Cold prompt (100 pages, 0 hit): single 16-page head probe, never sends 100 keys!
+        hit_depth_box[0] = 0
+        req_cold = types.SimpleNamespace(rid="cold-100")
+        res_cold = wrapper.match(RadixKey(full_tokens), req_cold, base_match)
+        assert res_cold.host_hit_length == 0
+        assert lookup_key_counts == [16]
+        assert backend.stats["lookup_fast_miss_probes"] == 1
+
+        # 2) Short Decode-delta hit (4 pages inside 100-page tail): resolved in 1 tiny 16-page probe!
+        lookup_key_counts.clear()
+        hit_depth_box[0] = 4
+        req_delta = types.SimpleNamespace(rid="delta-4")
+        res_delta = wrapper.match(RadixKey(full_tokens), req_delta, base_match)
+        assert res_delta.host_hit_length == 4 * page
+        assert lookup_key_counts == [16]
+        assert backend.stats["lookup_fast_miss_probes"] == 2
+
+        # 3) Deep L2 hit (80 pages inside 100-page tail): probes 16, then seamlessly continues
+        #    hashing from probe_hashes[-1] and hits all 80 pages with exact chained hashes!
+        lookup_key_counts.clear()
+        hit_depth_box[0] = 80
+        req_deep = types.SimpleNamespace(rid="deep-80")
+        res_deep = wrapper.match(RadixKey(full_tokens), req_deep, base_match)
+        assert res_deep.host_hit_length == 80 * page
+        assert lookup_key_counts == [16, 100]
+        from decoupled_engine.srt.mem_cache.utils import get_storage_hash_str
+
+        expected_hashes = get_storage_hash_str(
+            RadixKey(full_tokens[: 80 * page]), None, page_size=page
+        )
+        assert wrapper.hit_markers["deep-80"].tail_hashes == expected_hashes
+    finally:
+        wrapper.close()
+
 
 

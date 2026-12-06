@@ -471,6 +471,10 @@ class UnifiedCacheLinkerWrapper:
                 )
                 pre_result = None
 
+        total_tail_pages = (key_len - device_hit_len) // page
+        if total_tail_pages <= 0:
+            return result
+
         if pre_result is not None:
             tail_hashes, restorable, local_full_pages = pre_result
             if not tail_hashes:
@@ -485,25 +489,89 @@ class UnifiedCacheLinkerWrapper:
                 by_pool[transfer.name] = transfer
             self._bump_linker_stat("lookup_prelookup_hits", 1)
         else:
-            tail_hashes = self._tail_hashes(key, result, device_hit_len)
-            if not tail_hashes:
-                return result
-
-            lookup_transfers = []
-            for component in self._components:
-                transfer = component.build_external_linker_transfer(
-                    LinkerTransferPhase.LOOKUP, None, tail_hashes
+            # Fast-miss / short-delta head probe for long uncached tails (>64 pages = 16K
+            # tokens): hash & probe ONLY the leading `probe_pages` pages first (~0.2 ms).
+            # Cold prompts (page 0 missing) and short Decode-delta hits on long user turns
+            # finish in one tiny RPC without hashing or transmitting 64..3000 tail keys.
+            probe_pages = max(16, self._swa_replay_pages + 4)
+            if total_tail_pages > max(64, probe_pages * 2):
+                probe_end = device_hit_len + probe_pages * page
+                probe_hashes = get_storage_hash_str(
+                    key[device_hit_len:probe_end],
+                    last_hash,
+                    page_size=page,
                 )
-                if transfer is None:
+                if not probe_hashes:
                     return result
-                lookup_transfers.append(transfer)
-            by_pool = {transfer.name: transfer for transfer in lookup_transfers}
-            restorable, local_full_pages = self._call_lookup(req.rid, lookup_transfers)
+                probe_transfers = []
+                for component in self._components:
+                    transfer = component.build_external_linker_transfer(
+                        LinkerTransferPhase.LOOKUP, None, probe_hashes
+                    )
+                    if transfer is None:
+                        return result
+                    probe_transfers.append(transfer)
+                probe_restorable, probe_full_pages = self._call_lookup(
+                    req.rid, probe_transfers
+                )
+                # Confirm whether FULL continues past the probe window: if full_pages
+                # wasn't returned by a custom linker (0 while exact hits exist), infer
+                # from max(probe_restorable).
+                effective_probe_len = max(
+                    probe_full_pages, max(probe_restorable, default=0)
+                )
+                if effective_probe_len < len(probe_hashes):
+                    self._bump_linker_stat("lookup_fast_miss_probes", 1)
+                    tail_hashes = probe_hashes
+                    by_pool = {t.name: t for t in probe_transfers}
+                    restorable = probe_restorable
+                    local_full_pages = probe_full_pages
+                else:
+                    # Deep L2 hit: hash only the remaining suffix starting from
+                    # probe_hashes[-1] (zero redundant SHA256 of the head probe).
+                    tail_end = device_hit_len + total_tail_pages * page
+                    suffix_hashes = get_storage_hash_str(
+                        key[probe_end:tail_end],
+                        probe_hashes[-1],
+                        page_size=page,
+                    )
+                    tail_hashes = probe_hashes + suffix_hashes
+                    lookup_transfers = []
+                    for component in self._components:
+                        transfer = component.build_external_linker_transfer(
+                            LinkerTransferPhase.LOOKUP, None, tail_hashes
+                        )
+                        if transfer is None:
+                            return result
+                        lookup_transfers.append(transfer)
+                    by_pool = {t.name: t for t in lookup_transfers}
+                    restorable, local_full_pages = self._call_lookup(
+                        req.rid, lookup_transfers
+                    )
+            else:
+                tail_hashes = self._tail_hashes(key, result, device_hit_len)
+                if not tail_hashes:
+                    return result
+
+                lookup_transfers = []
+                for component in self._components:
+                    transfer = component.build_external_linker_transfer(
+                        LinkerTransferPhase.LOOKUP, None, tail_hashes
+                    )
+                    if transfer is None:
+                        return result
+                    lookup_transfers.append(transfer)
+                by_pool = {transfer.name: transfer for transfer in lookup_transfers}
+                restorable, local_full_pages = self._call_lookup(
+                    req.rid, lookup_transfers
+                )
 
         # Tail-relative: page 0 of `tail_hashes` is the first uncached page.
+        # Always size the consensus mask to `total_tail_pages` so TP ranks match
+        # even if one rank short-circuited via the head probe.
         exact_pages = self._sync_restorable_prefix(
             restorable,
-            num_pages=len(tail_hashes),
+            num_pages=total_tail_pages,
             device_hit_pages=0,
         )
 
@@ -649,9 +717,37 @@ class UnifiedCacheLinkerWrapper:
         last_hash: Optional[str],
         page: int,
     ) -> tuple[list[str], list[int], int]:
-        tail_hashes = get_storage_hash_str(tail_key, last_hash, page_size=page)
-        if not tail_hashes:
+        total_tail_pages = len(tail_key) // page
+        if total_tail_pages <= 0:
             return [], [], 0
+        probe_pages = max(16, self._swa_replay_pages + 4)
+        if total_tail_pages > max(64, probe_pages * 2):
+            probe_end = probe_pages * page
+            probe_hashes = get_storage_hash_str(
+                tail_key[:probe_end], last_hash, page_size=page
+            )
+            if not probe_hashes:
+                return [], [], 0
+            probe_transfers = []
+            for component in self._components:
+                transfer = component.build_external_linker_transfer(
+                    LinkerTransferPhase.LOOKUP, None, probe_hashes
+                )
+                if transfer is None:
+                    return [], [], 0
+                probe_transfers.append(transfer)
+            probe_restorable, probe_full = self._call_lookup(rid, probe_transfers)
+            if max(probe_full, max(probe_restorable, default=0)) < len(probe_hashes):
+                self._bump_linker_stat("lookup_fast_miss_probes", 1)
+                return probe_hashes, probe_restorable, probe_full
+            suffix_hashes = get_storage_hash_str(
+                tail_key[probe_end:], probe_hashes[-1], page_size=page
+            )
+            tail_hashes = probe_hashes + suffix_hashes
+        else:
+            tail_hashes = get_storage_hash_str(tail_key, last_hash, page_size=page)
+            if not tail_hashes:
+                return [], [], 0
         lookup_transfers = []
         for component in self._components:
             transfer = component.build_external_linker_transfer(

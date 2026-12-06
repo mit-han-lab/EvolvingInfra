@@ -342,11 +342,15 @@ class Stack:
                 f"--rpc_port={mc_port}",
                 f"--metrics_port={mc_metrics}",
                 f"--allocation_strategy={mc.get('allocation_strategy', 'local_first')}",
-                f"--eviction_high_watermark_ratio={mc.get('eviction_high_watermark_ratio', 0.92)}",
-                f"--eviction_ratio={mc.get('eviction_ratio', 0.05)}",
-                f"--rpc_thread_num={int(mc.get('rpc_thread_num', 32))}",
+                f"--eviction_high_watermark_ratio={mc.get('eviction_high_watermark_ratio', 0.94)}",
+                f"--eviction_ratio={mc.get('eviction_ratio', 0.005)}",
+                f"--rpc_thread_num={int(mc.get('rpc_thread_num', 64))}",
                 f"--default_kv_lease_ttl={mc.get('default_kv_lease_ttl', '5000')}",
             ]
+            if mc.get("rpc_enable_tcp_no_delay", True):
+                master_argv.append("--rpc_enable_tcp_no_delay=true")
+            if mc.get("drop_log_memory", True):
+                master_argv.append("--drop_log_memory=true")
             dyn_mode = mc.get("dynamic_replication_mode")
             if dyn_mode and dyn_mode != "off":
                 master_argv += [

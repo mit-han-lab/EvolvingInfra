@@ -21,6 +21,7 @@ import time
 import torch
 
 from decoupled_engine.srt.environ import envs
+from decoupled_engine.srt.managers.scheduler_components.phase_timers import phase
 from decoupled_engine.srt.runtime_context import get_parallel
 
 logger = logging.getLogger(__name__)
@@ -113,7 +114,8 @@ class NextBatchHostPrefetch:
             if not self._linker_submitted:
                 return
             started = time.perf_counter()
-            ready_tokens = self.cache.linker.finish_prefetch()
+            with phase("prefetch.finish"):
+                ready_tokens = self.cache.linker.finish_prefetch()
             self._linker_submitted = False
             logger.debug(
                 "Next-batch external-linker prefetch ready: requests=%d tokens=%d tail_wait_ms=%.3f",
@@ -128,8 +130,9 @@ class NextBatchHostPrefetch:
         started = time.perf_counter()
         # A local query is insufficient: every TP rank must finish before the
         # normal collective loading_check publishes the GPU prefix as reusable.
-        self.completion.finish_event.synchronize()
-        self.cache.loading_check()
+        with phase("prefetch.finish"):
+            self.completion.finish_event.synchronize()
+            self.cache.loading_check()
         logger.debug(
             "Next-batch host prefetch ready: requests=%d tokens=%d tail_wait_ms=%.3f",
             len(self.pins),
@@ -158,10 +161,11 @@ class NextBatchHostPrefetch:
         self.pins.clear()
 
     def prepare(self, batch):
-        if self.is_linker_mode:
-            self._prepare_linker(batch)
-            return
-        self._prepare_hicache(batch)
+        with phase("prefetch.prepare"):
+            if self.is_linker_mode:
+                self._prepare_linker(batch)
+                return
+            self._prepare_hicache(batch)
 
     def _prepare_linker(self, batch):
         s = self.scheduler
@@ -301,27 +305,30 @@ class NextBatchHostPrefetch:
         self.prepared = cc.prepare_loading()
 
     def submit(self):
-        if self.is_linker_mode:
-            if self.prepared_fence is not None:
-                fence = self.prepared_fence
-                self.prepared_fence = None
-                self._linker_submitted = self.cache.linker.submit_prefetch(fence)
-            # Overlap waiting-queue Mooncake ExistKey lookups with the GPU forward
-            # that just launched so admission & lookahead see ~0 ms match() latency.
-            prelookup = getattr(self.cache.linker, "prelookup_waiting_requests", None)
-            if prelookup is not None and self.scheduler.waiting_queue:
-                prelookup(self.scheduler.waiting_queue)
-            return
+        with phase("prefetch.submit"):
+            if self.is_linker_mode:
+                if self.prepared_fence is not None:
+                    fence = self.prepared_fence
+                    self.prepared_fence = None
+                    self._linker_submitted = self.cache.linker.submit_prefetch(fence)
+                # Overlap waiting-queue Mooncake ExistKey lookups with the GPU forward
+                # that just launched so admission & lookahead see ~0 ms match() latency.
+                prelookup = getattr(
+                    self.cache.linker, "prelookup_waiting_requests", None
+                )
+                if prelookup is not None and self.scheduler.waiting_queue:
+                    prelookup(self.scheduler.waiting_queue)
+                return
 
-        if self.prepared is None:
-            return
-        cc = self.cache.cache_controller
-        cc.submit_loading(self.prepared, wait_on_caller=False, defer_broadcast=True)
-        self.prepared = None
-        self.completion = cc.ack_load_queue[-1]
-        logger.debug(
-            "Next-batch host prefetch submitted: rids=%s tokens=%d bytes=%d",
-            [req.rid for req, _, _ in self.pins],
-            self.completion.num_tokens,
-            self.completion.num_bytes,
-        )
+            if self.prepared is None:
+                return
+            cc = self.cache.cache_controller
+            cc.submit_loading(self.prepared, wait_on_caller=False, defer_broadcast=True)
+            self.prepared = None
+            self.completion = cc.ack_load_queue[-1]
+            logger.debug(
+                "Next-batch host prefetch submitted: rids=%s tokens=%d bytes=%d",
+                [req.rid for req, _, _ in self.pins],
+                self.completion.num_tokens,
+                self.completion.num_bytes,
+            )
