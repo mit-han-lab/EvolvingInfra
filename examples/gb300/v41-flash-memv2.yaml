@@ -24,9 +24,9 @@ mooncake_l2:
 roles:
   prefill:
     engine_env:
-      # Lookahead async GPUDirect RDMA prefetch overlapping next 1-2 batches behind prefill forward.
+      # Lookahead async GPUDirect RDMA prefetch overlapping the next batch behind prefill forward.
       SGLANG_HICACHE_PREFETCH_NEXT_BATCH: 1
-      SGLANG_HICACHE_PREFETCH_LOOKAHEAD_BATCHES: 2
+      SGLANG_HICACHE_PREFETCH_LOOKAHEAD_BATCHES: 1
       # Whole-batch single-RPC GPUDirect RDMA load + SWA branch replay on mid-prompt branches.
       SGLANG_MOONCAKE_LINKER_WHOLE_BATCH_LOAD: 1
       SGLANG_MOONCAKE_LINKER_SWA_BRANCH_REPLAY: 1

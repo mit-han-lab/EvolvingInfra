@@ -239,7 +239,7 @@ class Stack:
                     "--unified-cache-external-linker-backend", "mooncake",
                     "--unified-cache-external-linker-config", json.dumps(linker_cfg),
                 ]
-        elif not self.peer_kv(w) and "--disable-peer-kv" not in extra:
+        if not self.peer_kv(w) and "--disable-peer-kv" not in extra:
             argv.append("--disable-peer-kv")
         if w.nodes > 1:
             # The first host's frontend takes the requests and the per-step outputs of every DP rank on every host.

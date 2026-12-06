@@ -721,11 +721,14 @@ def test_v41_flash_memv2_yaml_and_stack_generation(tmp_path):
         assert len(stack.workers) == 7  # 6P + 1 EP24 D
         p_argv = stack.engine_argv(stack.workers[0], {0: "mlx5_0", 1: "mlx5_1"}, 0)
         d_argv = stack.engine_argv(stack.workers[-1], {0: "mlx5_0", 1: "mlx5_1"}, 0)
+        assert "--disable-peer-kv" not in p_argv
+        # Static Decode workers still pass --disable-peer-kv so
+        # SGLANG_SYMMETRIC_ADMIT_AFTER_LAUNCH recognizes never_prefills_p_legs().
+        assert "--disable-peer-kv" in d_argv
         for argv in (p_argv, d_argv):
             assert "--enable-unified-cache-external-linker" in argv
             assert "--unified-cache-external-linker-backend" in argv
             assert "mooncake" in argv
-            assert "--disable-peer-kv" not in argv
             cfg_idx = argv.index("--unified-cache-external-linker-config") + 1
             mc_cfg = json.loads(argv[cfg_idx])
             assert mc_cfg["global_segment_size"] == 0
