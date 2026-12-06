@@ -759,6 +759,22 @@ class DSparkWorkerV2(BaseSpecWorker):
             scatter_compact_to_strided_into(
                 compact=comp, verify_lens=vl8, out=out, stride=stride, fill_value=0.0
             )
+        if envs.SGLANG_OPT_DSV41_COMPACT_RAGGED_ACCEPT.get():
+            from decoupled_engine.kernels.ops.speculative.dspark.commit_swa import (
+                build_compact_row_map,
+                committed_ring_swa_locations_compact,
+                committed_swa_locations_compact,
+            )
+
+            vl_w = torch.full((min(max_bs, 32),), min(4, stride), dtype=torch.int32, device=dev)
+            es_w, r2r_w, rwin_w = build_compact_row_map(vl_w, int(vl_w.sum().item()) + 16)
+            m_w = r2r_w.shape[0]
+            cl_w = torch.zeros((m_w,), dtype=torch.int64, device=dev)
+            pos_w = torch.zeros((m_w,), dtype=torch.int64, device=dev)
+            req_w = torch.zeros((vl_w.shape[0],), dtype=torch.int64, device=dev)
+            map_w = torch.zeros((16,), dtype=torch.int32, device=dev)
+            committed_swa_locations_compact(cl_w, map_w, vl_w, r2r_w, rwin_w)
+            committed_ring_swa_locations_compact(req_w, pos_w, vl_w, r2r_w, rwin_w, 64)
         torch.cuda.synchronize()
         if get_parallel().tp_rank == 0:
             logger.info(
@@ -1360,6 +1376,28 @@ class DSparkWorkerV2(BaseSpecWorker):
         if probe is not None and run_compact and layout is not None:
             verify_start_evt = probe.make_event()
             verify_end_evt = probe.make_event()
+        allow_compact_accept = bool(
+            run_compact
+            and layout is not None
+            and not layout.is_uniform_full
+            and envs.SGLANG_OPT_DSV41_COMPACT_RAGGED_ACCEPT.get()
+            and self._verify_planner.dynamic_ragged_enabled
+            and not fold_eligible
+            and self._sampling_graph_eligible(
+                batch=batch,
+                proposal_folded=proposal.folded,
+                sampling_info=sampling_info,
+                simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+                draft_input=draft_input,
+            )
+            and self._rejection_noise is not None
+            and not get_spec().speculative_use_block_verification
+            and (
+                sampling_info is None
+                or getattr(sampling_info, "sampling_mask_batch_indices", None) is None
+            )
+            and not self._observers.needs_strided_target_logits
+        )
         with self._observers.segment(InfoSegment.TARGET_VERIFY):
             if run_compact:
                 target_verify, hidden_strided = self._verify_executor.run_compact(
@@ -1375,6 +1413,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                     verify_ids_2d=verify_ids_2d,
                     verify_start_evt=verify_start_evt,
                     verify_end_evt=verify_end_evt,
+                    allow_compact_accept=allow_compact_accept,
                 )
             else:
                 if (
@@ -1451,27 +1490,71 @@ class DSparkWorkerV2(BaseSpecWorker):
                         draft_cache_loc=draft_cache_loc,
                     )
             elif self._verify_planner.dynamic_ragged_enabled and layout is not None:
-                capture_bs = (
-                    getattr(target_runner, "capture_bs", None)
-                    if target_runner is not None
-                    else None
-                )
-                cache_loc = self._kv_injector.ids_for(verify_window.kv_loc_plan)
-                with self._draft_context():
-                    region_accept = self._sampling_accept_graph.run_ragged(
-                        bs=bs,
-                        verify_ids_2d=verify_ids_2d,
-                        prefix_lens=prefix_lens,
-                        req_pool_indices=batch.req_pool_indices,
-                        positions_2d=verify_window.positions_2d,
-                        cache_loc=cache_loc,
-                        verify_lens=layout.verify_lens,
-                        target_logits_buf=self._verify_executor._last_compact_logits_buf,
-                        target_hidden_buf=self._verify_executor._last_compact_hidden_buf,
-                        sampling_info=sampling_info,
-                        draft_input=draft_input,
-                        capture_bs=capture_bs,
+                if self._verify_executor._last_verify_was_compact:
+                    cap_slots = (
+                        target_runner._ragged_capture_slots(layout.graph_num_tokens)
+                        if target_runner is not None
+                        else bs
                     )
+                    if (
+                        self.draft_model_runner.kv_index_translator.is_translating
+                        or self.target_worker.model_runner.kv_index_translator.is_translating
+                    ):
+                        compact_cache_loc = self._kv_injector.ids_for(
+                            verify_window.kv_loc_plan,
+                            cols=self._verify_executor._last_compact_window_index,
+                        )
+                    else:
+                        compact_cache_loc = self._verify_executor._last_compact_cache_loc
+                    with self._draft_context():
+                        region_accept = self._sampling_accept_graph.run_ragged_compact(
+                            bs=bs,
+                            graph_bs=cap_slots,
+                            num_tokens=layout.graph_num_tokens,
+                            verify_ids_2d=verify_ids_2d,
+                            prefix_lens=prefix_lens,
+                            req_pool_indices=batch.req_pool_indices,
+                            compact_positions=self._verify_executor._last_compact_positions,
+                            compact_cache_loc=compact_cache_loc,
+                            verify_lens=layout.verify_lens,
+                            target_logits_buf=self._verify_executor._last_compact_logits_buf,
+                            target_hidden_buf=self._verify_executor._last_compact_hidden_buf,
+                            sampling_info=sampling_info,
+                            draft_input=draft_input,
+                        )
+                else:
+                    capture_bs = (
+                        getattr(target_runner, "capture_bs", None)
+                        if target_runner is not None
+                        else None
+                    )
+                    cache_loc = self._kv_injector.ids_for(verify_window.kv_loc_plan)
+                    with self._draft_context():
+                        region_accept = self._sampling_accept_graph.run_ragged(
+                            bs=bs,
+                            verify_ids_2d=verify_ids_2d,
+                            prefix_lens=prefix_lens,
+                            req_pool_indices=batch.req_pool_indices,
+                            positions_2d=verify_window.positions_2d,
+                            cache_loc=cache_loc,
+                            verify_lens=layout.verify_lens,
+                            target_logits_buf=self._verify_executor._last_compact_logits_buf,
+                            target_hidden_buf=self._verify_executor._last_compact_hidden_buf,
+                            sampling_info=sampling_info,
+                            draft_input=draft_input,
+                            capture_bs=capture_bs,
+                        )
+        if (
+            run_compact
+            and layout is not None
+            and region_accept is None
+            and self._verify_executor._last_verify_was_compact
+        ):
+            hidden_strided = self._verify_executor.materialize_strided_from_compact(
+                layout=layout,
+                logits_output=logits_output,
+                sampling_info=sampling_info,
+            )
         # The accept and its commits ran in a graph: the verify graph's fold or the
         # sampling-accept region replayed right after it.
         graph_accept = folded_accept or region_accept is not None
@@ -1536,11 +1619,22 @@ class DSparkWorkerV2(BaseSpecWorker):
                     commit_lens=accept.commit_lens,
                 )
             if batch.return_logprob:
+                compact_logprobs = (
+                    run_compact
+                    and layout is not None
+                    and self._verify_executor._last_verify_was_compact
+                )
                 compute_spec_logprobs(
                     batch,
                     logits_output,
                     accept.out_tokens.reshape(-1),
                     chain_stride=self.verify_num_draft_tokens,
+                    chain_extend_start_loc=(
+                        layout.extend_start_loc if compact_logprobs else None
+                    ),
+                    chain_verify_lens=(
+                        layout.verify_lens if compact_logprobs else None
+                    ),
                 )
 
             relay = self._future_relay_in_graph(

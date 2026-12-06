@@ -777,6 +777,15 @@ class DsparkStepObservers:
     def begin_step(self) -> None:
         self._info_dumper.begin_step()
 
+    @property
+    def needs_strided_target_logits(self) -> bool:
+        """True when an active observer indexes ``target_logits`` in strided [bs*stride, V] layout."""
+        return bool(
+            self._sts_collect_path
+            or envs.SGLANG_DSPARK_DEBUG_CONFIDENCE_METRICS.get()
+            or self._block_accept_recorder is not None
+        )
+
     def segment(self, name: Union[InfoSegment, str]) -> ContextManager[None]:
         return self._info_dumper.segment(name)
 

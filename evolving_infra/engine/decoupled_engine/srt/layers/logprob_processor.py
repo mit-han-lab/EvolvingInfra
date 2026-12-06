@@ -390,6 +390,8 @@ def compute_spec_logprobs(
     *,
     accept_index: Optional[torch.Tensor] = None,
     chain_stride: Optional[int] = None,
+    chain_extend_start_loc: Optional[torch.Tensor] = None,
+    chain_verify_lens: Optional[torch.Tensor] = None,
 ):
     assert (accept_index is None) != (chain_stride is None), (
         "pass exactly one of accept_index / chain_stride"
@@ -403,6 +405,19 @@ def compute_spec_logprobs(
         flat_accept_idx = accept_index.long().reshape(-1)
         gathered_logits = next_token_logits[flat_accept_idx]
         accepted_token_ids = predict[flat_accept_idx]
+    elif chain_extend_start_loc is not None:
+        max_accept = chain_stride
+        assert chain_verify_lens is not None
+        device = next_token_logits.device
+        starts = chain_extend_start_loc[:bs].to(device=device, dtype=torch.int64)
+        vlens = chain_verify_lens[:bs].to(device=device, dtype=torch.int64)
+        cols = torch.arange(max_accept, device=device, dtype=torch.int64).unsqueeze(0)
+        safe_cols = torch.minimum(cols, (vlens - 1).clamp_min(0).unsqueeze(1))
+        flat_idx = (starts.unsqueeze(1) + safe_cols).reshape(-1).clamp(
+            0, max(next_token_logits.shape[0] - 1, 0)
+        )
+        gathered_logits = next_token_logits[flat_idx]
+        accepted_token_ids = predict
     else:
         max_accept = chain_stride
         # Guards the layout contract the identity gather rests on: out token

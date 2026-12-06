@@ -112,6 +112,7 @@ def sampling_accept_commit_lens(
             draft_sampler.markov_head, "vocab_subset_sub_to_orig", None
         ),
     )
+    is_compact = io.compact_extend_start_loc is not None
     correct_len, bonus, cap_trim_lens = accept_draft_tokens(
         candidates=io.candidates,
         target_logits=io.logits,
@@ -125,10 +126,17 @@ def sampling_accept_commit_lens(
         draft_input=graph_draft_input,
         gamma=stride - 1,
         verify_num_draft_tokens=stride,
-        cutoff_verify_lens=verify_lens.clamp(min=1) if use_cutoff_verify_lens else None,
+        cutoff_verify_lens=(
+            verify_lens
+            if is_compact
+            else (verify_lens.clamp(min=1) if use_cutoff_verify_lens else None)
+        ),
         fused_argmax=fused_argmax,
         block_verification=block_verification,
         rejection_noise=rejection_noise,
+        compact_extend_start_loc=io.compact_extend_start_loc,
+        compact_row_to_req=io.compact_row_to_req,
+        compact_row_within=io.compact_row_within,
     )
     commit_lens = build_accept_outs(
         correct_len=correct_len,
@@ -198,6 +206,8 @@ class DsparkSamplingAcceptGraph:
         self._ragged_req_pool_indices_buf: Optional[torch.Tensor] = None
         self._ragged_out_cache_loc_buf: Optional[torch.Tensor] = None
         self._ragged_positions_buf: Optional[torch.Tensor] = None
+        self._compact_out_cache_loc_buf: Optional[torch.Tensor] = None
+        self._compact_positions_buf: Optional[torch.Tensor] = None
         self._capture_stream: Optional[torch.cuda.Stream] = None
         self._proj_stream: Optional[torch.cuda.Stream] = None
         self._proj_event: Optional[torch.cuda.Event] = None
@@ -636,6 +646,255 @@ class DsparkSamplingAcceptGraph:
             overlap_proj_stream=overlap_stream,
             overlap_proj_event=overlap_event,
             cache_loc_override=None,
+        )
+        self.committed_engram = epilogue.engram_history() is not None
+        self._run(key, region)
+        return epilogue.read_accept(bs)
+
+    def run_ragged_compact(
+        self,
+        *,
+        bs: int,
+        graph_bs: int,
+        num_tokens: int,
+        verify_ids_2d: torch.Tensor,
+        prefix_lens: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        compact_positions: torch.Tensor,
+        compact_cache_loc: torch.Tensor,
+        verify_lens: torch.Tensor,
+        target_logits_buf: Optional[torch.Tensor],
+        target_hidden_buf: Optional[torch.Tensor],
+        sampling_info=None,
+        draft_input=None,
+    ) -> Optional[AcceptOuts]:
+        """Zero-scatter CUDA-graphed sampling-accept + SWA KV commit directly over
+        compact [M, V] / [M, H] target-verify buffers (SGLANG_OPT_DSV41_COMPACT_RAGGED_ACCEPT)."""
+        if (
+            self.disabled
+            or target_logits_buf is None
+            or target_hidden_buf is None
+            or compact_positions is None
+            or compact_cache_loc is None
+            or self._rejection_noise is None
+            or self._block_verification
+            or bs <= 0
+            or num_tokens <= 0
+        ):
+            return None
+        draft_sampler = self._resolve_draft_sampler()
+        if draft_sampler is None or (
+            not draft_sampler.greedy_draft and draft_sampler.step_logits is None
+        ):
+            return None
+        epilogue = self._epilogue
+        if bs > epilogue.max_bs or epilogue.deferred_commit is not None:
+            return None
+        graph_bs = max(bs, min(int(graph_bs), epilogue.max_bs))
+        if (
+            target_logits_buf.shape[0] < num_tokens
+            or target_hidden_buf.shape[0] < num_tokens
+            or compact_positions.shape[0] < num_tokens
+            or compact_cache_loc.shape[0] < num_tokens
+        ):
+            return None
+
+        need_top_k = bool(
+            sampling_info is not None and sampling_info.need_top_k_sampling
+        )
+        top_ks_tensor: Optional[torch.Tensor] = None
+        graph_draft_input: Optional[GraphDraftInput] = None
+        topk_key: Hashable = (False, 0, None)
+        if need_top_k:
+            if (
+                not self._support_top_k
+                or self._top_ks_buf is None
+                or draft_input is None
+                or int(draft_input.max_top_k) > BLOCKWISE_TOP_K_MAX
+            ):
+                return None
+            max_top_k = int(draft_input.max_top_k)
+            uniform_top_k = draft_input.uniform_top_k_value
+            pad_val = int(uniform_top_k) if uniform_top_k is not None else max_top_k
+            top_ks_tensor = self._stage_top_ks(
+                bs=bs,
+                graph_bs=graph_bs,
+                top_ks=sampling_info.top_ks,
+                uniform_top_k=uniform_top_k,
+                pad_val=max(pad_val, 1),
+            )
+            graph_draft_input = GraphDraftInput(
+                max_top_k=max_top_k, uniform_top_k_value=uniform_top_k
+            )
+            fast_bf16_topk = bool(
+                envs.SGLANG_OPT_DSV41_FAST_TOPK_THRESHOLDS.get()
+                and target_logits_buf.is_cuda
+                and target_logits_buf.dtype == torch.bfloat16
+                and target_logits_buf.stride(-1) == 1
+            )
+            topk_key = (
+                True,
+                0 if fast_bf16_topk else max_top_k,
+                None if fast_bf16_topk else uniform_top_k,
+            )
+
+        stride = epilogue.stride
+        max_bs = epilogue.max_bs
+        dev = self._device
+        if self._ragged_candidates_buf is None:
+            self._ragged_candidates_buf = torch.zeros(
+                (max_bs, stride), dtype=verify_ids_2d.dtype, device=dev
+            )
+            self._ragged_seq_lens_buf = torch.zeros(
+                (max_bs,), dtype=prefix_lens.dtype, device=dev
+            )
+            self._ragged_req_pool_indices_buf = torch.zeros(
+                (max_bs,), dtype=req_pool_indices.dtype, device=dev
+            )
+            self._ragged_out_cache_loc_buf = torch.zeros(
+                (max_bs * stride,), dtype=torch.int64, device=dev
+            )
+            self._ragged_positions_buf = torch.zeros(
+                (max_bs * stride,), dtype=compact_positions.dtype, device=dev
+            )
+        if (
+            self._compact_out_cache_loc_buf is None
+            or self._compact_out_cache_loc_buf.shape[0] < num_tokens
+        ):
+            cap_m = max(max_bs * stride, num_tokens)
+            self._compact_out_cache_loc_buf = torch.zeros(
+                (cap_m,), dtype=torch.int64, device=dev
+            )
+            self._compact_positions_buf = torch.zeros(
+                (cap_m,), dtype=compact_positions.dtype, device=dev
+            )
+
+        cache_src = compact_cache_loc.reshape(-1)[:num_tokens]
+        if cache_src.dtype != torch.int64:
+            cache_src = cache_src.to(torch.int64)
+        pos_src = compact_positions.reshape(-1)[:num_tokens]
+        if envs.SGLANG_OPT_DSV41_FAST_RAGGED_VERIFY_PREP.get() and hasattr(
+            torch, "_foreach_copy_"
+        ):
+            pairs = (
+                (self._ragged_candidates_buf[:bs], verify_ids_2d),
+                (self._ragged_seq_lens_buf[:bs], prefix_lens[:bs]),
+                (self._ragged_req_pool_indices_buf[:bs], req_pool_indices[:bs]),
+                (self._compact_out_cache_loc_buf[:num_tokens], cache_src),
+                (self._compact_positions_buf[:num_tokens], pos_src),
+            )
+            by_dt: dict[tuple[torch.dtype, torch.dtype], tuple[list, list]] = {}
+            for dst, src in pairs:
+                key_dt = (dst.dtype, src.dtype)
+                grp = by_dt.get(key_dt)
+                if grp is None:
+                    by_dt[key_dt] = ([dst], [src])
+                else:
+                    grp[0].append(dst)
+                    grp[1].append(src)
+            for g_dsts, g_srcs in by_dt.values():
+                torch._foreach_copy_(g_dsts, g_srcs)
+            if bs < graph_bs:
+                torch._foreach_zero_(
+                    [
+                        self._ragged_candidates_buf[bs:graph_bs],
+                        self._ragged_seq_lens_buf[bs:graph_bs],
+                        self._ragged_req_pool_indices_buf[bs:graph_bs],
+                    ]
+                )
+        else:
+            self._ragged_candidates_buf[:bs].copy_(verify_ids_2d)
+            self._ragged_seq_lens_buf[:bs].copy_(prefix_lens[:bs])
+            self._ragged_req_pool_indices_buf[:bs].copy_(req_pool_indices[:bs])
+            self._compact_out_cache_loc_buf[:num_tokens].copy_(cache_src)
+            self._compact_positions_buf[:num_tokens].copy_(pos_src)
+            if bs < graph_bs:
+                self._ragged_candidates_buf[bs:graph_bs].zero_()
+                self._ragged_seq_lens_buf[bs:graph_bs].zero_()
+                self._ragged_req_pool_indices_buf[bs:graph_bs].zero_()
+
+        epilogue.begin_step(verify_lens, armed=True)
+
+        overlap_stream = None
+        overlap_event = None
+        if (
+            self._overlap_commit_kv
+            and torch.device(self._device).type == "cuda"
+        ):
+            if self._proj_stream is None:
+                self._proj_stream = torch.cuda.Stream(device=self._device)
+                self._proj_event = torch.cuda.Event()
+            overlap_stream = self._proj_stream
+            overlap_event = self._proj_event
+
+        from decoupled_engine.kernels.ops.speculative.dspark.commit_swa import (
+            build_compact_row_map,
+        )
+
+        candidates_view = self._ragged_candidates_buf[:graph_bs]
+        logits_view = target_logits_buf[:num_tokens]
+        hidden_view = target_hidden_buf[:num_tokens]
+        seq_lens_view = self._ragged_seq_lens_buf[:graph_bs]
+        req_pool_view = self._ragged_req_pool_indices_buf[:graph_bs]
+        cache_loc_view = self._compact_out_cache_loc_buf[:num_tokens]
+        positions_view = self._compact_positions_buf[:num_tokens]
+
+        accept_fn = partial(
+            sampling_accept_commit_lens,
+            draft_sampler=draft_sampler,
+            epilogue=epilogue,
+            tp_sync=self._tp_sync,
+            fused_argmax=self._fused_argmax,
+            block_verification=self._block_verification,
+            rejection_noise=self._rejection_noise,
+            top_ks=top_ks_tensor,
+            graph_draft_input=graph_draft_input,
+            use_cutoff_verify_lens=True,
+        )
+
+        def region():
+            extend_start_loc, row_to_req, row_within = build_compact_row_map(
+                epilogue.verify_lens_buf[:graph_bs], num_tokens
+            )
+            io = StaticVerifyIO(
+                candidates=candidates_view,
+                logits=logits_view,
+                hidden=hidden_view,
+                seq_lens=seq_lens_view,
+                req_pool_indices=req_pool_view,
+                out_cache_loc=cache_loc_view,
+                positions=positions_view,
+                compact_extend_start_loc=extend_start_loc,
+                compact_row_to_req=row_to_req,
+                compact_row_within=row_within,
+            )
+            return epilogue.run_static(
+                io,
+                accept=accept_fn,
+                gate=self._gate,
+                kv_projected=False,
+                overlap_proj_stream=overlap_stream,
+                overlap_proj_event=overlap_event,
+                cache_loc_override=None,
+            )
+
+        key = (
+            "ragged_compact",
+            graph_bs,
+            num_tokens,
+            logits_view.data_ptr(),
+            hidden_view.data_ptr(),
+            cache_loc_view.data_ptr(),
+            positions_view.data_ptr(),
+            draft_sampler.params.temperatures.data_ptr(),
+            0
+            if draft_sampler.step_logits is None
+            else draft_sampler.step_logits.data_ptr(),
+            0
+            if draft_sampler.step_lse is None
+            else draft_sampler.step_lse.data_ptr(),
+            topk_key,
+            overlap_stream is not None,
         )
         self.committed_engram = epilogue.engram_history() is not None
         self._run(key, region)

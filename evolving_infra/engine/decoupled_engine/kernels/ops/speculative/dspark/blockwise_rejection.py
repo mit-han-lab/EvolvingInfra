@@ -80,13 +80,22 @@ def _bf16_radix_hist_hi_kernel(
 def _bf16_radix_select_hi_kernel(
     hist_hi_ptr,
     top_ks_ptr,
+    row_to_req_ptr,
     target_hi_ptr,
     rem_k_ptr,
     V,
     STRIDE: tl.constexpr,
+    HAS_ROW_TO_REQ: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    req = row // STRIDE
+    if HAS_ROW_TO_REQ:
+        req = tl.load(row_to_req_ptr + row).to(tl.int64)
+        if req < 0:
+            tl.store(target_hi_ptr + row, 0)
+            tl.store(rem_k_ptr + row, 0)
+            return
+    else:
+        req = row // STRIDE
     k64 = tl.load(top_ks_ptr + req).to(tl.int64)
     if k64 >= V:
         tl.store(target_hi_ptr + row, 0)
@@ -166,6 +175,7 @@ def fast_bf16_top_k_thresholds(
     top_ks: torch.Tensor,
     *,
     stride: int,
+    row_to_req: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Bit-exact per-row k-th largest BF16 logit (fp32, or -inf when k >= vocab)
     via a 2-pass 8-bit radix histogram. Graph-safe and zero host sync."""
@@ -177,6 +187,8 @@ def fast_bf16_top_k_thresholds(
     num_blocks = triton.cdiv(vocab, _TOPK_RADIX_BLOCK)
     logits_u16 = target_logits.view(torch.uint16)
     ks_req = top_ks.reshape(-1).contiguous()
+    has_row_to_req = row_to_req is not None
+    r2r_ptr = row_to_req.contiguous() if has_row_to_req else ks_req
     hist = torch.zeros((2, rows, 256), dtype=torch.int32, device=device)
     target_hi = torch.empty((rows,), dtype=torch.int32, device=device)
     rem_k = torch.empty((rows,), dtype=torch.int32, device=device)
@@ -192,10 +204,12 @@ def fast_bf16_top_k_thresholds(
     _bf16_radix_select_hi_kernel[(rows,)](
         hist[0],
         ks_req,
+        r2r_ptr,
         target_hi,
         rem_k,
         vocab,
         STRIDE=stride,
+        HAS_ROW_TO_REQ=has_row_to_req,
         num_warps=1,
     )
     _bf16_radix_hist_lo_kernel[(rows, num_blocks)](
@@ -243,13 +257,15 @@ def top_k_thresholds(
     stride: int,
     width: int,
     uniform_top_k: Optional[int] = None,
+    row_to_req: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Per target row, the logit ``blockwise_rejection_triton`` keeps the row at: its
     request's k-th largest logit (fp32), or -inf where the request keeps the whole
     vocabulary (k >= vocab).
 
-    ``target_logits`` [bs * stride, vocab] holds ``stride`` rows per request, before the
-    temperature (a positive temperature keeps the order). ``width`` bounds every k below
+    ``target_logits`` [bs * stride, vocab] (or [M, vocab] when ``row_to_req`` is
+    provided for compact ragged verify) holds target logits before temperature
+    (a positive temperature keeps the order). ``width`` bounds every k below
     the vocabulary and is the selection's static width, so a CUDA graph can capture the
     call. Every token tied with the k-th largest logit stays, as in the sampler's top-k."""
     rows, vocab = target_logits.shape
@@ -259,10 +275,18 @@ def top_k_thresholds(
         and target_logits.dtype == torch.bfloat16
         and target_logits.stride(-1) == 1
     ):
-        return fast_bf16_top_k_thresholds(target_logits, top_ks, stride=stride)
+        return fast_bf16_top_k_thresholds(
+            target_logits, top_ks, stride=stride, row_to_req=row_to_req
+        )
     width = min(int(width), vocab)
-    ks = top_ks.reshape(-1)[: rows // stride].to(torch.int64).repeat_interleave(stride)
-    truncated = ks < vocab
+    if row_to_req is not None:
+        req = row_to_req.to(device=target_logits.device, dtype=torch.int64)
+        ks_req = top_ks.reshape(-1).to(device=target_logits.device, dtype=torch.int64)
+        ks = ks_req[req.clamp_min(0)]
+        truncated = (req >= 0) & (ks < vocab)
+    else:
+        ks = top_ks.reshape(-1)[: rows // stride].to(torch.int64).repeat_interleave(stride)
+        truncated = ks < vocab
     torch._assert_async(
         torch.all(~truncated | (ks <= width)), "top-k beyond the threshold width"
     )
@@ -374,6 +398,8 @@ def _stats_kernel(
     draft_stride_1,
     target_temp_ptr,
     draft_temp_ptr,
+    row_to_req_ptr,
+    row_within_ptr,
     target_vocab,
     draft_vocab,
     STRIDE: tl.constexpr,
@@ -381,13 +407,21 @@ def _stats_kernel(
     BLOCK: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
     HAS_THRESHOLDS: tl.constexpr,
+    IS_COMPACT: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    req = row // STRIDE
-    step = row % STRIDE
-    if step == STRIDE - 1:
-        # Bonus row: its resample reads raw logits, no stats.
-        return
+    if IS_COMPACT:
+        req = tl.load(row_to_req_ptr + row).to(tl.int64)
+        step = tl.load(row_within_ptr + row).to(tl.int64)
+        if (req < 0) | (step >= STRIDE - 1):
+            # Padded compact row or bonus row: no stats needed.
+            return
+    else:
+        req = row // STRIDE
+        step = row % STRIDE
+        if step == STRIDE - 1:
+            # Bonus row: its resample reads raw logits, no stats.
+            return
     block_idx = tl.program_id(1)
     offs = block_idx * BLOCK + tl.arange(0, BLOCK)
     t_temp = tl.load(target_temp_ptr + req).to(tl.float32)
@@ -437,6 +471,7 @@ def _rejection_kernel(
     candidates_ptr,
     candidates_stride,
     verify_lens_ptr,
+    extend_start_loc_ptr,
     t_max_ptr,
     t_sumexp_ptr,
     d_max_ptr,
@@ -466,8 +501,21 @@ def _rejection_kernel(
     HAS_CUTOFF: tl.constexpr,
     HAS_THRESHOLDS: tl.constexpr,
     HAS_DRAFT_VOCAB_MAP: tl.constexpr,
+    IS_COMPACT: tl.constexpr,
 ):
     req = tl.program_id(0).to(tl.int64)
+    vlen = tl.load(verify_lens_ptr + req).to(tl.int32) if HAS_CUTOFF else STRIDE
+    if IS_COMPACT:
+        if vlen <= 0:
+            tl.store(raw_len_ptr + req, 0)
+            tl.store(correct_len_ptr + req, 0)
+            tl.store(trim_ptr + req, 0)
+            tl.store(rej_lse_ptr + req, 0.0)
+            tl.store(rej_lse_ptr + bs + req, 0.0)
+            return
+        req_start = tl.load(extend_start_loc_ptr + req).to(tl.int64)
+    else:
+        req_start = req * STRIDE
     seed = _step_seed(key, counter_ptr)
     t_temp = tl.load(target_temp_ptr + req).to(tl.float32)
     d_temp = 1.0
@@ -476,8 +524,9 @@ def _rejection_kernel(
     accepted = tl.zeros((), tl.int32)
     verifying = True
     for i in range(STRIDE - 1):
-        if verifying:
-            row = req * STRIDE + i
+        step_active = verifying & (i < vlen) if IS_COMPACT else verifying
+        if step_active:
+            row = req_start + i
             token = tl.load(candidates_ptr + req * candidates_stride + i + 1).to(
                 tl.int64
             )
@@ -533,14 +582,19 @@ def _rejection_kernel(
     tl.store(raw_len_ptr + req, accepted)
     capped = accepted
     if HAS_CUTOFF:
-        cap = tl.load(verify_lens_ptr + req).to(tl.int32) - 1
+        cap = tl.maximum(vlen - 1, 0)
         capped = tl.minimum(accepted, cap)
     tl.store(correct_len_ptr + req, capped)
     tl.store(trim_ptr + req, accepted - capped)
     t_lse_rej = 0.0
     d_lse_rej = 0.0
-    if accepted < STRIDE - 1:
-        rej_row = req * STRIDE + accepted
+    need_rej_lse = (
+        (accepted < STRIDE - 1) & (accepted < vlen)
+        if IS_COMPACT
+        else (accepted < STRIDE - 1)
+    )
+    if need_rej_lse:
+        rej_row = req_start + accepted
         t_lse_rej = _global_lse(
             t_max_ptr, t_sumexp_ptr, rej_row, NUM_BLOCKS, PADDED_BLOCKS
         )
@@ -567,6 +621,8 @@ def _resample_kernel(
     rej_lse_ptr,
     candidates_ptr,
     candidates_stride,
+    verify_lens_ptr,
+    extend_start_loc_ptr,
     target_logits_ptr,
     target_stride,
     thresholds_ptr,
@@ -587,12 +643,20 @@ def _resample_kernel(
     HAS_DRAFT_LOGITS: tl.constexpr,
     HAS_THRESHOLDS: tl.constexpr,
     HAS_DRAFT_VOCAB_MAP: tl.constexpr,
+    IS_COMPACT: tl.constexpr,
 ):
     req = tl.program_id(0).to(tl.int64)
     block_idx = tl.program_id(1)
-    seed = _step_seed(key, counter_ptr)
     r = tl.load(raw_len_ptr + req).to(tl.int64)
-    row = req * STRIDE + r
+    if IS_COMPACT:
+        vlen = tl.load(verify_lens_ptr + req).to(tl.int64)
+        if (vlen <= 0) | (r >= vlen):
+            # Padded slot or capped request (bonus is candidates[req, capped + 1]).
+            return
+        row = tl.load(extend_start_loc_ptr + req).to(tl.int64) + r
+    else:
+        row = req * STRIDE + r
+    seed = _step_seed(key, counter_ptr)
     is_bonus = r == STRIDE - 1
     offs = block_idx * BLOCK + tl.arange(0, BLOCK)
     mask = offs < target_vocab
@@ -654,6 +718,7 @@ def _insert_kernel(
     bonus_ptr,
     correct_len_ptr,
     raw_len_ptr,
+    verify_lens_ptr,
     res_max_ptr,
     res_arg_ptr,
     candidates_ptr,
@@ -661,8 +726,14 @@ def _insert_kernel(
     counter_ptr,
     NUM_BLOCKS: tl.constexpr,
     PADDED_BLOCKS: tl.constexpr,
+    IS_COMPACT: tl.constexpr,
 ):
     req = tl.program_id(0).to(tl.int64)
+    if IS_COMPACT and tl.load(verify_lens_ptr + req) <= 0:
+        tl.store(bonus_ptr + req, 0)
+        if req == 0:
+            tl.store(counter_ptr, tl.load(counter_ptr) + 1)
+        return
     capped = tl.load(correct_len_ptr + req)
     raw = tl.load(raw_len_ptr + req)
     if capped < raw:
@@ -709,17 +780,30 @@ def blockwise_rejection_triton(
     target_thresholds: Optional[torch.Tensor] = None,
     draft_lse: Optional[torch.Tensor] = None,
     draft_vocab_orig_to_sub: Optional[torch.Tensor] = None,
+    extend_start_loc: Optional[torch.Tensor] = None,
+    row_to_req: Optional[torch.Tensor] = None,
+    row_within: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """``draft_logits`` is pre-temperature, or None for a one-hot draft.
     ``draft_lse`` (optional fp32 [bs, >= stride - 1]) supplies precomputed
     ``logsumexp(draft_logits / draft_temperatures, dim=-1)`` so ``_stats_kernel``
     skips reading ``draft_logits``.
     ``target_thresholds`` (fp32, one per target row, ``top_k_thresholds``) keeps each
-    target row's logits at or above it; None keeps the whole vocabulary. Returns
-    (correct_len int32, bonus int64, cap_trim_lens int32), each [bs]."""
+    target row's logits at or above it; None keeps the whole vocabulary.
+    When ``extend_start_loc``, ``row_to_req``, and ``row_within`` are provided,
+    ``target_logits`` is compact ``[M, vocab]`` instead of strided ``[bs * stride, vocab]``.
+    Returns (correct_len int32, bonus int64, cap_trim_lens int32), each [bs]."""
     bs, stride = candidates.shape
-    target_vocab = target_logits.shape[-1]
-    assert target_logits.stride(-1) == 1 and target_logits.shape[0] == bs * stride
+    num_rows, target_vocab = target_logits.shape
+    is_compact = extend_start_loc is not None
+    if is_compact:
+        assert cutoff_verify_lens is not None
+        assert row_to_req is not None and row_within is not None
+        assert target_logits.stride(-1) == 1
+        assert row_to_req.shape == (num_rows,) and row_within.shape == (num_rows,)
+        assert extend_start_loc.shape[0] >= bs
+    else:
+        assert target_logits.stride(-1) == 1 and num_rows == bs * stride
     has_draft = draft_logits is not None
     draft_vocab = draft_logits.shape[-1] if has_draft else target_vocab
     if has_draft:
@@ -730,7 +814,7 @@ def blockwise_rejection_triton(
         assert draft_lse.dtype == torch.float32
     has_thresholds = target_thresholds is not None
     if has_thresholds:
-        assert target_thresholds.shape == (bs * stride,)
+        assert target_thresholds.shape == (num_rows,)
         assert target_thresholds.dtype == torch.float32
     device = candidates.device
     target_temperatures = target_temperatures.reshape(-1).contiguous()
@@ -742,7 +826,7 @@ def blockwise_rejection_triton(
     )
     padded_blocks = triton.next_power_of_2(num_blocks)
     stats = torch.empty(
-        (4 if stats_has_draft else 2, bs * stride, num_blocks),
+        (4 if stats_has_draft else 2, num_rows, num_blocks),
         dtype=torch.float32,
         device=device,
     )
@@ -763,14 +847,19 @@ def blockwise_rejection_triton(
     dlse_s0 = draft_lse.stride(0) if has_draft_lse else 0
     dlse_s1 = draft_lse.stride(1) if has_draft_lse else 0
     th_ptr = target_thresholds if has_thresholds else target_temperatures
-    _stats_kernel[(bs * stride, num_blocks)](
+    r2r_ptr = row_to_req.contiguous() if is_compact else correct_len
+    rwin_ptr = row_within.contiguous() if is_compact else correct_len
+    estart_ptr = extend_start_loc.contiguous() if is_compact else correct_len
+    _stats_kernel[(num_rows, num_blocks)](
         t_max, t_sumexp, d_max, d_sumexp,
         target_logits, target_logits.stride(0), th_ptr,
         d_ptr, d_s0, d_s1,
         target_temperatures, draft_temperatures,
+        r2r_ptr, rwin_ptr,
         target_vocab, draft_vocab,
         STRIDE=stride, NUM_BLOCKS=num_blocks, BLOCK=_STATS_BLOCK,
         HAS_DRAFT_LOGITS=stats_has_draft, HAS_THRESHOLDS=has_thresholds,
+        IS_COMPACT=is_compact,
     )  # fmt: skip
     has_cutoff = cutoff_verify_lens is not None
     verify_lens = (
@@ -785,7 +874,7 @@ def blockwise_rejection_triton(
     )
     _rejection_kernel[(bs,)](
         correct_len, raw_len, trim, rej_lse,
-        candidates, candidates.stride(0), verify_lens,
+        candidates, candidates.stride(0), verify_lens, estart_ptr,
         t_max, t_sumexp, d_max, d_sumexp,
         dlse_ptr, dlse_s0, dlse_s1,
         target_logits, target_logits.stride(0), th_ptr,
@@ -797,11 +886,12 @@ def blockwise_rejection_triton(
         HAS_DRAFT_LOGITS=has_draft, HAS_DRAFT_LSE=has_draft_lse,
         HAS_CUTOFF=has_cutoff, HAS_THRESHOLDS=has_thresholds,
         HAS_DRAFT_VOCAB_MAP=has_draft_vocab_map,
+        IS_COMPACT=is_compact,
         num_warps=1,
     )  # fmt: skip
     _resample_kernel[(bs, res_blocks)](
         res_max, res_arg, raw_len, rej_lse,
-        candidates, candidates.stride(0),
+        candidates, candidates.stride(0), verify_lens, estart_ptr,
         target_logits, target_logits.stride(0), th_ptr,
         d_ptr, d_s0, d_s1, orig_to_sub_ptr,
         target_temperatures, draft_temperatures,
@@ -810,11 +900,13 @@ def blockwise_rejection_triton(
         STRIDE=stride, NUM_BLOCKS=res_blocks, BLOCK=_RESAMPLE_BLOCK,
         HAS_DRAFT_LOGITS=has_draft, HAS_THRESHOLDS=has_thresholds,
         HAS_DRAFT_VOCAB_MAP=has_draft_vocab_map,
+        IS_COMPACT=is_compact,
     )  # fmt: skip
     _insert_kernel[(bs,)](
-        bonus, correct_len, raw_len, res_max, res_arg,
+        bonus, correct_len, raw_len, verify_lens, res_max, res_arg,
         candidates, candidates.stride(0), noise.counter,
         NUM_BLOCKS=res_blocks, PADDED_BLOCKS=triton.next_power_of_2(res_blocks),
+        IS_COMPACT=is_compact,
         num_warps=1,
     )  # fmt: skip
     return correct_len, bonus, trim
@@ -832,18 +924,43 @@ def blockwise_rejection_torch(
     target_thresholds: Optional[torch.Tensor] = None,
     draft_lse: Optional[torch.Tensor] = None,
     draft_vocab_orig_to_sub: Optional[torch.Tensor] = None,
+    extend_start_loc: Optional[torch.Tensor] = None,
+    row_to_req: Optional[torch.Tensor] = None,
+    row_within: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Reference with the same math; draws from a generator seeded by (key, counter)."""
+    del row_to_req, row_within
     bs, stride = candidates.shape
     gamma = stride - 1
     vocab = target_logits.shape[-1]
+    is_compact = extend_start_loc is not None
     gen = torch.Generator(device=candidates.device)
     gen.manual_seed((noise.key + int(noise.counter.item()) * 1_000_003) % (2**63))
     t_temp = target_temperatures.reshape(bs, 1, 1).float()
-    target = target_logits.float().view(bs, stride, vocab)
-    if target_thresholds is not None:
-        kept = target >= target_thresholds.view(bs, stride, 1)
-        target = torch.where(kept, target, float("-inf"))
+    if is_compact:
+        assert cutoff_verify_lens is not None
+        vlens = cutoff_verify_lens.to(device=candidates.device, dtype=torch.int64)
+        starts = extend_start_loc[:bs].to(device=candidates.device, dtype=torch.int64)
+        target = torch.zeros((bs, stride, vocab), dtype=torch.float32, device=candidates.device)
+        thresh_2d = (
+            torch.full((bs, stride, 1), float("-inf"), dtype=torch.float32, device=candidates.device)
+            if target_thresholds is not None
+            else None
+        )
+        for r in range(bs):
+            v = int(vlens[r].item())
+            if v > 0:
+                s = int(starts[r].item())
+                target[r, :v] = target_logits[s : s + v].float()
+                if thresh_2d is not None:
+                    thresh_2d[r, :v, 0] = target_thresholds[s : s + v].float()
+        if thresh_2d is not None:
+            target = torch.where(target >= thresh_2d, target, float("-inf"))
+    else:
+        target = target_logits.float().view(bs, stride, vocab)
+        if target_thresholds is not None:
+            kept = target >= target_thresholds.view(bs, stride, 1)
+            target = torch.where(kept, target, float("-inf"))
     log_p = torch.log_softmax(target / t_temp, -1)
     if draft_logits is not None:
         d_temp = draft_temperatures.reshape(bs, 1, 1).float()
@@ -870,10 +987,13 @@ def blockwise_rejection_torch(
     lp = log_p[:, :gamma].gather(-1, tokens.unsqueeze(-1)).squeeze(-1)
     lq = log_q.gather(-1, tokens.unsqueeze(-1)).squeeze(-1)
     ok = (lq > float("-inf")) & (lp > torch.log(coins.clamp_min(4.6566127342e-10)) + lq)
+    if is_compact:
+        step_idx = torch.arange(gamma, device=candidates.device).unsqueeze(0)
+        ok = ok & (step_idx < vlens.unsqueeze(1))
     raw = torch.cumprod(ok.int(), dim=-1).sum(-1).int()
     rows = torch.arange(bs, device=candidates.device)
-    lp_rej = log_p[rows, raw.long()]
-    lq_rej = torch.cat([log_q, log_q[:, :1]], 1)[rows, raw.long()]
+    lp_rej = log_p[rows, raw.long().clamp_max(gamma)]
+    lq_rej = torch.cat([log_q, log_q[:, :1]], 1)[rows, raw.long().clamp_max(gamma)]
     residual = torch.where(
         raw.unsqueeze(-1) == gamma,
         lp_rej,
@@ -885,12 +1005,18 @@ def blockwise_rejection_torch(
     )
     bonus = (residual + gumbel).argmax(-1)
     if cutoff_verify_lens is not None:
-        capped = torch.minimum(raw, cutoff_verify_lens.to(raw.device).int() - 1)
+        cap = (cutoff_verify_lens.to(raw.device).int() - 1).clamp_min(0)
+        capped = torch.minimum(raw, cap)
     else:
         capped = raw
     capped_bonus = candidates.gather(
         1, (capped.long() + 1).clamp_max(gamma).unsqueeze(-1)
     ).squeeze(-1)
     bonus = torch.where(capped < raw, capped_bonus, bonus)
+    if is_compact:
+        zero_mask = vlens <= 0
+        capped = torch.where(zero_mask, torch.zeros_like(capped), capped)
+        bonus = torch.where(zero_mask, torch.zeros_like(bonus), bonus)
+        raw = torch.where(zero_mask, torch.zeros_like(raw), raw)
     noise.counter.add_(1)
     return capped, bonus.long(), raw - capped
