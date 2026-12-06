@@ -228,14 +228,17 @@ def create_tree_cache(ctx: TreeCacheBuildContext) -> BasePrefixCache:
     if get_memory().enable_kv_session_retention and (
         name
         or ctx.disable_radix_cache
-        or not ctx.enable_hierarchical_cache
+        or not (
+            ctx.enable_hierarchical_cache
+            or get_memory().enable_unified_cache_external_linker
+        )
         or get_memory().enable_lmcache
         or get_memory().enable_flexkv
         or envs.SGLANG_EXPERIMENTAL_CPP_RADIX_TREE.get()
     ):
         raise ValueError(
             "KV session retention requires the built-in unified radix cache "
-            "and persistent write-through HiCache"
+            "with persistent write-through HiCache or the external cache linker"
         )
     if name:
         factory = get_radix_cache_factory(name)

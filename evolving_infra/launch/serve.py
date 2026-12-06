@@ -19,13 +19,43 @@ import time
 import urllib.request
 
 from evolving_infra.launch import hardware
-from evolving_infra.launch.layout import (FRONTEND_PORT, GATEWAY_PORT, INDEXER_PORT, INDEXER_QUERY_PORT, ROUTER_PORT,
-                                          TRACE_PORT, workers)
+from evolving_infra.launch.layout import (
+    FRONTEND_PORT,
+    GATEWAY_PORT,
+    INDEXER_PORT,
+    INDEXER_QUERY_PORT,
+    MOONCAKE_MASTER_PORT,
+    MOONCAKE_METRICS_PORT,
+    ROUTER_PORT,
+    TRACE_PORT,
+    workers,
+)
 
 
 def engine_python() -> str:
     """The interpreter with the engine: this one, or python3 (the engine's in the runtime image)."""
     return sys.executable if importlib.util.find_spec("decoupled_engine") else "python3"
+
+
+def _cpu_numa_node_for_nic(device: str) -> int | None:
+    """Return the CPU-bearing NUMA node of ``device`` (never a GPU-HBM-only NUMA node)."""
+    primary = (device or "").split(",")[0].strip()
+    if not primary:
+        return None
+    numa_path = Path(f"/sys/class/infiniband/{primary}/device/numa_node")
+    try:
+        nid = int(numa_path.read_text().strip())
+    except (OSError, ValueError):
+        return None
+    if nid < 0:
+        return None
+    cpulist_path = Path(f"/sys/devices/system/node/node{nid}/cpulist")
+    try:
+        if not cpulist_path.read_text().strip():
+            return None
+    except OSError:
+        return None
+    return nid
 
 
 def _argument_groups(args: list[str]) -> list[list[str]]:
@@ -79,6 +109,11 @@ class Stack:
         self.gateway = cfg.get("gateway")
         if self.gateway is not None and not isinstance(self.gateway, dict):
             raise SystemExit("gateway: give a mapping, e.g. {host: 0.0.0.0}")
+        # Optional Mooncake Shared L2 pool across all nodes (replaces Python PeerKVServicer).
+        mc_cfg = cfg.get("mooncake_l2")
+        if mc_cfg is not None and not isinstance(mc_cfg, dict):
+            raise SystemExit("mooncake_l2: give a mapping, e.g. {enabled: true, segment_gb_per_node: 640}")
+        self.mooncake_l2 = mc_cfg if (mc_cfg and mc_cfg.get("enabled", True)) else None
         self.procs = []
 
     def remote_frontends(self) -> list:
@@ -183,7 +218,28 @@ class Stack:
         if self.planner is not None:
             argv += ["--sched-trace-dir", str(self.dir / "traces" / w.name)]
         extra = self.config_engine_args(w)
-        if not self.peer_kv(w) and "--disable-peer-kv" not in extra:
+        if self.mooncake_l2 is not None:
+            mc = self.mooncake_l2
+            mc_port = int(mc.get("master_port", MOONCAKE_MASTER_PORT))
+            mc_metrics = int(mc.get("metrics_port", MOONCAKE_METRICS_PORT))
+            mc_proto = str(mc.get("protocol", "rdma" if nics else "tcp"))
+            linker_cfg = {
+                "master_server_address": f"{self.head}:{mc_port}",
+                "master_metrics_port": mc_metrics,
+                "metadata_server": str(mc.get("metadata_server", "P2PHANDSHAKE")),
+                "protocol": mc_proto,
+                "device_name": json.dumps({str(g): n for g, n in nics.items()}) if nics else "",
+                "global_segment_size": 0,
+                "check_server": True,
+                "whole_batch_load": bool(mc.get("whole_batch_load", True)),
+            }
+            if "--enable-unified-cache-external-linker" not in extra:
+                argv += [
+                    "--enable-unified-cache-external-linker",
+                    "--unified-cache-external-linker-backend", "mooncake",
+                    "--unified-cache-external-linker-config", json.dumps(linker_cfg),
+                ]
+        elif not self.peer_kv(w) and "--disable-peer-kv" not in extra:
             argv.append("--disable-peer-kv")
         if w.nodes > 1:
             # The first host's frontend takes the requests and the per-step outputs of every DP rank on every host.
@@ -245,9 +301,13 @@ class Stack:
     def kv_worker_map(self) -> list:
         """The router's --kv-worker-map: each KV-directory instance with its worker, its DP rank and that
         rank's peer KV servicer, so the router places, prices and pulls per (worker, DP rank). The ranks of a
-        worker without a servicer (``peer_kv``) are listed without one: no pull reads from them."""
+        worker without a servicer (``peer_kv``) are listed without one: no pull reads from them.
+        With Mooncake Shared L2 enabled, P ranks advertise a virtual pull endpoint so the router credits
+        cluster-wide Shared L2 hits across all P ranks without running any Python PeerKVServicer."""
         return [{"id": iid, "url": w.url, "dp_rank": r,
-                 **({"servicer": f"{w.rank_ip(r)}:{w.rank_servicer_port(r)}"} if self.peer_kv(w) else {})}
+                 **({"servicer": f"{w.rank_ip(r)}:{w.rank_servicer_port(r)}"}
+                    if (self.peer_kv(w) or (self.mooncake_l2 is not None and w.role == "prefill"))
+                    else {})}
                 for iid, w, r, _ in self.kv_instances()]
 
     def check_ports(self):
@@ -263,11 +323,99 @@ class Stack:
         if busy:
             raise RuntimeError("ports already in use on this host: " + ", ".join(busy))
 
+    def start_mooncake_l2(self, nics: dict):
+        """Start cluster-wide Mooncake Shared L2 master (head) + per-NIC DRAM segments (all nodes)."""
+        mc = self.mooncake_l2
+        if mc is None:
+            return
+        mc_port = int(mc.get("master_port", MOONCAKE_MASTER_PORT))
+        mc_metrics = int(mc.get("metrics_port", MOONCAKE_METRICS_PORT))
+        mc_proto = str(mc.get("protocol", "rdma" if nics else "tcp"))
+        seg_gb = float(mc.get("segment_gb_per_node", 640.0))
+
+        if self.rank == 0:
+            master_bin = shutil.which("mooncake_master") or "/opt/sglang/bin/mooncake_master"
+            master_argv = [
+                master_bin,
+                f"--port={mc_port}",
+                f"--metrics_port={mc_metrics}",
+                f"--allocation_strategy={mc.get('allocation_strategy', 'local_first')}",
+                f"--eviction_high_watermark_ratio={mc.get('eviction_high_watermark_ratio', 0.92)}",
+                f"--eviction_ratio={mc.get('eviction_ratio', 0.05)}",
+                f"--rpc_thread_num={int(mc.get('rpc_thread_num', 32))}",
+                f"--default_kv_lease_ttl={mc.get('default_kv_lease_ttl', '5000')}",
+            ]
+            dyn_mode = mc.get("dynamic_replication_mode")
+            if dyn_mode and dyn_mode != "off":
+                master_argv += [
+                    f"--dynamic_replication_mode={dyn_mode}",
+                    f"--dynamic_replication_max_memory_replicas={int(mc.get('dynamic_replication_max_memory_replicas', 2))}",
+                ]
+            self.start("mooncake-master", master_argv)
+            self.wait("mooncake_master", f"http://127.0.0.1:{mc_metrics}/metrics", 120)
+
+        # Wait for head mooncake_master HTTP server from all nodes before mounting segments.
+        if self.rank != 0:
+            self.wait("mooncake_master", f"http://{self.head}:{mc_metrics}/metrics", 180)
+
+        # Start one standalone C++ segment daemon per local NIC (or 1 without NICs)
+        # so every node (both P and D) contributes NUMA-local DRAM outside engine GILs.
+        numactl = shutil.which("numactl")
+        if nics and bool(mc.get("per_nic_segments", True)):
+            nic_items = sorted(nics.items())
+        else:
+            nic_items = [(0, ",".join(nics.values()) if nics else "")]
+        per_seg_gb = seg_gb / max(1, len(nic_items))
+        for g_idx, dev in nic_items:
+            argv = [
+                engine_python(), "-m", "evolving_infra.launch.mooncake_segment",
+                "--master", f"{self.head}:{mc_port}",
+                "--host", self.ips[self.rank],
+                "--segment-gb", f"{per_seg_gb:.2f}",
+                "--protocol", mc_proto,
+                "--device", dev,
+                "--metadata-server", str(mc.get("metadata_server", "P2PHANDSHAKE")),
+            ]
+            numa_node = _cpu_numa_node_for_nic(dev)
+            if numactl and numa_node is not None:
+                argv = [numactl, f"--membind={numa_node}", f"--cpunodebind={numa_node}"] + argv
+            self.start(
+                f"mooncake-seg-{g_idx}",
+                argv,
+                {
+                    "MC_MAX_MR_SIZE": str(4 << 30),
+                    "MC_MS_AUTO_DISC": "0",
+                    "MOONCAKE_LOCAL_HOSTNAME": self.ips[self.rank],
+                },
+            )
+
+        # Wait until at least one segment is visible on mooncake_master so engine warmup succeeds.
+        deadline = time.time() + 180
+        seg_url = f"http://{self.head}:{mc_metrics}/get_all_segments"
+        while time.time() < deadline:
+            self.check()
+            try:
+                with urllib.request.urlopen(seg_url, timeout=5) as r:
+                    body = r.read().decode("utf-8", errors="ignore").strip()
+                    if body:
+                        print(f"host {self.rank}: mooncake_l2 segments active", flush=True)
+                        return
+            except OSError:
+                pass
+            time.sleep(2)
+        raise TimeoutError(f"mooncake_l2 segments not registered after 180 s ({seg_url})")
+
     def start_engines(self):
         self.check_ports()
         nics = hardware.nic_map()
+        if self.mooncake_l2 is not None:
+            self.start_mooncake_l2(nics)
         env = {"SGLANG_HOST_IP": self.ips[self.rank],
-               "WITH_NVIDIA_PEERMEM": "1" if hardware.peer_memory() else "0"}
+               "WITH_NVIDIA_PEERMEM": "1" if hardware.peer_memory() else "0",
+               **({"MC_MAX_MR_SIZE": str(4 << 30),
+                   "MC_MS_AUTO_DISC": "0",
+                   "MOONCAKE_LOCAL_HOSTNAME": self.ips[self.rank]}
+                  if self.mooncake_l2 is not None else {})}
         print(f"host {self.rank}: {self.ips[self.rank]}, RDMA {nics or 'none'}, "
               f"peer memory {env['WITH_NVIDIA_PEERMEM']}", flush=True)
         for w in self.mine:

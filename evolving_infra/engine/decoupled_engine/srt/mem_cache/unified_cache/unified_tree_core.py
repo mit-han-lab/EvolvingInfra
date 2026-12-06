@@ -91,6 +91,9 @@ from decoupled_engine.srt.mem_cache.unified_cache.components import (
     get_and_increase_time_counter,
     peek_time_counter,
 )
+from decoupled_engine.srt.mem_cache.unified_cache.retention_order import (
+    r_weighted_eviction_key,
+)
 from decoupled_engine.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     BufferBackupSnapshot,
     BufferBackupState,
@@ -1475,9 +1478,31 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         a rank-local one. Class 0 and the order lru keep the key above
         unchanged.
         """
-        priority = self.host_retention_priority(node)
         duplicate = node not in self.evictable_host_leaves
         retention = self.kv_session_retention
+        if envs.SGLANG_KV_RETENTION_R_WEIGHTED.get():
+            ref = self.effective_ref_count(node)
+            idle_age = retention.idle_age_s(node.host_last_access_time)
+            m_val = (
+                retention.expected_remaining_idle_s(node.host_last_access_time)
+                if ref > 0 and retention.predicted_active
+                else None
+            )
+            cls, score, tick, nid = r_weighted_eviction_key(
+                ref,
+                idle_age_s=idle_age,
+                predicted_active=retention.predicted_active,
+                m_of_age=m_val,
+                last_access_time=node.host_last_access_time,
+                node_id=node.id,
+                current_tick=peek_time_counter(),
+            )
+            if retention.active_soft_pin:
+                active = int(node.host_session_active > 0)
+                return (cls, active, int(duplicate), score, tick, nid)
+            return (cls, int(duplicate), score, tick, nid)
+
+        priority = self.host_retention_priority(node)
         if priority[0] == 1 and retention.predicted_active:
             m = retention.expected_remaining_idle_s(node.host_last_access_time)
             priority = (1, -m) + tuple(priority[1:])
@@ -1485,6 +1510,43 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             active = int(node.host_session_active > 0)
             return (priority[0], active, int(duplicate)) + tuple(priority[1:])
         return (priority[0], int(duplicate)) + tuple(priority[1:])
+
+    def device_r_weighted_eviction_key(self, node: UnifiedTreeNode):
+        """Belady-optimal R-weighted GPU L1 eviction key for ``FullComponent``.
+
+        Evicts ``R == 0`` leaves FIRST (triggering atomic FULL + SWA eviction),
+        and among ``R > 0`` leaves orders by ``-(m(tau)/R)`` (under predicted-return
+        retention) or ``-(tau/R)`` (under LRU) so shared prefixes with high ``R``
+        remain resident in GPU HBM while single-use cold tails evict first.
+        """
+        ref = self.effective_ref_count(node)
+        retention = self.kv_session_retention
+        predicted_active = bool(
+            retention is not None and retention.predicted_active
+        )
+        idle_age = (
+            retention.idle_age_s(node.last_access_time)
+            if retention is not None
+            else 0.0
+        )
+        m_val = (
+            retention.expected_remaining_idle_s(node.last_access_time)
+            if ref > 0 and predicted_active
+            else None
+        )
+        cls, score, tick, nid = r_weighted_eviction_key(
+            ref,
+            idle_age_s=idle_age,
+            predicted_active=predicted_active,
+            m_of_age=m_val,
+            last_access_time=node.last_access_time,
+            node_id=node.id,
+            current_tick=peek_time_counter(),
+        )
+        if retention is not None and retention.active_soft_pin:
+            active = int(node.host_session_active > 0)
+            return (cls, active, score, tick, nid)
+        return (cls, score, tick, nid)
 
     def retention_host_scan(self) -> tuple[int, int, int]:
         """Return (known-zero host tokens, class-0 host tokens, active nodes).
@@ -3967,6 +4029,55 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             )
         node.write_through_pending_id = node_id
 
+    def effective_ref_count(self, node: UnifiedTreeNode) -> int:
+        """Reference count ``R`` of ``node`` for ΔR≠0 SWA checkpointing and
+        Belady-optimal R-weighted eviction.
+
+        Uses ``host_session_count`` when session retention tags the node, and
+        otherwise counts structural branch multiplicity (distinct child paths /
+        active locks) so shared prefixes (e.g. system prompts, multi-turn forks)
+        still receive R > 1 even without explicit session headers.
+        """
+        if node is self.root_node:
+            return 0
+        session_r = int(getattr(node, "host_session_count", 0) or 0)
+        if session_r > 0:
+            return session_r
+        full_cd = node.component_data[BASE_COMPONENT_TYPE]
+        structural_r = len(node.children) + int(full_cd.lock_ref > 0)
+        if structural_r > 0:
+            return structural_r
+        # A recently touched leaf with hit_count > 1 is still active (R = 1);
+        # cold unreferenced leaves stay R = 0 when retention marks them retired.
+        if getattr(node, "host_session_known", False) and not getattr(
+            node, "host_session_unknown", False
+        ):
+            return 0
+        return 1 if node.hit_count > 0 else 0
+
+    def is_swa_delta_r_checkpoint(self, node: UnifiedTreeNode) -> bool:
+        """Whether ``node`` ends at a ΔR != 0 SWA checkpoint boundary.
+
+        True when:
+        - ``node`` is a leaf (request tail — needed for next-turn continuation),
+        - ``node`` has > 1 children (structural fork where ΔR = R(node) - R(child) != 0),
+        - ``node`` has strictly higher reference count than at least one child
+          (session branch / termination point where ΔR != 0).
+        Interior nodes along a single unbranched chain have ΔR == 0 and do not
+        need SWA pages retained or offloaded.
+        """
+        if node is self.root_node:
+            return False
+        children = node.children
+        if not children:
+            return True
+        if len(children) > 1:
+            return True
+        parent_r = self.effective_ref_count(node)
+        only_child = next(iter(children.values()))
+        child_r = self.effective_ref_count(only_child)
+        return parent_r != child_r
+
     def finish_external_linker_offload(
         self, node_ids: Sequence[NodeId], ack_id: NodeId, success: bool
     ) -> None:
@@ -3981,8 +4092,14 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                     f"pending={node.write_through_pending_id}"
                 )
         for node in nodes:
+            was_stored = node.external_cache_stored
             node.write_through_pending_id = None
             node.external_cache_stored |= success
+            if success and not was_stored:
+                # Publish Shared L2 residency on the backward-compatible CPU
+                # medium so the router KV indexer distinguishes L1 (GPU) from
+                # cluster-wide Mooncake Shared L2 (CPU).
+                self.kv_events.record_store(node, medium=StorageMedium.CPU)
 
     def finish_write_through(self, node_ids: list[NodeId], ack_id: int) -> None:
         """Clear the write-through-pending mark (when it matches ack_id) and record the

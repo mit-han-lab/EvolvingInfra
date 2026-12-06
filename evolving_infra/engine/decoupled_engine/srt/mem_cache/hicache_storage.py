@@ -181,6 +181,11 @@ class PoolTransferResult:
     # per-rank maximum would pick a length that is illegal on another rank; the
     # caller intersects these sets instead.
     restorable_prefix_pages: Optional[List[int]] = None
+    # Longest contiguous prefix (in pages) where all ALL_PAGES pools (FULL +
+    # indexer/compressed KV) exist, ignoring TRAILING_PAGES pools (e.g. SWA).
+    # Used by MooncakeDirectLinker SWA branch replay to reuse FULL KV up to
+    # full_prefix_pages - swa_replay_pages on first-time mid-prompt branches.
+    full_prefix_pages: int = 0
 
     @classmethod
     def empty(cls) -> PoolTransferResult:

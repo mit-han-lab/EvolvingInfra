@@ -2306,7 +2306,10 @@ class Scheduler(
         if (
             envs.SGLANG_HICACHE_PREFETCH_NEXT_BATCH.get()
             and self.disaggregation_mode == DisaggregationMode.SYMMETRIC
-            and self.enable_hierarchical_cache
+            and (
+                self.enable_hierarchical_cache
+                or self.enable_unified_cache_external_linker
+            )
         ):
             from decoupled_engine.srt.managers.scheduler_components.next_batch_host_prefetch import (
                 NextBatchHostPrefetch,
@@ -7056,6 +7059,15 @@ class Scheduler(
             # HiSparse: staging requests transitioning prefill -> decode
             if self.enable_hisparse:
                 idle &= not self.hisparse_coordinator.has_ongoing_staging()
+
+            # External linker (e.g. Mooncake Shared L2): wait for async offloads
+            # and Decode delta-only output offloads before idle/flush checks.
+            if self.enable_unified_cache_external_linker:
+                linker = getattr(self.tree_cache, "linker", None)
+                if linker is not None:
+                    idle &= len(linker.pending_offloads) == 0
+                    idle &= not linker.has_inflight_delta_offloads()
+                    idle &= len(linker.inflight_prefetches) == 0
 
             # HiCache: in-flight async ops (GPU↔Host↔L3) must drain before
             # destructive operations like attach/detach/flush_cache.

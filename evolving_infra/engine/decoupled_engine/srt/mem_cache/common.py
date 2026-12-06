@@ -842,8 +842,39 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
         # radix tree but do not back it up to host (upstream PD decode behaviour).
         with _write_through_ctx(req, tree_cache):
             tree_cache.checkpoint(req, up_to=checkpoint_up_to, **checkpoint_kwargs)
+    # Decode delta-only output sharing: asynchronously offload ONLY newly
+    # generated output pages (+ trailing SWA) into Mooncake Shared L2 and free
+    # the entire imported prompt immediately without stalling Decode.
+    detached_delta = None
+    if getattr(req, "decode_delta_offload_enabled", False):
+        from decoupled_engine.srt.managers.schedule_batch import FINISH_ABORT
+
+        linker = getattr(tree_cache, "linker", None)
+        if (
+            linker is not None
+            and req.finished_reason is not None
+            and not isinstance(req.finished_reason, FINISH_ABORT)
+        ):
+            prompt_len = max(
+                int(getattr(req, "decode_delta_prompt_len", 0) or 0),
+                int(req.kv.cache_protected_len),
+            )
+            detached_delta = linker.offload_decode_delta(
+                req, prompt_len=prompt_len, owned_kv_len=owned_kv_len
+            )
+
     # The protected prefix is not this req's to free.
-    tree_cache.free_kv_row(req.kv, [(req.kv.cache_protected_len, owned_kv_len)])
+    if detached_delta is not None:
+        delta_start, delta_end = detached_delta
+        free_ranges = []
+        if req.kv.cache_protected_len < delta_start:
+            free_ranges.append((req.kv.cache_protected_len, delta_start))
+        if delta_end < owned_kv_len:
+            free_ranges.append((delta_end, owned_kv_len))
+        if free_ranges:
+            tree_cache.free_kv_row(req.kv, free_ranges)
+    else:
+        tree_cache.free_kv_row(req.kv, [(req.kv.cache_protected_len, owned_kv_len)])
     tree_cache.unlock(req.lock)
     req.lock = None
     _release_overallocated_kv_indices(

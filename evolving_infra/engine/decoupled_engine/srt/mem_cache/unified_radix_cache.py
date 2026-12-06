@@ -457,14 +457,18 @@ class UnifiedRadixCache(BasePrefixCache):
         # (insert, host insert, reset); used by SGLANG_OPT_PREFILL_CHUNK_SHARE_FAST_SKIP.
         self.insert_epoch: int = 0
         if self.enable_kv_session_retention and (
-            self.tree_components != (ComponentType.FULL,)
+            self.tree_components
+            not in (
+                (ComponentType.FULL,),
+                (ComponentType.FULL, ComponentType.SWA),
+            )
             or self.enable_session_radix_cache
             or params.disable
             or params.eviction_policy.lower() != "lru"
             or select_tree_core_backend(params) != "python"
         ):
             raise ValueError(
-                "KV session retention requires Python unified FULL-only LRU cache, "
+                "KV session retention requires Python unified FULL or FULL+SWA LRU cache, "
                 "without native session radix caching or disabled cache"
             )
         component_registry = COMPONENT_REGISTRY
@@ -4465,10 +4469,12 @@ class UnifiedRadixCache(BasePrefixCache):
     def peer_pull_info(self) -> dict:
         """What a hinted peer pull gives this rank, for the router (the
         `/server_info` internal state `peer_kv_pull`). `takes`: whether the
-        rank takes a pull at all (a peer KV backend, and
-        peer_pull_reads_full_only). `replay_tokens`: the tokens a request
-        recomputes at the end of a pulled prefix (the SWA branch replay window
-        after a FULL-only pull; 0 when the pull is exact)."""
+        rank takes a pull at all (a peer KV backend, or a direct Shared L2
+        external linker such as MooncakeDirectLinker). `replay_tokens`: the
+        tokens a request recomputes at the end of a pulled prefix (the SWA
+        branch replay window after a FULL-only pull; 0 when the pull is exact)."""
+        if getattr(self, "linker", None) is not None:
+            return {"takes": True, "replay_tokens": 0, "shared_l2": True}
         controller = self.cache_controller
         backend = getattr(controller, "storage_backend", None) if controller is not None else None
         takes = bool(
@@ -6884,6 +6890,7 @@ class UnifiedRadixCache(BasePrefixCache):
     def check_hicache_events(self) -> None:
         """Called per scheduler step to poll async HiCache events."""
         if self.linker is not None:
+            self.linker.drain_completed_delta_offloads()
             finish_counts = torch.tensor(
                 [self.linker.num_completed_offloads()],
                 dtype=torch.int,

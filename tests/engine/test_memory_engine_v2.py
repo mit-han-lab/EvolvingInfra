@@ -1,0 +1,986 @@
+"""Unit tests for Memory Engine v2 (Mooncake Shared L2 + Direct Host->GPU RDMA,
+Lookahead Async Prefetch, Decode Delta-Only Output Sharing, SWA ΔR != 0
+Checkpointing, and Belady-Optimal R-Weighted Eviction).
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import types
+from unittest import mock
+
+import pytest
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("decoupled_engine")
+
+from decoupled_engine.srt.arg_groups import symmetric_defaults as sd
+from decoupled_engine.srt.mem_cache.hicache_storage import (
+    PoolHitPolicy,
+    PoolName,
+    PoolTransfer,
+    PoolTransferResult,
+)
+from decoupled_engine.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
+    DevicePoolEntry,
+    DevicePoolGroup,
+)
+from decoupled_engine.srt.mem_cache.radix_cache import RadixKey
+from decoupled_engine.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
+    MooncakeDirectLinker,
+)
+from decoupled_engine.srt.mem_cache.storage.mooncake_store.mooncake_store import (
+    MooncakeStore,
+    register_tensor_row_chunked,
+)
+from decoupled_engine.srt.mem_cache.unified_cache.components import (
+    ComponentType,
+    ExternalLinkerLoadPhase,
+    LinkerTransferPhase,
+)
+from decoupled_engine.srt.mem_cache.unified_cache.retention_order import (
+    r_weighted_eviction_key,
+)
+from decoupled_engine.srt.mem_cache.unified_cache.unified_cache_linker import (
+    UnifiedCacheLinkerWrapper,
+)
+from decoupled_engine.srt.mem_cache.utils import get_storage_hash_str
+
+
+# ---------------------------------------------------------------------------
+# 1. Row-aligned <4 GiB Mooncake MR registration
+# ---------------------------------------------------------------------------
+
+
+def test_register_tensor_row_chunked_single_and_multi_region():
+    calls = []
+
+    class FakeStore:
+        def register_buffer(self, ptr, nbytes):
+            calls.append((ptr, nbytes))
+            return 0
+
+    store = FakeStore()
+    # Small tensor: registered in a single call.
+    small = torch.zeros((4, 16), dtype=torch.uint8)
+    assert register_tensor_row_chunked(store, small, mr_limit=1024 * 1024 * 2) == 1
+    assert len(calls) == 1
+    assert calls[0] == (small.data_ptr(), small.nbytes)
+
+    # Multi-chunk tensor: strictly row-aligned chunks below mr_limit - headroom.
+    calls.clear()
+    # 10 rows x 1 MiB = 10 MiB, mr_limit = 4 MiB -> max_chunk = 3 MiB -> 3 rows/chunk -> 4 chunks (3,3,3,1)
+    big = torch.zeros((10, 1024 * 1024), dtype=torch.uint8)
+    n_regions = register_tensor_row_chunked(store, big, mr_limit=4 * 1024 * 1024)
+    assert n_regions == 4
+    assert [sz for _, sz in calls] == [
+        3 * 1024 * 1024,
+        3 * 1024 * 1024,
+        3 * 1024 * 1024,
+        1 * 1024 * 1024,
+    ]
+    # Contiguous pointers covering the full tensor with zero overlap/gap.
+    expected_ptr = big.data_ptr()
+    for ptr, sz in calls:
+        assert ptr == expected_ptr
+        expected_ptr += sz
+    assert expected_ptr == big.data_ptr() + big.nbytes
+
+
+def test_register_tensor_row_chunked_raises_on_error():
+    class FailStore:
+        def register_buffer(self, ptr, nbytes):
+            return -1
+
+    t = torch.zeros((4, 8), dtype=torch.uint8)
+    with pytest.raises(RuntimeError, match="Failed to register"):
+        register_tensor_row_chunked(FailStore(), t)
+
+
+# ---------------------------------------------------------------------------
+# 2. MooncakeStore.batch_exists_v2 full_prefix_pages + SWA branch replay
+# ---------------------------------------------------------------------------
+
+
+def test_batch_exists_v2_reports_full_prefix_pages_independently_of_swa():
+    store = object.__new__(MooncakeStore)
+    store.config_prefix = None
+    store.is_mla_backend = True
+    store.mla_suffix = ""
+    store.mha_suffix = "0"
+    store.should_split_heads = False
+    store.dcp_size = 1
+    store.enable_pp = False
+    store.pp_size = 1
+    store.pp_rank = 0
+    store.mem_pool_host = types.SimpleNamespace(kv_buffer=None, page_size=256)
+
+    c1_entry = DevicePoolEntry(
+        name=PoolName.DEEPSEEK_V4_C1,
+        indices_from_pool=PoolName.KV,
+        device_pool=None,
+        components=[[torch.zeros((8, 64), dtype=torch.uint8)]],
+        layer_mapping={0: 0},
+        page_size=4,
+        rows_are_pages=True,
+    )
+    swa_entry = DevicePoolEntry(
+        name=PoolName.SWA,
+        indices_from_pool=PoolName.SWA,
+        device_pool=None,
+        components=[[torch.zeros((8, 64), dtype=torch.uint8)]],
+        layer_mapping={0: 0},
+        page_size=4,
+        rows_are_pages=True,
+    )
+    store.registered_pools = {
+        PoolName.DEEPSEEK_V4_C1: c1_entry,
+        PoolName.SWA: swa_entry,
+    }
+
+    # Case A: FULL exists on pages 0..4 (5 pages), SWA missing on all 5 (interior branch).
+    present = {f"k{i}__deepseek_v4_c1" for i in range(5)}
+    store._batch_exist = lambda keys: [1 if k in present else 0 for k in keys]
+    transfers = [
+        PoolTransfer(
+            name=PoolName.DEEPSEEK_V4_C1,
+            keys=[f"k{i}" for i in range(6)],
+            hit_policy=PoolHitPolicy.ALL_PAGES,
+        ),
+        PoolTransfer(
+            name=PoolName.SWA,
+            keys=["k5"],  # 1 trailing page required
+            hit_policy=PoolHitPolicy.TRAILING_PAGES,
+        ),
+    ]
+    res = store.batch_exists_v2([f"k{i}" for i in range(6)], transfers)
+    assert res.kv_hit_pages == 0
+    assert res.restorable_prefix_pages == []
+    assert res.full_prefix_pages == 5
+
+    # Case B: SWA exists at page 2 (a ΔR != 0 checkpoint) and page 4 (leaf).
+    present.add("k2__swa")
+    present.add("k4__swa")
+    res2 = store.batch_exists_v2([f"k{i}" for i in range(6)], transfers)
+    assert res2.full_prefix_pages == 5
+    assert res2.restorable_prefix_pages == [3, 5]
+    assert res2.kv_hit_pages == 5
+
+
+# ---------------------------------------------------------------------------
+# 3. MooncakeDirectLinker whole-batch load, lookahead prefetch, delta offload
+# ---------------------------------------------------------------------------
+
+
+class _DummyEvent:
+    def record(self, stream=None):
+        pass
+
+    def synchronize(self):
+        pass
+
+
+class _FakeMooncakeStorage:
+    def __init__(self, pool_group: DevicePoolGroup):
+        self.mem_pool_host = pool_group
+        self.registered_pools = dict(pool_group.entry_map)
+        self.mla_suffix = ""
+        self.mha_suffix = ""
+        self.store = types.SimpleNamespace(register_buffer=lambda p, n: 0)
+        self.stored: dict[tuple[PoolName, str], torch.Tensor] = {}
+        self.get_calls = 0
+        self.put_calls = 0
+        self.exist_calls = 0
+
+    def batch_exists_v2(self, page_keys, transfers):
+        self.exist_calls += 1
+        full_pools = [
+            t for t in transfers if t.hit_policy == PoolHitPolicy.ALL_PAGES
+        ]
+        swa_pools = [
+            t for t in transfers if t.hit_policy == PoolHitPolicy.TRAILING_PAGES
+        ]
+        full_prefix = 0
+        for i, k in enumerate(page_keys):
+            if all((t.name, k) in self.stored for t in full_pools):
+                full_prefix = i + 1
+            else:
+                break
+        restorable = []
+        for p in range(1, full_prefix + 1):
+            if all(
+                (t.name, page_keys[p - 1]) in self.stored for t in swa_pools
+            ):
+                restorable.append(p)
+        return PoolTransferResult(
+            kv_hit_pages=restorable[-1] if restorable else 0,
+            extra_pool_hit_pages={},
+            restorable_prefix_pages=restorable,
+            full_prefix_pages=full_prefix,
+        )
+
+    def batch_set_v2(self, transfers, extra_info=None):
+        self.put_calls += 1
+        out = {}
+        for t in transfers:
+            pool = self.registered_pools[t.name]
+            buf = pool.kv_buffer[0]
+            rows = pool._rows(t.host_indices)
+            res = []
+            for k, row in zip(t.keys, rows):
+                self.stored[(t.name, k)] = buf[row].clone()
+                res.append(True)
+            out[t.name] = res
+        return out
+
+    def batch_get_v2(self, transfers, extra_info=None):
+        self.get_calls += 1
+        out = {}
+        for t in transfers:
+            pool = self.registered_pools[t.name]
+            buf = pool.kv_buffer[0]
+            rows = pool._rows(t.host_indices)
+            res = []
+            for k, row in zip(t.keys, rows):
+                data = self.stored.get((t.name, k))
+                if data is None:
+                    res.append(False)
+                else:
+                    buf[row].copy_(data)
+                    res.append(True)
+            out[t.name] = res
+        return out
+
+
+def _make_direct_linker(page_size: int = 4, num_pages: int = 32):
+    full_buf = torch.zeros((num_pages, 16), dtype=torch.uint8)
+    swa_buf = torch.zeros((num_pages, 16), dtype=torch.uint8)
+    full_entry = DevicePoolEntry(
+        name=PoolName.DEEPSEEK_V4_C1,
+        indices_from_pool=PoolName.KV,
+        device_pool=None,
+        components=[[full_buf]],
+        layer_mapping={0: 0},
+        page_size=page_size,
+        rows_are_pages=True,
+    )
+    swa_entry = DevicePoolEntry(
+        name=PoolName.SWA,
+        indices_from_pool=PoolName.SWA,
+        device_pool=None,
+        components=[[swa_buf]],
+        layer_mapping={0: 0},
+        page_size=page_size,
+        rows_are_pages=True,
+    )
+    group = DevicePoolGroup(
+        [full_entry, swa_entry], num_layers=2, page_size=page_size, rank_replicated=True
+    )
+    storage = _FakeMooncakeStorage(group)
+    params = types.SimpleNamespace(
+        page_size=page_size,
+        pp_rank=0,
+        pp_size=1,
+        attn_cp_rank=0,
+        attn_cp_size=1,
+        token_to_kv_pool_allocator=types.SimpleNamespace(get_kvcache=lambda: None),
+    )
+    server_args = types.SimpleNamespace(enable_linker_mla_dedup=False)
+    with (
+        mock.patch(
+            "decoupled_engine.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker.resolve_hybrid_device_pool_group",
+            return_value=group,
+        ),
+        mock.patch(
+            "decoupled_engine.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker.get_parallel",
+            return_value=types.SimpleNamespace(
+                attn_tp_rank=0, attn_tp_size=1, dp_rank=0, gpu_id=0
+            ),
+        ),
+        mock.patch(
+            "decoupled_engine.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker.get_model",
+            return_value=types.SimpleNamespace(model_path="test-v41"),
+        ),
+        mock.patch(
+            "decoupled_engine.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker.device_module",
+            types.SimpleNamespace(Event=_DummyEvent, current_stream=lambda: None),
+        ),
+        mock.patch(
+            "decoupled_engine.srt.mem_cache.unified_cache.unified_cache_linker.device_module",
+            types.SimpleNamespace(Event=_DummyEvent, current_stream=lambda: None),
+        ),
+        mock.patch(
+            "decoupled_engine.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker.freeze_gc",
+            lambda *a, **kw: None,
+        ),
+    ):
+        linker = MooncakeDirectLinker(
+            server_args,
+            params,
+            components={ComponentType.FULL, ComponentType.SWA},
+            extra_config={"whole_batch_load": True},
+            storage=storage,
+        )
+        yield linker, storage, full_buf, swa_buf
+        linker.close()
+
+
+def test_mooncake_direct_linker_whole_batch_load_and_lookahead_prefetch():
+    gen = _make_direct_linker(page_size=4, num_pages=32)
+    linker, storage, full_buf, swa_buf = next(gen)
+    try:
+        with (
+            mock.patch(
+                "decoupled_engine.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker.device_module",
+                types.SimpleNamespace(Event=_DummyEvent, current_stream=lambda: None),
+            ),
+            mock.patch(
+                "decoupled_engine.srt.mem_cache.unified_cache.unified_cache_linker.device_module",
+                types.SimpleNamespace(Event=_DummyEvent, current_stream=lambda: None),
+            ),
+            mock.patch(
+                "decoupled_engine.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker.freeze_gc",
+                lambda *a, **kw: None,
+            ),
+        ):
+            # Populate pages 1, 2 in GPU buffers and offload to Shared L2.
+            full_buf[1].fill_(11)
+            full_buf[2].fill_(22)
+            swa_buf[2].fill_(77)
+            assert linker.offload(
+                [
+                    PoolTransfer(
+                        name=PoolName.KV,
+                        device_indices=torch.arange(4, 12, dtype=torch.int64),
+                        keys=["p0", "p1"],
+                        hit_policy=PoolHitPolicy.ALL_PAGES,
+                    ),
+                    PoolTransfer(
+                        name=PoolName.SWA,
+                        device_indices=torch.arange(8, 12, dtype=torch.int64),
+                        keys=["p1"],
+                        hit_policy=PoolHitPolicy.TRAILING_PAGES,
+                    ),
+                ]
+            )
+            assert linker.pop_completed_offload() is True
+            assert storage.put_calls == 1
+
+            # Whole-batch foreground load into fresh GPU pages 5, 6 (1 batch_get_v2 call!).
+            assert linker.load(
+                "req-1",
+                [
+                    PoolTransfer(
+                        name=PoolName.KV,
+                        device_indices=torch.arange(20, 28, dtype=torch.int64),
+                        keys=["p0", "p1"],
+                        hit_policy=PoolHitPolicy.ALL_PAGES,
+                    ),
+                    PoolTransfer(
+                        name=PoolName.SWA,
+                        device_indices=torch.arange(24, 28, dtype=torch.int64),
+                        keys=["p1"],
+                        hit_policy=PoolHitPolicy.TRAILING_PAGES,
+                    ),
+                ],
+            )
+            idx = linker.start_layer_wise_loading()
+            assert linker.finish_layer_wise_loading(idx) is True
+            assert storage.get_calls == 1
+            assert torch.equal(full_buf[5], torch.full((16,), 11, dtype=torch.uint8))
+            assert torch.equal(full_buf[6], torch.full((16,), 22, dtype=torch.uint8))
+            assert torch.equal(swa_buf[6], torch.full((16,), 77, dtype=torch.uint8))
+
+            # Lookahead async prefetch channel into pages 7, 8!
+            assert linker.stage_prefetch(
+                "req-2",
+                [
+                    PoolTransfer(
+                        name=PoolName.KV,
+                        device_indices=torch.arange(28, 36, dtype=torch.int64),
+                        keys=["p0", "p1"],
+                        hit_policy=PoolHitPolicy.ALL_PAGES,
+                    ),
+                    PoolTransfer(
+                        name=PoolName.SWA,
+                        device_indices=torch.arange(32, 36, dtype=torch.int64),
+                        keys=["p1"],
+                        hit_policy=PoolHitPolicy.TRAILING_PAGES,
+                    ),
+                ],
+            )
+            fut = linker.start_prefetch_loading(ready_event=_DummyEvent())
+            assert fut is not None and fut.result(timeout=5.0) is True
+            assert storage.get_calls == 2
+            assert torch.equal(full_buf[7], torch.full((16,), 11, dtype=torch.uint8))
+            assert torch.equal(full_buf[8], torch.full((16,), 22, dtype=torch.uint8))
+            assert torch.equal(swa_buf[8], torch.full((16,), 77, dtype=torch.uint8))
+            stats = linker.get_stats()
+            assert stats["load"] == 1 and stats["prefetch"] == 1 and stats["offload"] == 1
+    finally:
+        try:
+            next(gen)
+        except StopIteration:
+            pass
+
+
+def test_decode_delta_offload_hashes_match_prefill_and_frees_cleanly():
+    gen = _make_direct_linker(page_size=4, num_pages=32)
+    linker, storage, full_buf, swa_buf = next(gen)
+    try:
+        with (
+            mock.patch(
+                "decoupled_engine.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker.device_module",
+                types.SimpleNamespace(Event=_DummyEvent, current_stream=lambda: None),
+            ),
+            mock.patch(
+                "decoupled_engine.srt.mem_cache.unified_cache.unified_cache_linker.device_module",
+                types.SimpleNamespace(Event=_DummyEvent, current_stream=lambda: None),
+            ),
+            mock.patch(
+                "decoupled_engine.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker.freeze_gc",
+                lambda *a, **kw: None,
+            ),
+        ):
+            # Simulate prompt_len = 6 (page 0 full, page 1 straddles prompt+output),
+            # output = 11 tokens -> total = 17 -> total_pages = 4 ([0..16)),
+            # delta pages = pages 1, 2, 3 -> [4, 16) = 12 tokens!
+            prompt_ids = [10, 11, 12, 13, 14, 15]
+            output_ids = [20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
+            full_ids = prompt_ids + output_ids
+
+            # Write distinct patterns into physical pages 2, 3, 4 (slots [8..20)).
+            full_buf[2].fill_(41)
+            full_buf[3].fill_(42)
+            full_buf[4].fill_(43)
+            swa_buf[4].fill_(99)
+
+            req_row = torch.zeros(32, dtype=torch.int32)
+            req_row[0:4] = torch.arange(4, 8, dtype=torch.int32)  # prompt page 0
+            req_row[4:16] = torch.arange(8, 20, dtype=torch.int32)  # delta pages 1,2,3
+            req_row[16:17] = torch.tensor([20], dtype=torch.int32)
+
+            freed_full_segs = []
+            freed_alive_segs = []
+
+            class FakeAllocator:
+                page_size = 4
+
+                def translate_swa_indices_for_transfer(self, idx):
+                    return idx
+
+                def free_group_begin(self):
+                    pass
+
+                def free_group_end(self):
+                    pass
+
+                def free_full_segments(self, segs):
+                    freed_full_segs.extend(segs)
+
+                def free_segments(self, segs):
+                    freed_alive_segs.extend(segs)
+
+            swa_comp = types.SimpleNamespace(
+                component_type=ComponentType.SWA, sliding_window_size=4
+            )
+            full_comp = types.SimpleNamespace(component_type=ComponentType.FULL)
+            fake_cache = types.SimpleNamespace(
+                page_size=4,
+                tree_components=(ComponentType.FULL, ComponentType.SWA),
+                components={ComponentType.FULL: full_comp, ComponentType.SWA: swa_comp},
+                _components_tuple=(full_comp, swa_comp),
+                tree_core=types.SimpleNamespace(
+                    enable_external_cache_linker=False, is_eagle=False
+                ),
+                req_to_token_pool=types.SimpleNamespace(
+                    req_to_token=req_row.unsqueeze(0)
+                ),
+                token_to_kv_pool_allocator=FakeAllocator(),
+            )
+            wrapper = UnifiedCacheLinkerWrapper(fake_cache, linker)
+
+            req = types.SimpleNamespace(
+                rid="dec-1",
+                origin_input_ids=prompt_ids,
+                output_ids=output_ids,
+                extra_key=None,
+                cache_salt=None,
+                session_id="sess-1",
+                kv=types.SimpleNamespace(
+                    req_pool_idx=0,
+                    cache_protected_len=0,
+                    get_evicted_seqlen=lambda ct: 12,  # pages 0..2 SWA evicted, page 3 live!
+                ),
+            )
+            detached = wrapper.offload_decode_delta(
+                req, prompt_len=len(prompt_ids), owned_kv_len=len(full_ids)
+            )
+            assert detached == (4, 16)
+
+            # Wait for background offload thread to finish and drain.
+            linker.offload_queue.join()
+            drained = wrapper.drain_completed_delta_offloads()
+            assert drained == 1
+            assert not wrapper.has_inflight_delta_offloads()
+
+            # Verify hashes stored in Mooncake match Prefill's rolling RadixKey hashes EXACTLY!
+            expected_hashes = get_storage_hash_str(
+                RadixKey(full_ids[:16]), None, page_size=4
+            )
+            assert (PoolName.DEEPSEEK_V4_C1, expected_hashes[0]) not in storage.stored
+            assert torch.equal(
+                storage.stored[(PoolName.DEEPSEEK_V4_C1, expected_hashes[1])],
+                torch.full((16,), 41, dtype=torch.uint8),
+            )
+            assert torch.equal(
+                storage.stored[(PoolName.DEEPSEEK_V4_C1, expected_hashes[2])],
+                torch.full((16,), 42, dtype=torch.uint8),
+            )
+            assert torch.equal(
+                storage.stored[(PoolName.DEEPSEEK_V4_C1, expected_hashes[3])],
+                torch.full((16,), 43, dtype=torch.uint8),
+            )
+            assert torch.equal(
+                storage.stored[(PoolName.SWA, expected_hashes[3])],
+                torch.full((16,), 99, dtype=torch.uint8),
+            )
+            # Verify detached GPU slots [4, 12) freed full-only (SWA evicted) and [12, 16) freed alive!
+            assert len(freed_full_segs) == 1 and freed_full_segs[0][1] == 4
+            assert len(freed_full_segs[0][0]) == 8
+            assert len(freed_alive_segs) == 1 and freed_alive_segs[0][1] == 12
+            assert len(freed_alive_segs[0][0]) == 4
+    finally:
+        try:
+            next(gen)
+        except StopIteration:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# 4. Belady-Optimal R-Weighted Eviction & SWA ΔR != 0 Checkpointing
+# ---------------------------------------------------------------------------
+
+
+def test_r_weighted_eviction_key_ordering():
+    # R == 0 ALWAYS evicts before R > 0 regardless of m(tau) or age.
+    k_zero_recent = r_weighted_eviction_key(
+        0, idle_age_s=1.0, predicted_active=True, m_of_age=5.0,
+        last_access_time=100.0, node_id=1, current_tick=101.0,
+    )
+    k_pos_old = r_weighted_eviction_key(
+        1, idle_age_s=120.0, predicted_active=True, m_of_age=60.0,
+        last_access_time=10.0, node_id=2, current_tick=101.0,
+    )
+    assert k_zero_recent < k_pos_old
+    assert k_zero_recent[0] == 0 and k_pos_old[0] == 1
+
+    # Predicted-return mode: -(m(tau) / R).
+    # Single-session node (R=1, m=30 -> -30) evicts BEFORE shared system prompt (R=10, m=60 -> -6).
+    k_single = r_weighted_eviction_key(
+        1, idle_age_s=20.0, predicted_active=True, m_of_age=30.0,
+        last_access_time=50.0, node_id=3,
+    )
+    k_shared = r_weighted_eviction_key(
+        10, idle_age_s=30.0, predicted_active=True, m_of_age=60.0,
+        last_access_time=40.0, node_id=4,
+    )
+    assert k_single < k_shared
+
+    # Dead session (m = inf -> -inf) evicts before finite m even among R > 0.
+    k_dead = r_weighted_eviction_key(
+        5, idle_age_s=200.0, predicted_active=True, m_of_age=float("inf"),
+        last_access_time=90.0, node_id=5,
+    )
+    assert k_dead < k_single
+
+    # LRU mode (predicted_active=False): -(tau / R).
+    # R=1 idle 20 ticks (-20) evicts BEFORE R=10 idle 50 ticks (-5).
+    k_lru_single = r_weighted_eviction_key(
+        1, idle_age_s=0.0, predicted_active=False, m_of_age=None,
+        last_access_time=80.0, node_id=6, current_tick=100.0,
+    )
+    k_lru_shared = r_weighted_eviction_key(
+        10, idle_age_s=0.0, predicted_active=False, m_of_age=None,
+        last_access_time=50.0, node_id=7, current_tick=100.0,
+    )
+    assert k_lru_single < k_lru_shared
+
+
+def test_delta_r_checkpoint_detection_and_r_weighted_tree_core():
+    from decoupled_engine.srt.mem_cache.unified_cache.unified_tree_core import (
+        UnifiedTreeCore,
+        UnifiedTreeNode,
+    )
+
+    core = object.__new__(UnifiedTreeCore)
+    root = UnifiedTreeNode(id=0, num_components=2)
+    core.root_node = root
+    core.kv_session_retention = None
+
+    # Chain root -> n1 -> n2 (unbranched interior n1 with same R as n2: ΔR == 0).
+    n1 = UnifiedTreeNode(id=1, num_components=2)
+    n1.parent = root
+    n1.hit_count = 1
+    n1.host_session_count = 2
+
+    n2 = UnifiedTreeNode(id=2, num_components=2)
+    n2.parent = n1
+    n2.hit_count = 1
+    n2.host_session_count = 2
+    n1.children = {(1,): n2}
+
+    assert core.is_swa_delta_r_checkpoint(n2) is True   # leaf -> always checkpoint
+    assert core.is_swa_delta_r_checkpoint(n1) is False  # single child, ΔR = 2 - 2 = 0
+
+    # Session fork or lower child R -> ΔR != 0 -> checkpoint!
+    n2.host_session_count = 1
+    assert core.is_swa_delta_r_checkpoint(n1) is True
+
+    # Structural fork (2 children) -> always ΔR != 0 checkpoint!
+    n2.host_session_count = 2
+    n3 = UnifiedTreeNode(id=3, num_components=2)
+    n3.parent = n1
+    n3.host_session_count = 1
+    n1.children[(2,)] = n3
+    assert core.is_swa_delta_r_checkpoint(n1) is True
+
+
+# ---------------------------------------------------------------------------
+# 5. Symmetric defaults & launch config integration
+# ---------------------------------------------------------------------------
+
+
+def test_symmetric_defaults_skips_hicache_and_servicer_under_external_linker():
+    cfg = types.SimpleNamespace(
+        symmetric_preset="paper",
+        disaggregation_mode="symmetric",
+        enable_hierarchical_cache=False,
+        enable_unified_cache_external_linker=True,
+        enable_prefill_work_snapshot=False,
+        disaggregation_late_d="off",
+        _disaggregation_late_d_explicit=False,
+        dp_size=4,
+        attn_dp_size=1,
+        enable_dp_attention=True,
+        pp_size=1,
+        attn_cp_size=1,
+        nnodes=1,
+        disable_peer_kv=False,
+        enable_peer_kv_servicer=False,
+        hicache_storage_backend=None,
+        disaggregation_ib_device="mlx5_0,mlx5_1,mlx5_2,mlx5_3",
+        peer_kv_servicer_max_leased_gb=16.0,
+        enable_kv_session_retention=False,
+        disable_radix_cache=False,
+        radix_eviction_policy="lru",
+    )
+    fields = sd.plan_features(
+        cfg,
+        {"dedup": "enable_dsv4_hicache_host_dedup", "full_only": False},
+        free_port=lambda: 21776,
+        ratio_unset=True,
+    )
+    assert "enable_hierarchical_cache" not in fields
+    assert "enable_peer_kv_servicer" not in fields
+    assert "hicache_storage_backend" not in fields
+    assert "enable_dsv4_hicache_host_dedup" not in fields
+    assert "hicache_ratio" not in fields
+    assert fields["enable_prefill_work_snapshot"] is True
+
+
+def test_v41_flash_memv2_yaml_and_stack_generation(tmp_path):
+    from evolving_infra.launch.layout import load_config
+    from evolving_infra.launch.serve import Stack
+
+    repo = Path(__file__).resolve().parents[2]
+    cfg = load_config(repo / "examples/gb300/v41-flash-memv2.yaml")
+    assert cfg["mooncake_l2"]["segment_gb_per_node"] == 640
+    assert "--ep-placement-scope=node" in cfg["engine_args"]
+    assert cfg["roles"]["prefill"]["engine_env"]["SGLANG_HICACHE_PREFETCH_NEXT_BATCH"] == 1
+    assert cfg["roles"]["decode"]["engine_env"]["SGLANG_DECODE_DELTA_ONLY_OFFLOAD"] == 1
+
+    hosts = [f"10.0.0.{i + 1}" for i in range(12)]
+    with (
+        mock.patch("evolving_infra.launch.hardware.gpu_count", return_value=4),
+        mock.patch("evolving_infra.launch.hardware.address", side_effect=lambda h: h),
+    ):
+        stack = Stack(cfg, hosts, rank=0, work_dir=tmp_path)
+        assert stack.mooncake_l2 is not None
+        assert len(stack.workers) == 7  # 6P + 1 EP24 D
+        p_argv = stack.engine_argv(stack.workers[0], {0: "mlx5_0", 1: "mlx5_1"}, 0)
+        d_argv = stack.engine_argv(stack.workers[-1], {0: "mlx5_0", 1: "mlx5_1"}, 0)
+        for argv in (p_argv, d_argv):
+            assert "--enable-unified-cache-external-linker" in argv
+            assert "--unified-cache-external-linker-backend" in argv
+            assert "mooncake" in argv
+            assert "--disable-peer-kv" not in argv
+            cfg_idx = argv.index("--unified-cache-external-linker-config") + 1
+            mc_cfg = json.loads(argv[cfg_idx])
+            assert mc_cfg["global_segment_size"] == 0
+            assert mc_cfg["master_server_address"] == "10.0.0.1:50051"
+            assert mc_cfg["whole_batch_load"] is True
+        # P ranks advertise virtual pull entries in kv_worker_map; D ranks do not.
+        wmap = stack.kv_worker_map()
+        p_entries = [e for e in wmap if e["url"] == stack.workers[0].url]
+        d_entries = [e for e in wmap if e["url"] == stack.workers[-1].url]
+        assert len(p_entries) == 4 and all("servicer" in e for e in p_entries)
+        assert len(d_entries) == 24 and all("servicer" not in e for e in d_entries)
+
+
+def test_swa_branch_replay_and_lookahead_prefetch_fast_path_zero_rpc():
+    from decoupled_engine.srt.managers.scheduler_components.next_batch_host_prefetch import (
+        NextBatchHostPrefetch,
+    )
+    from decoupled_engine.srt.mem_cache.base_prefix_cache import MatchResult
+
+    gen = _make_direct_linker(page_size=4, num_pages=32)
+    linker, storage, full_buf, swa_buf = next(gen)
+    try:
+        with (
+            mock.patch(
+                "decoupled_engine.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker.device_module",
+                types.SimpleNamespace(Event=_DummyEvent, current_stream=lambda: None),
+            ),
+            mock.patch(
+                "decoupled_engine.srt.mem_cache.unified_cache.unified_cache_linker.device_module",
+                types.SimpleNamespace(Event=_DummyEvent, current_stream=lambda: None),
+            ),
+            mock.patch(
+                "decoupled_engine.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker.freeze_gc",
+                lambda *a, **kw: None,
+            ),
+            mock.patch(
+                "decoupled_engine.srt.mem_cache.unified_cache.unified_cache_linker.envs.SGLANG_MOONCAKE_LINKER_SWA_BRANCH_REPLAY.get",
+                return_value=True,
+            ),
+        ):
+            # Seed Mooncake Shared L2 with FULL pages 0..4 (5 pages = 20 tokens) and NO SWA
+            # (simulating a mid-prompt branch at token 20 where SWA was not checkpointed!).
+            prompt = list(range(100, 128))  # 28 tokens (7 pages)
+            hashes = get_storage_hash_str(RadixKey(prompt[:20]), None, page_size=4)
+            for i, h in enumerate(hashes):
+                storage.stored[(PoolName.DEEPSEEK_V4_C1, h)] = torch.full(
+                    (16,), 50 + i, dtype=torch.uint8
+                )
+
+            allocated_full = []
+            freed_full = []
+            next_slot = [4]
+
+            class FakeFullComp:
+                component_type = ComponentType.FULL
+
+                def build_external_linker_transfer(self, phase, node, keys):
+                    if phase == LinkerTransferPhase.LOOKUP:
+                        return PoolTransfer(
+                            name=PoolName.KV, keys=list(keys), hit_policy=PoolHitPolicy.ALL_PAGES
+                        )
+                    if phase == LinkerTransferPhase.LOAD:
+                        n = len(keys) * 4
+                        start = next_slot[0]
+                        next_slot[0] += n
+                        idx = torch.arange(start, start + n, dtype=torch.int64)
+                        allocated_full.append(idx)
+                        return PoolTransfer(
+                            name=PoolName.KV,
+                            keys=list(keys),
+                            device_indices=idx,
+                            hit_policy=PoolHitPolicy.ALL_PAGES,
+                        )
+                    return None
+
+                def update_external_linker_load(self, phase, req, full, transfer, prefix_len):
+                    if phase == ExternalLinkerLoadPhase.ABORT:
+                        freed_full.append(transfer.device_indices)
+                    return transfer
+
+            class FakeSwaComp:
+                component_type = ComponentType.SWA
+                sliding_window_size = 4  # 1 page
+
+                def build_external_linker_transfer(self, phase, node, keys):
+                    if phase == LinkerTransferPhase.LOOKUP:
+                        return PoolTransfer(
+                            name=PoolName.SWA,
+                            keys=[keys[-1]],
+                            hit_policy=PoolHitPolicy.TRAILING_PAGES,
+                        )
+                    raise AssertionError("SWA LOAD must not be called under SWA branch replay!")
+
+                def update_external_linker_load(self, phase, req, full, transfer, prefix_len):
+                    return transfer
+
+            full_comp = FakeFullComp()
+            swa_comp = FakeSwaComp()
+            fake_cache = types.SimpleNamespace(
+                page_size=4,
+                tree_components=(ComponentType.FULL, ComponentType.SWA),
+                components={ComponentType.FULL: full_comp, ComponentType.SWA: swa_comp},
+                _components_tuple=(full_comp, swa_comp),
+                tree_core=types.SimpleNamespace(
+                    enable_external_cache_linker=False, is_eagle=False
+                ),
+                _all_reduce_attn_groups=lambda tensor, op: None,
+            )
+            wrapper = UnifiedCacheLinkerWrapper(fake_cache, linker)
+
+            # 1) Lookahead stage_prefetch discovers FULL=5, SWA=0 -> backs off 1 page -> loads 4 FULL pages!
+            req = types.SimpleNamespace(
+                rid="branch-1",
+                origin_input_ids=prompt,
+                output_ids=[],
+                extra_key=None,
+                cache_salt=None,
+                kv=None,
+                last_node=0,
+                swa_valid_start=0,
+                swa_branch_replay=False,
+                swa_branching_seqlen=None,
+            )
+            base_match = MatchResult(
+                device_indices=torch.empty(0, dtype=torch.int64),
+                last_device_node=0,
+                last_host_node=0,
+                host_hit_length=0,
+            )
+            staged_toks = wrapper.stage_prefetch(
+                RadixKey(prompt), req, base_match
+            )
+            assert staged_toks == 16  # 4 FULL pages (backed off 1 page from 20)
+            assert storage.exist_calls == 1
+            assert wrapper.submit_prefetch(ready_event=_DummyEvent()) is True
+            ready_toks = wrapper.finish_prefetch()
+            assert ready_toks == 16
+            assert storage.get_calls == 1
+
+            # 2) Fast-path match() + load_back() adopt prefetched GPU slots in ZERO extra RPCs!
+            res = wrapper.match(RadixKey(prompt), req, base_match)
+            assert storage.exist_calls == 1  # zero extra lookup RPC!
+            assert res.host_hit_length == 16
+            assert res.swa_branch_replay is True
+            assert res.swa_branching_seqlen == 20
+            loaded, _ = wrapper.load_back(req)
+            assert loaded == 16
+            assert storage.get_calls == 1  # zero extra get RPC!
+            assert req.swa_valid_start == 16
+            assert req.swa_branch_replay is True
+            assert req.swa_branching_seqlen == 20
+            assert req.kv.get_evicted_seqlen(ComponentType.SWA) == 16
+            # Verify GPU buffers actually received Mooncake bytes!
+            for page_i in range(4):
+                phys_page = int(wrapper.private_load_indices["branch-1"][page_i * 4]) // 4
+                assert torch.equal(
+                    full_buf[phys_page],
+                    torch.full((16,), 50 + page_i, dtype=torch.uint8),
+                )
+
+            # 3) Unadmitted prefetched request frees its GPU slots cleanly (zero leaks!).
+            req2 = types.SimpleNamespace(
+                rid="unadmitted-2",
+                origin_input_ids=prompt,
+                output_ids=[],
+                extra_key=None,
+                cache_salt=None,
+                kv=None,
+                last_node=0,
+                swa_valid_start=0,
+                swa_branch_replay=False,
+                swa_branching_seqlen=None,
+            )
+            assert wrapper.stage_prefetch(RadixKey(prompt), req2, base_match) == 16
+            assert wrapper.submit_prefetch(ready_event=_DummyEvent()) is True
+            assert wrapper.finish_prefetch() == 16
+            assert wrapper.release_unadmitted_prefetches(set()) == 1
+            assert len(freed_full) == 1 and len(freed_full[0]) == 16
+
+            # 4) NextBatchHostPrefetch.build succeeds on V4.1 is_hybrid_swa with external linker!
+            fake_sched = types.SimpleNamespace(
+                enable_hierarchical_cache=False,
+                enable_unified_cache_external_linker=True,
+                is_hybrid_swa=True,
+                is_hybrid_ssm=False,
+                tree_cache=types.SimpleNamespace(linker=wrapper, page_size=4),
+                chunked_prefill_size=16384,
+                max_prefill_tokens=32768,
+            )
+            with mock.patch(
+                "decoupled_engine.srt.managers.scheduler_components.next_batch_host_prefetch.envs.SGLANG_HICACHE_PREFETCH_NEXT_BATCH.get",
+                return_value=True,
+            ):
+                pf = NextBatchHostPrefetch.build(fake_sched)
+                assert pf is not None and pf._is_external_linker is True
+    finally:
+        try:
+            next(gen)
+        except StopIteration:
+            pass
+
+
+def test_release_kv_cache_decode_delta_finish_vs_abort():
+    from decoupled_engine.srt.managers.schedule_batch import FINISH_ABORT
+    from decoupled_engine.srt.mem_cache.common import release_kv_cache
+
+    def _run(finished_reason):
+        offload_calls = []
+        free_calls = []
+        checkpoint_calls = []
+
+        class FakeLinker:
+            def offload_decode_delta(self, req, *, prompt_len, owned_kv_len):
+                offload_calls.append((req.rid, prompt_len, owned_kv_len))
+                return (512, 1024)
+
+        kv = types.SimpleNamespace(
+            holds_kv=True,
+            is_kv_released=False,
+            cache_protected_len=0,
+            kv_allocated_len=1050,
+            mark_kv_released=lambda: None,
+        )
+        req = types.SimpleNamespace(
+            rid="dec-test",
+            kv=kv,
+            lock=None,
+            skip_radix_cache_insert=True,
+            decode_delta_offload_enabled=True,
+            decode_delta_prompt_len=600,
+            finished_reason=finished_reason,
+            owned_kv_len=lambda: 1050,
+        )
+        tree_cache = types.SimpleNamespace(
+            linker=FakeLinker(),
+            supports_mamba=lambda: False,
+            claim_kv_row=lambda r: False,
+            checkpoint=lambda *a, **kw: checkpoint_calls.append((a, kw)),
+            free_kv_row=lambda _kv, ranges: free_calls.extend(ranges),
+            unlock=lambda _l: None,
+            on_release=lambda *a, **kw: None,
+            req_to_token_pool=types.SimpleNamespace(free=lambda r: None),
+            token_to_kv_pool_allocator=types.SimpleNamespace(page_size=256),
+        )
+        with (
+            mock.patch(
+                "decoupled_engine.srt.mem_cache.common.get_spec",
+                return_value=types.SimpleNamespace(speculative_algorithm=None),
+            ),
+            mock.patch(
+                "decoupled_engine.srt.mem_cache.common.get_serving",
+                return_value=types.SimpleNamespace(strip_thinking_cache=False),
+            ),
+        ):
+            release_kv_cache(req, tree_cache, checkpoint=True)
+        return offload_calls, free_calls, checkpoint_calls
+
+    # Normal finish: calls offload_decode_delta, never checkpoints full prompt, frees [0,512) & [1024,1050).
+    off, frees, ckpts = _run(types.SimpleNamespace(type="length"))
+    assert off == [("dec-test", 600, 1050)]
+    assert ckpts == []
+    assert frees == [(0, 512), (1024, 1050)]
+
+    # Aborted finish: skips offload_decode_delta, frees full [0, 1050) synchronously.
+    off_a, frees_a, ckpts_a = _run(FINISH_ABORT("cancelled"))
+    assert off_a == []
+    assert ckpts_a == []
+    assert frees_a == [(0, 1050)]

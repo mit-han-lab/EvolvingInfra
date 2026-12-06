@@ -1,10 +1,18 @@
-"""One-batch host lookahead without changing request admission or progress.
+"""Lookahead async prefetch for upcoming prefill batches without changing admission order.
 
-Prepare after the current batch owns its KV, but BEFORE launching its forward.
-The existing load fence then covers older forwards, not this independent one.
-Keep the normal WAR barrier; only the lookahead load omits the caller-stream
-wait. At the next iteration, finish the load before allowing prefix matching.
+Supports both:
+1. External-linker direct GPUDirect RDMA lookahead (e.g., Mooncake Shared L2 ->
+   request-private GPU HBM slots), and
+2. HiCache host-tier H2D lookahead (DSA and DeepSeek-V4.1 hybrid-SWA pools).
+
+Prepare runs after the current batch owns its KV and BEFORE launching its forward,
+capturing the load fence covering older forwards only. Submit runs immediately
+after the current batch launches onto the forward stream so the ~5-15 ms RDMA /
+H2D transfer overlaps completely with the ~190-340 ms prefill forward (~0 ms
+exposed load latency), without pinning deep-queue GPU HBM.
 """
+
+from __future__ import annotations
 
 import logging
 import os
@@ -25,19 +33,52 @@ class NextBatchHostPrefetch:
         self.pins = []
         self.completion = None
         self.prepared = None
+        self.prepared_fence = None
         self.max_tokens = envs.SGLANG_HICACHE_PREFETCH_MAX_TOKENS.get()
+        self.lookahead_batches = max(
+            1, envs.SGLANG_HICACHE_PREFETCH_LOOKAHEAD_BATCHES.get()
+        )
+        from decoupled_engine.srt.mem_cache.deepseek_v4_memory_pool import (
+            DeepSeekV4TokenToKVPool,
+        )
         from decoupled_engine.srt.mem_cache.memory_pool import DSATokenToKVPool
         from decoupled_engine.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
+        self.is_linker_mode = bool(
+            getattr(scheduler, "enable_unified_cache_external_linker", False)
+            and isinstance(self.cache, UnifiedRadixCache)
+            and self.cache.linker is not None
+        )
+        self._linker_submitted = False
+
+        if self.is_linker_mode:
+            if not (
+                scheduler.enable_overlap
+                and not scheduler.is_hybrid_ssm
+                and not scheduler.enable_lora
+                and get_parallel().pp_size == 1
+                and get_parallel().attn_cp_size == 1
+                and scheduler.chunked_prefill_size
+                and self.max_tokens > 0
+            ):
+                raise ValueError(
+                    "Next-batch external-linker prefetch requires overlap UnifiedRadixCache"
+                )
+            logger.info(
+                "Next-batch lookahead prefetch enabled (external linker mode): "
+                "lookahead_batches=%d max_tokens=%d",
+                self.lookahead_batches,
+                self.max_tokens,
+            )
+            return
+
+        kvcache = scheduler.token_to_kv_pool_allocator.get_kvcache()
         if not (
             scheduler.enable_overlap
             and scheduler.enable_hierarchical_cache
             and isinstance(self.cache, UnifiedRadixCache)
             and self.cache.buffer_pipeline is None
-            and isinstance(
-                scheduler.token_to_kv_pool_allocator.get_kvcache(), DSATokenToKVPool
-            )
-            and not scheduler.is_hybrid_swa
+            and isinstance(kvcache, (DSATokenToKVPool, DeepSeekV4TokenToKVPool))
             and not scheduler.is_hybrid_ssm
             and not scheduler.enable_lora
             and get_parallel().pp_size == 1
@@ -45,18 +86,43 @@ class NextBatchHostPrefetch:
             and scheduler.chunked_prefill_size
             and self.max_tokens > 0
         ):
-            raise ValueError("Next-batch host prefetch requires overlap DSA HiCache/TP")
-        # The NCCL dedup fan-out runs concurrently with the forward; the CUDA
-        # IPC fan-out (SGLANG_DSA_HOST_DEDUP_FANOUT=ipc) issues no NCCL work.
+            raise ValueError(
+                "Next-batch host prefetch requires overlap DSA/DeepSeek-V4 HiCache"
+            )
+        # Only enforce NCCL implicit ordering when an NCCL host-dedup fan-out is
+        # actually active (DP-attention has host_dedup=None; IPC fan-out uses no NCCL).
         dedup = getattr(self.cache.cache_controller, "host_dedup", None)
-        uses_ipc_fanout = getattr(dedup, "ipc_fanout", None) is not None
-        if not uses_ipc_fanout and (
+        uses_nccl_fanout = (
+            dedup is not None and getattr(dedup, "ipc_fanout", None) is None
+        )
+        if uses_nccl_fanout and (
             os.environ.get("NCCL_LAUNCH_ORDER_IMPLICIT") != "1"
             or torch.cuda.nccl.version() < (2, 26, 0)
         ):
             raise ValueError("Next-batch host prefetch requires NCCL implicit ordering")
+        logger.info(
+            "Next-batch lookahead prefetch enabled (host-tier mode): "
+            "is_hybrid_swa=%s lookahead_batches=%d max_tokens=%d",
+            scheduler.is_hybrid_swa,
+            self.lookahead_batches,
+            self.max_tokens,
+        )
 
     def finish(self):
+        if self.is_linker_mode:
+            if not self._linker_submitted:
+                return
+            started = time.perf_counter()
+            ready_tokens = self.cache.linker.finish_prefetch()
+            self._linker_submitted = False
+            logger.debug(
+                "Next-batch external-linker prefetch ready: requests=%d tokens=%d tail_wait_ms=%.3f",
+                len(self.pins),
+                ready_tokens,
+                (time.perf_counter() - started) * 1000.0,
+            )
+            return
+
         if self.completion is None:
             return
         started = time.perf_counter()
@@ -64,30 +130,107 @@ class NextBatchHostPrefetch:
         # normal collective loading_check publishes the GPU prefix as reusable.
         self.completion.finish_event.synchronize()
         self.cache.loading_check()
-        logger.info(
+        logger.debug(
             "Next-batch host prefetch ready: requests=%d tokens=%d tail_wait_ms=%.3f",
             len(self.pins),
             self.completion.num_tokens,
-            (time.perf_counter() - started) * 1000,
+            (time.perf_counter() - started) * 1000.0,
         )
         self.completion = None
 
     def release(self, batch=None):
         """Normal admission now owns its locks; unchosen/canceled rows unpin too."""
         admitted = set(batch.reqs) if batch is not None else set()
+        admitted_rids = {req.rid for req in admitted}
         for req, node, lock in self.pins:
-            self.cache.dec_lock_ref(node, lock)
+            if lock is not None:
+                self.cache.dec_lock_ref(node, lock)
             if req not in admitted:
                 req.prefetched_host_hit_length = 0
+        if self.is_linker_mode:
+            self.cache.linker.release_unadmitted_prefetches(admitted_rids)
         if self.pins:
-            logger.info(
-                "Next-batch host prefetch consumed: next_batch=%d prepared=%d",
+            logger.debug(
+                "Next-batch lookahead prefetch consumed: next_batch=%d prepared=%d",
                 sum(req in admitted for req, _, _ in self.pins),
                 len(self.pins),
             )
         self.pins.clear()
 
     def prepare(self, batch):
+        if self.is_linker_mode:
+            self._prepare_linker(batch)
+            return
+        self._prepare_hicache(batch)
+
+    def _prepare_linker(self, batch):
+        s = self.scheduler
+        linker = self.cache.linker
+        assert not self._linker_submitted and self.prepared_fence is None and not self.pins
+        if batch is None or linker.inflight_prefetches:
+            return
+
+        per_batch_budget = min(s.chunked_prefill_size, s.max_prefill_tokens)
+        budget = per_batch_budget * self.lookahead_batches
+        if s.chunked_req is not None:
+            req = s.chunked_req
+            budget -= min(
+                budget,
+                len(req.full_untruncated_fill_ids) - req.extend_end,
+            )
+        slots = s.req_to_token_pool.available_size()
+        max_reqs = s.server_args.prefill_max_requests
+        if max_reqs is not None:
+            slots = min(
+                slots,
+                max_reqs * self.lookahead_batches - int(s.chunked_req is not None),
+            )
+
+        loaded = 0
+        for req in s.waiting_queue:
+            if budget <= 0 or slots <= 0:
+                break
+            if req.finished() or req.pending_bootstrap or req.beam_group is not None:
+                continue
+            req.init_next_round_input(self.cache)
+            host_hit = req.host_hit_length
+            uncached = max(
+                1,
+                len(req.full_untruncated_fill_ids) - req.prefix_len - host_hit,
+            )
+            budget -= min(
+                budget, ((uncached + s.page_size - 1) // s.page_size) * s.page_size
+            )
+            slots -= 1
+            if host_hit <= 0 or loaded + host_hit > self.max_tokens:
+                continue
+            if not linker.has_hit(req.rid) or req.rid in linker.ready_prefetches:
+                continue
+            # Preserve room for the next computation without pinning deep-queue GPU HBM.
+            capacity = (
+                s.token_to_kv_pool_allocator.available_size()
+                + self.cache.evictable_size()
+                - 2 * s.chunked_prefill_size
+            )
+            if host_hit > capacity:
+                continue
+            staged = linker.stage_prefetch(req)
+            if staged > 0:
+                anchor = req.last_node
+                lock = (
+                    self.cache.inc_lock_ref(anchor).to_dec_params()
+                    if anchor is not None
+                    else None
+                )
+                self.pins.append((req, anchor, lock))
+                req.prefetched_host_hit_length = staged
+                loaded += staged
+        if not self.pins:
+            return
+        # Record fence BEFORE run_batch(batch) launches: waits only on older forwards.
+        self.prepared_fence = linker.capture_prefetch_fence()
+
+    def _prepare_hicache(self, batch):
         s = self.scheduler
         cc = self.cache.cache_controller
         assert self.completion is None and self.prepared is None and not self.pins
@@ -95,19 +238,21 @@ class NextBatchHostPrefetch:
         # lookahead or change the event belonging to the current batch.
         if batch is None or cc.load_queue:
             return
-        budget = min(s.chunked_prefill_size, s.max_prefill_tokens)
+        per_batch_budget = min(s.chunked_prefill_size, s.max_prefill_tokens)
+        budget = per_batch_budget * self.lookahead_batches
         if s.chunked_req is not None:
             req = s.chunked_req
             budget -= min(
                 budget,
                 len(req.full_untruncated_fill_ids) - req.extend_end,
             )
-        # max_prefill_bs is a delayer statistic (normally zero), not an
-        # admission limit. Request-pool capacity includes in-flight PD rows.
         slots = s.req_to_token_pool.available_size()
         max_reqs = s.server_args.prefill_max_requests
         if max_reqs is not None:
-            slots = min(slots, max_reqs - int(s.chunked_req is not None))
+            slots = min(
+                slots,
+                max_reqs * self.lookahead_batches - int(s.chunked_req is not None),
+            )
         loaded = 0
         for req in s.waiting_queue:
             if budget <= 0 or slots <= 0:
@@ -117,8 +262,6 @@ class NextBatchHostPrefetch:
             if s.enable_hicache_storage:
                 if not self.cache.check_prefetch_progress(req.cache_request_handle):
                     continue
-                # As the admission loop does (scheduler.py): the span keeps the
-                # L3 start for the L2/L3 cache attribution.
                 storage_hit, storage_start = self.cache.pop_prefetch_loaded_span(
                     req.cache_request_handle
                 )
@@ -138,7 +281,6 @@ class NextBatchHostPrefetch:
             slots -= 1
             if host_hit <= 0 or loaded + host_hit > self.max_tokens:
                 continue
-            # Preserve room for the next computation, even under cache pressure.
             capacity = (
                 s.token_to_kv_pool_allocator.available_size()
                 + self.cache.evictable_size()
@@ -156,19 +298,24 @@ class NextBatchHostPrefetch:
                 loaded += host_hit
         if not self.pins:
             return
-        # This call occurs before run_batch: the existing load fence waits for
-        # the OLD forward only. Current-batch pages are already allocated and
-        # locked. No global WAR fence or model shared-read contract is removed.
         self.prepared = cc.prepare_loading()
 
     def submit(self):
+        if self.is_linker_mode:
+            if self.prepared_fence is None:
+                return
+            fence = self.prepared_fence
+            self.prepared_fence = None
+            self._linker_submitted = self.cache.linker.submit_prefetch(fence)
+            return
+
         if self.prepared is None:
             return
         cc = self.cache.cache_controller
         cc.submit_loading(self.prepared, wait_on_caller=False, defer_broadcast=True)
         self.prepared = None
         self.completion = cc.ack_load_queue[-1]
-        logger.info(
+        logger.debug(
             "Next-batch host prefetch submitted: rids=%s tokens=%d bytes=%d",
             [req.rid for req, _, _ in self.pins],
             self.completion.num_tokens,

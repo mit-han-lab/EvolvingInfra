@@ -2,12 +2,18 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import threading
+import time
+from concurrent.futures import Future
 from copy import deepcopy
+from dataclasses import dataclass
 from queue import Empty, Queue
+from typing import Any, Callable, Optional
 
 import torch
 
+from decoupled_engine.srt.environ import envs
 from decoupled_engine.srt.mem_cache.cache_init_params import CacheInitParams
 from decoupled_engine.srt.mem_cache.hicache_storage import (
     HiCacheStorageConfig,
@@ -17,6 +23,10 @@ from decoupled_engine.srt.mem_cache.hicache_storage import (
 )
 from decoupled_engine.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
     resolve_hybrid_device_pool_group,
+)
+from decoupled_engine.srt.mem_cache.storage.mooncake_store.mooncake_store import (
+    MOONCAKE_MR_LIMIT_BYTES,
+    register_tensor_row_chunked,
 )
 from decoupled_engine.srt.mem_cache.unified_cache.linker_mla_dedup import (
     LinkerMLADedupBroadcaster,
@@ -45,7 +55,45 @@ def _storage_suffix(
     return "_".join(parts)
 
 
+def _resolve_local_gpu_id() -> int:
+    try:
+        gpu_id = getattr(get_parallel(), "gpu_id", None)
+        if gpu_id is not None:
+            return int(gpu_id)
+    except Exception:
+        pass
+    try:
+        if torch.cuda.is_available():
+            return int(torch.cuda.current_device())
+    except Exception:
+        pass
+    return 0
+
+
+@dataclass
+class _DeltaOffloadTask:
+    """Async decode-delta offload job executed completely off the scheduler thread."""
+
+    transfers: list[PoolTransfer]
+    tokens: int
+    ready_events: list[Any]
+    release_payload: Any
+    session_id: Optional[str] = None
+    hash_resolver: Optional[Callable[[list[PoolTransfer]], list[PoolTransfer]]] = None
+
+
 class MooncakeDirectLinker(UnifiedCacheLinker):
+    """Direct GPU-HBM <-> Mooncake Shared L2 linker over GPUDirect RDMA.
+
+    Replaces the GIL-bound Python PeerKVServicer + Host->Host bounce with:
+    - C++ ``mooncake_master`` metadata lookup (<1 ms),
+    - Row-aligned <4 GiB MR-safe GPU buffer registration for Linux 6.17 GB300,
+    - Single-RPC whole-batch ``batch_get_v2`` GPUDirect RDMA into private GPU slots,
+    - Dedicated async lookahead prefetch channel (hiding ~8-15 ms loads behind
+      the running prefill forward), and
+    - Non-blocking Decode delta-only output offload into the cluster-wide pool.
+    """
+
     def __init__(
         self,
         server_args,
@@ -56,6 +104,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         storage=None,
         forward_stream=None,
     ):
+        os.environ.setdefault("MC_MAX_MR_SIZE", str(MOONCAKE_MR_LIMIT_BYTES))
         self.forward_stream = forward_stream
         self.page_size = params.page_size
         kvcache = params.token_to_kv_pool_allocator.get_kvcache()
@@ -74,12 +123,24 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         if torch.distributed.is_available() and torch.distributed.is_initialized():
             tp_rank = torch.distributed.get_rank(group=tp_group)
             tp_size = torch.distributed.get_world_size(group=tp_group)
+        local_gpu_id = _resolve_local_gpu_id()
         rank_replicated = self.pool_group.rank_replicated
         self.offload_owner = not rank_replicated or tp_rank == 0
+
         extra_config = deepcopy(extra_config or {})
+        extra_config.setdefault("local_gpu_id", local_gpu_id)
+        # Keep a dedicated TransferEngine so direct GPU MR registrations never
+        # collide (ERR_ADDRESS_OVERLAPPED) with P->D KV transfer registrations.
+        extra_config.setdefault("reuse_transfer_engine", False)
+        self.whole_batch_load = bool(
+            extra_config.get(
+                "whole_batch_load",
+                envs.SGLANG_MOONCAKE_LINKER_WHOLE_BATCH_LOAD.get(),
+            )
+        )
         # TODO: unlike `HiCacheController._generate_storage_config`, this sets no
-        # `dp_rank`. Aligning the storage-config producers changes persisted
-        # storage keys, so it waits for a storage-key format change.
+        # `dp_rank`. Keeping storage keys DP-independent lets all DP ranks across
+        # every node share one unified Mooncake Shared L2 namespace.
         storage_config = HiCacheStorageConfig(
             tp_rank=tp_rank,
             tp_size=tp_size,
@@ -113,11 +174,14 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.storage.mha_suffix = storage_suffix
         logger.info(
             "Mooncake direct linker storage topology: "
-            "rank_replicated=%s, tp_rank=%d/%d, offload_owner=%s, suffix=%s",
+            "rank_replicated=%s, tp_rank=%d/%d, gpu_id=%d, offload_owner=%s, "
+            "whole_batch_load=%s, suffix=%s",
             rank_replicated,
             tp_rank,
             tp_size,
+            local_gpu_id,
             self.offload_owner,
+            self.whole_batch_load,
             storage_suffix,
         )
 
@@ -141,30 +205,63 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 self.layer_done_counter
             )
         self.pending_loads: dict[str, list[PoolTransfer]] = {}
+        self.staged_prefetches: dict[str, list[PoolTransfer]] = {}
         self.gc_frozen = False
         self.load_queue: Queue[
             tuple[int, dict[str, list[PoolTransfer]], object] | None
         ] = Queue()
+        self.prefetch_queue: Queue[
+            tuple[dict[str, list[PoolTransfer]], object, Future] | None
+        ] = Queue()
         self.offload_queue: Queue[
-            tuple[list[PoolTransfer], int, list[object], str | None] | None
+            tuple[list[PoolTransfer], int, list[object], str | None]
+            | _DeltaOffloadTask
+            | None
         ] = Queue()
         self.offload_results: Queue[bool] = Queue()
-        self.stats = {"lookup": 0, "load": 0, "offload": 0}
+        self.completed_delta_offloads: Queue[tuple[bool, Any]] = Queue()
+        self._inflight_delta_count = 0
+        self.stats = {
+            "lookup": 0,
+            "lookup_ms": 0.0,
+            "load": 0,
+            "load_tokens": 0,
+            "load_ms": 0.0,
+            "prefetch": 0,
+            "prefetch_tokens": 0,
+            "prefetch_ms": 0.0,
+            "offload": 0,
+            "offload_tokens": 0,
+            "offload_ms": 0.0,
+            "delta_offload": 0,
+            "delta_offload_tokens": 0,
+            "delta_offload_ms": 0.0,
+        }
+        self._last_stats_log_t = time.monotonic()
+
         self.load_thread = threading.Thread(
             target=self.load_thread_func,
             daemon=True,
-            name=f"mooncake-load-tp{tp_rank}",
+            name=f"mooncake-load-gpu{local_gpu_id}",
         )
         self.load_thread.start()
+        self.prefetch_thread = threading.Thread(
+            target=self.prefetch_thread_func,
+            daemon=True,
+            name=f"mooncake-prefetch-gpu{local_gpu_id}",
+        )
+        self.prefetch_thread.start()
         self.offload_thread = threading.Thread(
             target=self.offload_thread_func,
             daemon=True,
-            name=f"mooncake-offload-tp{tp_rank}",
+            name=f"mooncake-offload-gpu{local_gpu_id}",
         )
         self.offload_thread.start()
 
     def register_buffers(self) -> None:
         seen = set()
+        total_bytes = 0
+        total_regions = 0
         for pool in self.pools.values():
             for buffer in pool.get_hybrid_pool_buffer():
                 storage = buffer.untyped_storage()
@@ -172,37 +269,53 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 if allocation in seen:
                     continue
                 seen.add(allocation)
-                result = self.storage.store.register_buffer(*allocation)
-                if result not in (0, None):
-                    raise RuntimeError(
-                        "Failed to register GPU KV buffer with Mooncake, "
-                        f"error code: {result}."
-                    )
+                regions = register_tensor_row_chunked(self.storage.store, buffer)
+                total_regions += regions
+                total_bytes += int(buffer.numel() * buffer.element_size())
+        logger.info(
+            "Mooncake direct linker registered %.2f GiB across %d GPU buffers (%d MRs)",
+            total_bytes / (1 << 30),
+            len(seen),
+            total_regions,
+        )
 
-    def lookup(self, rid: str, transfers: list[PoolTransfer]) -> list[int]:
+    def lookup_with_full_prefix(
+        self, rid: str, transfers: list[PoolTransfer]
+    ) -> tuple[list[int], int]:
+        """Query Mooncake Shared L2 once and return ``(exact_restorable_pages, full_prefix_pages)``."""
         expanded = self.pool_group.resolve_transfers(transfers)
         if not expanded:
-            return []
+            return [], 0
         kv = next(transfer for transfer in transfers if transfer.name == PoolName.KV)
         page_keys = list(kv.keys)
         if not page_keys:
-            return []
+            return [], 0
+        t0 = time.perf_counter()
         result = self.storage.batch_exists_v2(page_keys, expanded)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
         restorable = result.restorable_prefix_pages or []
+        full_prefix = int(getattr(result, "full_prefix_pages", 0) or 0)
         self.stats["lookup"] += 1
-        if restorable:
-            logger.info(
-                "Mooncake direct linker lookup hit: rid=%s pages=%d candidates=%d",
+        self.stats["lookup_ms"] += elapsed_ms
+        if restorable or full_prefix:
+            logger.debug(
+                "Mooncake direct linker lookup: rid=%s exact_pages=%d full_pages=%d ms=%.2f",
                 rid,
-                restorable[-1],
-                len(restorable),
+                restorable[-1] if restorable else 0,
+                full_prefix,
+                elapsed_ms,
             )
+        return restorable, full_prefix
+
+    def lookup(self, rid: str, transfers: list[PoolTransfer]) -> list[int]:
+        restorable, _ = self.lookup_with_full_prefix(rid, transfers)
         return restorable
 
     def load(self, rid: str, transfers: list[PoolTransfer]) -> bool:
         # Query establishes a boundary at which every component is restorable;
         # insert then removes pages already resident in L1. Loading is therefore
-        # intentionally partial and may contain only a side pool such as SWA.
+        # intentionally partial and may contain only a side pool such as SWA,
+        # or only FULL pools under SWA branch replay.
         expanded = self.pool_group.resolve_transfers(
             transfers, allow_partial=True, allow_missing_kv=True
         )
@@ -215,6 +328,73 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
 
     def cancel_queued_load(self, rid: str) -> bool:
         return self.pending_loads.pop(rid, None) is not None
+
+    # ---- Lookahead Async Prefetch Channel ----
+
+    def stage_prefetch(self, rid: str, transfers: list[PoolTransfer]) -> bool:
+        """Stage a lookahead direct-to-GPU RDMA load for an upcoming batch."""
+        expanded = self.pool_group.resolve_transfers(
+            transfers, allow_partial=True, allow_missing_kv=True
+        )
+        if not expanded:
+            return False
+        if rid in self.staged_prefetches:
+            return False
+        self.staged_prefetches[rid] = expanded
+        return True
+
+    def cancel_staged_prefetch(self, rid: str) -> bool:
+        return self.staged_prefetches.pop(rid, None) is not None
+
+    def capture_prefetch_fence(self) -> Any:
+        """Record an event BEFORE launching the current batch's forward so
+        lookahead RDMA waits only for older forwards, never the current one."""
+        ev = device_module.Event()
+        ev.record()
+        return ev
+
+    def start_prefetch_loading(self, ready_event: Any = None) -> Optional[Future]:
+        """Kick off staged lookahead RDMA transfers on the background prefetch thread."""
+        if not self.staged_prefetches:
+            return None
+        self.freeze_gc_once()
+        staged = self.staged_prefetches
+        self.staged_prefetches = {}
+        if ready_event is None:
+            ready_event = self.capture_prefetch_fence()
+        fut: Future = Future()
+        self.prefetch_queue.put((staged, ready_event, fut))
+        return fut
+
+    def prefetch_thread_func(self) -> None:
+        while True:
+            task = self.prefetch_queue.get()
+            try:
+                if task is None:
+                    return
+                staged, ready_event, fut = task
+                try:
+                    if ready_event is not None:
+                        ready_event.synchronize()
+                    t0 = time.perf_counter()
+                    merged, tokens = self._merge_request_transfers(list(staged.values()))
+                    results = self.storage.batch_get_v2(merged)
+                    ok = bool(results) and all(
+                        all(pool_res) for pool_res in results.values()
+                    )
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    self.stats["prefetch"] += len(staged)
+                    self.stats["prefetch_tokens"] += tokens
+                    self.stats["prefetch_ms"] += elapsed_ms
+                    fut.set_result(ok)
+                except BaseException as error:
+                    logger.exception("Mooncake lookahead prefetch batch failed")
+                    if not fut.done():
+                        fut.set_exception(error)
+            finally:
+                self.prefetch_queue.task_done()
+
+    # ---- Foreground Load Channel ----
 
     def finish_layer_wise_loading(self, counter_index: int) -> bool:
         # An MLA dedup peer's layers complete at start; its data arrives through
@@ -293,6 +473,40 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 ready_event,
             )
 
+    def _merge_request_transfers(
+        self, request_transfers: list[list[PoolTransfer]]
+    ) -> tuple[list[PoolTransfer], int]:
+        """Coalesce per-request transfers by physical pool into one batch_get_v2 call."""
+        by_pool: dict[PoolName, tuple[list[str], list[torch.Tensor], PoolTransfer]] = {}
+        max_pages = 0
+        for transfers in request_transfers:
+            req_pages = 0
+            for transfer in transfers:
+                if not transfer.keys or transfer.host_indices is None:
+                    continue
+                req_pages = max(req_pages, len(transfer.keys))
+                if transfer.name not in by_pool:
+                    by_pool[transfer.name] = (
+                        list(transfer.keys),
+                        [transfer.host_indices],
+                        transfer,
+                    )
+                else:
+                    keys, idxs, _ = by_pool[transfer.name]
+                    keys.extend(transfer.keys)
+                    idxs.append(transfer.host_indices)
+            max_pages += req_pages
+        merged = [
+            PoolTransfer(
+                name=name,
+                keys=keys,
+                host_indices=idxs[0] if len(idxs) == 1 else torch.cat(idxs),
+                hit_policy=proto.hit_policy,
+            )
+            for name, (keys, idxs, proto) in by_pool.items()
+        ]
+        return merged, max_pages * self.page_size
+
     def load_thread_func(self) -> None:
         while True:
             task = self.load_queue.get()
@@ -302,18 +516,50 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 counter_index, pending, ready_event = task
                 try:
                     ready_event.synchronize()
-                    self.load_layer_wise(counter_index, list(pending.values()))
+                    if self.whole_batch_load and self.mla_broadcaster is None:
+                        self.load_whole_batch(counter_index, list(pending.values()))
+                    else:
+                        self.load_layer_wise(counter_index, list(pending.values()))
                 except BaseException as error:
                     self.layer_done_counter.fail(counter_index, error)
-                    logger.exception("Mooncake layer-wise load batch failed")
+                    logger.exception("Mooncake direct load batch failed")
             finally:
                 self.load_queue.task_done()
+
+    def load_whole_batch(
+        self, counter_index: int, request_transfers: list[list[PoolTransfer]]
+    ) -> None:
+        """Execute a single batched ``batch_get_v2`` GPUDirect RDMA read across all pools."""
+        t0 = time.perf_counter()
+        merged, tokens = self._merge_request_transfers(request_transfers)
+        if not merged:
+            for layer in range(self.num_layers):
+                self.layer_done_counter.complete(counter_index, layer)
+            return
+        results = self.storage.batch_get_v2(merged)
+        if not results or not all(all(pool_res) for pool_res in results.values()):
+            failed_pools = [
+                str(name)
+                for name, pool_res in (results or {}).items()
+                if not all(pool_res)
+            ]
+            raise RuntimeError(
+                f"Mooncake whole-batch direct RDMA get failed: pools={failed_pools}, "
+                f"tokens={tokens}"
+            )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.stats["load_tokens"] += tokens
+        self.stats["load_ms"] += elapsed_ms
+        for layer in range(self.num_layers):
+            self.layer_done_counter.complete(counter_index, layer)
+        self._maybe_log_stats()
 
     def load_layer_wise(
         self, counter_index: int, request_transfers: list[list[PoolTransfer]]
     ) -> None:
         started = []
         try:
+            t0 = time.perf_counter()
             batches: dict[PoolName, tuple[list[str], list[int]]] = {}
             for transfers in request_transfers:
                 for transfer in transfers:
@@ -362,6 +608,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                             f"expected={expected}"
                         )
                 self.layer_done_counter.complete(counter_index, layer)
+            self.stats["load_ms"] += (time.perf_counter() - t0) * 1000.0
         except BaseException as error:
             self.layer_done_counter.fail(counter_index, error)
             logger.exception("Mooncake layer-wise load batch failed")
@@ -372,6 +619,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 except BaseException as error:
                     self.layer_done_counter.fail(counter_index, error)
                     logger.exception("Mooncake layer-wise load session cleanup failed")
+
+    # ---- Offload & Decode Delta-Only Async Sharing Channel ----
 
     def offload(
         self, transfers: list[PoolTransfer], session_id: str | None = None
@@ -389,12 +638,70 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.offload_queue.put((expanded, tokens, ready_events, session_id))
         return True
 
+    def offload_delta_pages(
+        self,
+        transfers: list[PoolTransfer],
+        *,
+        release_payload: Any,
+        tokens: int,
+        session_id: str | None = None,
+        hash_resolver: Optional[
+            Callable[[list[PoolTransfer]], list[PoolTransfer]]
+        ] = None,
+    ) -> bool:
+        """Queue a non-blocking Decode delta-only output offload into Mooncake Shared L2.
+
+        Unlike tree-node offloads, ``transfers`` cover ONLY newly generated output
+        pages (+ trailing SWA) detached from a finished Decode request. The caller
+        owns ``release_payload`` (the detached GPU KV slots) and frees them once
+        returned by :meth:`pop_completed_delta_offloads`.
+        """
+        expanded = self.pool_group.resolve_transfers(
+            transfers, allow_partial=True, allow_missing_kv=False
+        )
+        if not expanded:
+            return False
+        self.freeze_gc_once()
+        self._inflight_delta_count += 1
+        if not self.offload_owner:
+            self.completed_delta_offloads.put((True, release_payload))
+            return True
+        ready_events = self.record_offload_ready()
+        self.offload_queue.put(
+            _DeltaOffloadTask(
+                transfers=expanded,
+                tokens=tokens,
+                ready_events=ready_events,
+                release_payload=release_payload,
+                session_id=session_id,
+                hash_resolver=hash_resolver,
+            )
+        )
+        return True
+
+    def pop_completed_delta_offloads(self) -> list[tuple[bool, Any]]:
+        done = []
+        while True:
+            try:
+                item = self.completed_delta_offloads.get_nowait()
+                self._inflight_delta_count = max(0, self._inflight_delta_count - 1)
+                done.append(item)
+            except Empty:
+                break
+        return done
+
+    def has_inflight_delta_offloads(self) -> bool:
+        return self._inflight_delta_count > 0
+
     def offload_thread_func(self) -> None:
         while True:
             task = self.offload_queue.get()
             try:
                 if task is None:
                     return
+                if isinstance(task, _DeltaOffloadTask):
+                    self._run_delta_offload(task)
+                    continue
                 expanded, tokens, ready_events, session_id = task
                 for event in ready_events:
                     event.synchronize()
@@ -403,18 +710,97 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                     if session_id
                     else None
                 )
+                t0 = time.perf_counter()
                 results = self.storage.batch_set_v2(expanded, extra_info)
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 success = all(all(pool_results) for pool_results in results.values())
                 if success:
                     self.stats["offload"] += 1
+                    self.stats["offload_tokens"] += tokens
+                    self.stats["offload_ms"] += elapsed_ms
                     if self.stats["offload"] == 1:
-                        logger.info("Mooncake direct linker offload: tokens=%d", tokens)
+                        logger.info(
+                            "Mooncake direct linker offload: tokens=%d ms=%.2f",
+                            tokens,
+                            elapsed_ms,
+                        )
                 self.offload_results.put(success)
+                self._maybe_log_stats()
             except BaseException:
                 logger.exception("Mooncake offload failed")
-                self.offload_results.put(False)
+                if isinstance(task, _DeltaOffloadTask):
+                    self.completed_delta_offloads.put((False, task.release_payload))
+                else:
+                    self.offload_results.put(False)
             finally:
                 self.offload_queue.task_done()
+
+    def _run_delta_offload(self, task: _DeltaOffloadTask) -> None:
+        for event in task.ready_events:
+            event.synchronize()
+        transfers = task.transfers
+        if task.hash_resolver is not None:
+            transfers = task.hash_resolver(transfers)
+        if not transfers:
+            self.completed_delta_offloads.put((True, task.release_payload))
+            return
+        if not self.offload_owner:
+            self.completed_delta_offloads.put((True, task.release_payload))
+            return
+        extra_info = (
+            HiCacheStorageExtraInfo(extra_info={"session_id": task.session_id})
+            if task.session_id
+            else None
+        )
+        t0 = time.perf_counter()
+        results = self.storage.batch_set_v2(transfers, extra_info)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        success = all(all(pool_results) for pool_results in results.values())
+        if success:
+            self.stats["delta_offload"] += 1
+            self.stats["delta_offload_tokens"] += task.tokens
+            self.stats["delta_offload_ms"] += elapsed_ms
+        self.completed_delta_offloads.put((success, task.release_payload))
+        self._maybe_log_stats()
+
+    def _maybe_log_stats(self) -> None:
+        now = time.monotonic()
+        if now - self._last_stats_log_t < 60.0:
+            return
+        self._last_stats_log_t = now
+        s = self.get_stats()
+        logger.info(
+            "MOONCAKE_L2_STATS lookup=%d (%.2fms) load=%d (%dtok %.2fms) "
+            "prefetch=%d (%dtok %.2fms) offload=%d (%dtok %.2fms) "
+            "delta_offload=%d (%dtok %.2fms)",
+            s["lookup"],
+            s["lookup_mean_ms"],
+            s["load"],
+            s["load_tokens"],
+            s["load_mean_ms"],
+            s["prefetch"],
+            s["prefetch_tokens"],
+            s["prefetch_mean_ms"],
+            s["offload"],
+            s["offload_tokens"],
+            s["offload_mean_ms"],
+            s["delta_offload"],
+            s["delta_offload_tokens"],
+            s["delta_offload_mean_ms"],
+        )
+
+    def get_stats(self) -> dict[str, Any]:
+        s = dict(self.stats)
+        s["lookup_mean_ms"] = s["lookup_ms"] / s["lookup"] if s["lookup"] else 0.0
+        s["load_mean_ms"] = s["load_ms"] / s["load"] if s["load"] else 0.0
+        s["prefetch_mean_ms"] = (
+            s["prefetch_ms"] / s["prefetch"] if s["prefetch"] else 0.0
+        )
+        s["offload_mean_ms"] = s["offload_ms"] / s["offload"] if s["offload"] else 0.0
+        s["delta_offload_mean_ms"] = (
+            s["delta_offload_ms"] / s["delta_offload"] if s["delta_offload"] else 0.0
+        )
+        return s
 
     def num_completed_offloads(self) -> int:
         return self.offload_results.qsize()
@@ -424,7 +810,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
 
     def reset(self) -> None:
         self.pending_loads.clear()
+        self.staged_prefetches.clear()
         self.load_queue.join()
+        self.prefetch_queue.join()
         self.offload_queue.join()
         self.broadcast_loads.clear()
         while True:
@@ -432,15 +820,18 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 self.offload_results.get_nowait()
             except Empty:
                 break
+        self.pop_completed_delta_offloads()
         self.layer_done_counter.reset()
 
     def close(self) -> None:
         self.reset()
         self.load_queue.put(None)
+        self.prefetch_queue.put(None)
         self.offload_queue.put(None)
         self.load_thread.join()
+        self.prefetch_thread.join()
         self.offload_thread.join()
-        logger.info("Mooncake direct linker stats: %s", self.stats)
+        logger.info("Mooncake direct linker stats: %s", self.get_stats())
         self.storage.close()
         if self.mla_broadcaster is not None:
             self.mla_broadcaster.destroy()

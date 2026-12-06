@@ -1,0 +1,46 @@
+# DeepSeek-V4.1-Flash on 12 GB300 nodes with Memory Engine v2:
+#   1. Unified 12-node Mooncake Shared L2 (~7.7 TB across all P + D hosts, C++ segments outside engine GILs)
+#      with Direct Host->GPU GPUDirect RDMA (whole-batch batch_get_v2, <15 ms remote pull, zero PeerKVServicer);
+#   2. Lookahead Async Prefetch (NextBatchHostPrefetch enabled on V4.1 is_hybrid_swa, 2 batches lookahead);
+#   3. Decode Delta-Only Output Sharing (D -> Shared L2 -> P: offloads ONLY newly generated output pages
+#      + trailing SWA asynchronously from Decode GPU HBM, dropping redundant 100K-prompt write-through);
+#   4. SWA Page-Level ΔR != 0 Checkpointing + Belady-Optimal R-Weighted GPU L1 Eviction.
+# Preserves Pillar 1 (--ep-placement-scope=node), Pillar 2 (EI layout), Pillar 3 (Shared L2 always ON).
+base: v41-flash-6p1d-ep24.yaml
+mooncake_l2:
+  master_port: 50051
+  metrics_port: 9003
+  segment_gb_per_node: 640
+  per_nic_segments: true
+  allocation_strategy: local_first
+  eviction_high_watermark_ratio: 0.92
+  eviction_ratio: 0.05
+  rpc_thread_num: 32
+  default_kv_lease_ttl: 5000
+  whole_batch_load: true
+  metadata_server: P2PHANDSHAKE
+roles:
+  prefill:
+    engine_env:
+      # Lookahead async GPUDirect RDMA prefetch overlapping next 1-2 batches behind prefill forward.
+      SGLANG_HICACHE_PREFETCH_NEXT_BATCH: 1
+      SGLANG_HICACHE_PREFETCH_LOOKAHEAD_BATCHES: 2
+      # Whole-batch single-RPC GPUDirect RDMA load + SWA branch replay on mid-prompt branches.
+      SGLANG_MOONCAKE_LINKER_WHOLE_BATCH_LOAD: 1
+      SGLANG_MOONCAKE_LINKER_SWA_BRANCH_REPLAY: 1
+      # Retain SWA only at ΔR != 0 branch checkpoints & request tails; Belady R-weighted L1 eviction.
+      SGLANG_SWA_DELTA_R_CHECKPOINT: 1
+      SGLANG_KV_RETENTION_R_WEIGHTED: 1
+  decode:
+    engine_env:
+      # Stop redundant full-prompt write-through on Decode; share ONLY newly generated output pages
+      # (+ trailing SWA) asynchronously into Mooncake Shared L2 so Prefill reuses them next turn.
+      SGLANG_DECODE_DELTA_ONLY_OFFLOAD: 1
+      SGLANG_MOONCAKE_LINKER_WHOLE_BATCH_LOAD: 1
+      SGLANG_SWA_DELTA_R_CHECKPOINT: 1
+      SGLANG_KV_RETENTION_R_WEIGHTED: 1
+router_args:
+  # Flat Unified Shared L2 pool: zero cross-rank copy penalty (λ = 0) and direct Host->GPU RDMA latency.
+  - --copy-price=0
+  - --fetch-fixed-ms=10
+  - --fetch-ms-per-100k-tokens=5
