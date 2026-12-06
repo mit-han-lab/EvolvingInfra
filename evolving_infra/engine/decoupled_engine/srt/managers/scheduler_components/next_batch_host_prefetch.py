@@ -302,11 +302,15 @@ class NextBatchHostPrefetch:
 
     def submit(self):
         if self.is_linker_mode:
-            if self.prepared_fence is None:
-                return
-            fence = self.prepared_fence
-            self.prepared_fence = None
-            self._linker_submitted = self.cache.linker.submit_prefetch(fence)
+            if self.prepared_fence is not None:
+                fence = self.prepared_fence
+                self.prepared_fence = None
+                self._linker_submitted = self.cache.linker.submit_prefetch(fence)
+            # Overlap waiting-queue Mooncake ExistKey lookups with the GPU forward
+            # that just launched so admission & lookahead see ~0 ms match() latency.
+            prelookup = getattr(self.cache.linker, "prelookup_waiting_requests", None)
+            if prelookup is not None and self.scheduler.waiting_queue:
+                prelookup(self.scheduler.waiting_queue)
             return
 
         if self.prepared is None:

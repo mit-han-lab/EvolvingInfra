@@ -1101,6 +1101,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         keys: List[str],
         pool_transfers: Optional[List[PoolTransfer]] = None,
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
+        *,
+        trailing_tail_window: int = 0,
     ) -> PoolTransferResult:
         if self.mem_pool_host.kv_buffer is None:
             # Logical anchor: no physical KV object exists in Mooncake, so the
@@ -1123,11 +1125,127 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         if not restorable:
             return PoolTransferResult(0, hit_count, [], full_prefix_pages=0)
 
+        transfers = list(pool_transfers or [])
+        if not transfers:
+            return PoolTransferResult(
+                kv_pages, hit_count, restorable, full_prefix_pages=kv_pages
+            )
+
+        def _eval_page_exists(ex: List[int], key_multiplier: int, num_pages: int) -> List[bool]:
+            if key_multiplier <= 0:
+                return [False] * num_pages
+            if key_multiplier == 1:
+                return [r == 1 for r in ex[:num_pages]]
+            return [
+                all(
+                    r == 1
+                    for r in ex[i * key_multiplier : (i + 1) * key_multiplier]
+                )
+                for i in range(num_pages)
+            ]
+
+        # Two-stage exact probe for long prompts (>8 pages) with ALL_PAGES pools:
+        # 1) Query the primary ALL_PAGES pool first. On a miss (primary_boundary == 0),
+        #    short-circuit immediately without probing secondary/trailing pools (-67% keys).
+        # 2) Probe remaining ALL_PAGES pools on [:primary_boundary] and TRAILING_PAGES
+        #    pools only on the top ``trailing_tail_window`` pages (when SWA branch replay
+        #    is active, any exact SWA stop earlier than primary_boundary - replay_pages is
+        #    strictly dominated by replay) in one combined RPC (-33%..200x fewer SWA keys).
+        first_all_idx = next(
+            (i for i, t in enumerate(transfers) if t.hit_policy == PoolHitPolicy.ALL_PAGES),
+            None,
+        )
+        if kv_pages > 8 and first_all_idx is not None and len(transfers) > 1:
+            primary = transfers[first_all_idx]
+            p_keys, p_mult = self._get_hybrid_page_component_keys(
+                keys[:kv_pages], primary
+            )
+            p_ex = self._batch_exist(self._tag_keys(p_keys)) if p_keys else []
+            p_exists = _eval_page_exists(p_ex, p_mult, kv_pages)
+            try:
+                primary_boundary = p_exists.index(False)
+            except ValueError:
+                primary_boundary = kv_pages
+            if primary_boundary == 0:
+                return PoolTransferResult(0, hit_count, [], full_prefix_pages=0)
+            hit_count[primary.name] = primary_boundary
+            full_prefix_pages = min(full_prefix_pages, primary_boundary)
+            restorable = list(range(1, primary_boundary + 1))
+
+            prepared = []
+            all_component_keys = []
+            for idx, transfer in enumerate(transfers):
+                if idx == first_all_idx:
+                    continue
+                if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
+                    sub_start = 0
+                    sub_keys = keys[:primary_boundary]
+                elif transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
+                    if trailing_tail_window > 0:
+                        sub_start = max(0, primary_boundary - trailing_tail_window)
+                    else:
+                        sub_start = 0
+                    sub_keys = keys[sub_start:primary_boundary]
+                else:
+                    raise ValueError(f"Unsupported pool hit policy: {transfer.hit_policy}")
+                component_keys, key_multiplier = self._get_hybrid_page_component_keys(
+                    sub_keys, transfer
+                )
+                component_keys = self._tag_keys(component_keys)
+                start = len(all_component_keys)
+                all_component_keys.extend(component_keys)
+                prepared.append(
+                    (transfer, key_multiplier, start, len(all_component_keys), sub_start, len(sub_keys))
+                )
+
+            all_exists = (
+                self._batch_exist(all_component_keys) if all_component_keys else []
+            )
+            for transfer, key_multiplier, start, end, sub_start, sub_pages in prepared:
+                page_exists = _eval_page_exists(
+                    all_exists[start:end], key_multiplier, sub_pages
+                )
+                boundary = 0
+                pool_restorable = []
+                if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
+                    try:
+                        boundary = page_exists.index(False)
+                    except ValueError:
+                        boundary = sub_pages
+                    full_prefix_pages = min(full_prefix_pages, boundary)
+                    pool_restorable = list(range(1, boundary + 1))
+                elif transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
+                    trailing = max(1, len(transfer.keys) if transfer.keys else 1)
+                    for prefix_len in range(primary_boundary, sub_start, -1):
+                        lo = max(0, prefix_len - trailing)
+                        if lo < sub_start:
+                            break
+                        if all(
+                            page_exists[i - sub_start]
+                            for i in range(lo, prefix_len)
+                        ):
+                            pool_restorable.append(prefix_len)
+                            if boundary == 0:
+                                boundary = prefix_len
+                if boundary:
+                    hit_count[transfer.name] = boundary
+                if restorable:
+                    pool_restorable_set = set(pool_restorable)
+                    restorable = [p for p in restorable if p in pool_restorable_set]
+
+            final_pages = restorable[-1] if restorable else 0
+            return PoolTransferResult(
+                final_pages,
+                hit_count,
+                restorable,
+                full_prefix_pages=full_prefix_pages,
+            )
+
         prepared = []
         all_component_keys = []
-        for transfer in pool_transfers or []:
+        for transfer in transfers:
             component_keys, key_multiplier = self._get_hybrid_page_component_keys(
-                keys, transfer
+                keys[:kv_pages], transfer
             )
             component_keys = self._tag_keys(component_keys)
             start = len(all_component_keys)
@@ -1136,17 +1254,9 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
 
         all_exists = self._batch_exist(all_component_keys) if all_component_keys else []
         for transfer, key_multiplier, start, end in prepared:
-            ex = all_exists[start:end]
-            if key_multiplier > 0:
-                page_exists = [
-                    all(
-                        r == 1
-                        for r in ex[i * key_multiplier : (i + 1) * key_multiplier]
-                    )
-                    for i in range(kv_pages)
-                ]
-            else:
-                page_exists = [False] * kv_pages
+            page_exists = _eval_page_exists(
+                all_exists[start:end], key_multiplier, kv_pages
+            )
             boundary = 0
             pool_restorable = []
             if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:

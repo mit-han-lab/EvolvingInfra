@@ -10,9 +10,12 @@ base: v41-flash-6p1d-ep24.yaml
 mooncake_l2:
   master_port: 50051
   metrics_port: 9003
-  # 440 GiB/node x 12 nodes = 5.28 TB shared L2 (safe on 960 GiB GB300 nodes with >=220 GiB MemAvailable;
-  # can be raised to 640-960 GiB/node -> 7.7-11.5 TB on 1.8 TB GB300 nodes).
-  segment_gb_per_node: 440
+  # 200 GiB on head node 0 (co-hosting router + mooncake_master + indexer + w0)
+  # + 340 GiB/node on nodes 1..11 = 3.94 TiB (~3.85 TB) Shared L2 across all 12 hosts,
+  # keeping >= 180-260 GiB MemAvailable on every 929 GiB GB300 node even at c=7040.
+  # (On 1.8 TB GB300 nodes, can be raised to segment_gb_per_node: 640, head_segment_gb: 480.)
+  segment_gb_per_node: 340
+  head_segment_gb: 200
   per_nic_segments: true
   allocation_strategy: local_first
   eviction_high_watermark_ratio: 0.92
@@ -25,8 +28,15 @@ roles:
   prefill:
     engine_env:
       # Lookahead async GPUDirect RDMA prefetch overlapping the next batch behind prefill forward.
+      # 2M-token cap ensures 100K-525K long-context hits overlap completely instead of falling back
+      # to synchronous batch_get_v2 inside run_batch (still dynamically bounded by live HBM capacity).
       SGLANG_HICACHE_PREFETCH_NEXT_BATCH: 1
       SGLANG_HICACHE_PREFETCH_LOOKAHEAD_BATCHES: 1
+      SGLANG_HICACHE_PREFETCH_MAX_TOKENS: 2097152
+      # Defer finished-request tree checkpoint/insert + offload submit into GPU forward shadow
+      # while immediately publishing KV events so router sees hits with ~0 ms pre-launch stall.
+      SGLANG_PREFILL_DEFER_WRITE_SUBMIT: 1
+      SGLANG_FINISH_RELEASE_TOKENS_PER_PASS: 2097152
       # Whole-batch single-RPC GPUDirect RDMA load + SWA branch replay on mid-prompt branches.
       SGLANG_MOONCAKE_LINKER_WHOLE_BATCH_LOAD: 1
       SGLANG_MOONCAKE_LINKER_SWA_BRANCH_REPLAY: 1

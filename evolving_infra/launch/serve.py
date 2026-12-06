@@ -332,6 +332,8 @@ class Stack:
         mc_metrics = int(mc.get("metrics_port", MOONCAKE_METRICS_PORT))
         mc_proto = str(mc.get("protocol", "rdma" if nics else "tcp"))
         seg_gb = float(mc.get("segment_gb_per_node", 640.0))
+        if self.rank == 0 and mc.get("head_segment_gb") is not None:
+            seg_gb = float(mc["head_segment_gb"])
 
         if self.rank == 0:
             master_bin = shutil.which("mooncake_master") or "/opt/sglang/bin/mooncake_master"
@@ -360,34 +362,37 @@ class Stack:
 
         # Start one standalone C++ segment daemon per local NIC (or 1 without NICs)
         # so every node (both P and D) contributes NUMA-local DRAM outside engine GILs.
-        numactl = shutil.which("numactl")
-        if nics and bool(mc.get("per_nic_segments", True)):
-            nic_items = sorted(nics.items())
-        else:
-            nic_items = [(0, ",".join(nics.values()) if nics else "")]
-        per_seg_gb = seg_gb / max(1, len(nic_items))
-        for g_idx, dev in nic_items:
-            argv = [
-                engine_python(), "-m", "evolving_infra.launch.mooncake_segment",
-                "--master", f"{self.head}:{mc_port}",
-                "--host", self.ips[self.rank],
-                "--segment-gb", f"{per_seg_gb:.2f}",
-                "--protocol", mc_proto,
-                "--device", dev,
-                "--metadata-server", str(mc.get("metadata_server", "P2PHANDSHAKE")),
-            ]
-            numa_node = _cpu_numa_node_for_nic(dev)
-            if numactl and numa_node is not None:
-                argv = [numactl, f"--membind={numa_node}", f"--cpunodebind={numa_node}"] + argv
-            self.start(
-                f"mooncake-seg-{g_idx}",
-                argv,
-                {
-                    "MC_MAX_MR_SIZE": str(4 << 30),
-                    "MC_MS_AUTO_DISC": "0",
-                    "MOONCAKE_LOCAL_HOSTNAME": self.ips[self.rank],
-                },
-            )
+        # On rank 0, ``head_segment_gb`` may be reduced (or 0) to preserve host RAM
+        # headroom for mooncake_master + router + indexer + frontend + w0.
+        if seg_gb > 0:
+            numactl = shutil.which("numactl")
+            if nics and bool(mc.get("per_nic_segments", True)):
+                nic_items = sorted(nics.items())
+            else:
+                nic_items = [(0, ",".join(nics.values()) if nics else "")]
+            per_seg_gb = seg_gb / max(1, len(nic_items))
+            for g_idx, dev in nic_items:
+                argv = [
+                    engine_python(), "-m", "evolving_infra.launch.mooncake_segment",
+                    "--master", f"{self.head}:{mc_port}",
+                    "--host", self.ips[self.rank],
+                    "--segment-gb", f"{per_seg_gb:.2f}",
+                    "--protocol", mc_proto,
+                    "--device", dev,
+                    "--metadata-server", str(mc.get("metadata_server", "P2PHANDSHAKE")),
+                ]
+                numa_node = _cpu_numa_node_for_nic(dev)
+                if numactl and numa_node is not None:
+                    argv = [numactl, f"--membind={numa_node}", f"--cpunodebind={numa_node}"] + argv
+                self.start(
+                    f"mooncake-seg-{g_idx}",
+                    argv,
+                    {
+                        "MC_MAX_MR_SIZE": str(4 << 30),
+                        "MC_MS_AUTO_DISC": "0",
+                        "MOONCAKE_LOCAL_HOSTNAME": self.ips[self.rank],
+                    },
+                )
 
         # Wait until at least one segment is visible on mooncake_master so engine warmup succeeds.
         deadline = time.time() + 180

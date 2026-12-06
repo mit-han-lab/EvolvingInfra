@@ -706,9 +706,12 @@ def test_v41_flash_memv2_yaml_and_stack_generation(tmp_path):
 
     repo = Path(__file__).resolve().parents[2]
     cfg = load_config(repo / "examples/gb300/v41-flash-memv2.yaml")
-    assert cfg["mooncake_l2"]["segment_gb_per_node"] == 440
+    assert cfg["mooncake_l2"]["segment_gb_per_node"] == 340
+    assert cfg["mooncake_l2"]["head_segment_gb"] == 200
     assert "--ep-placement-scope=node" in cfg["engine_args"]
     assert cfg["roles"]["prefill"]["engine_env"]["SGLANG_HICACHE_PREFETCH_NEXT_BATCH"] == 1
+    assert cfg["roles"]["prefill"]["engine_env"]["SGLANG_HICACHE_PREFETCH_MAX_TOKENS"] == 2097152
+    assert cfg["roles"]["prefill"]["engine_env"]["SGLANG_PREFILL_DEFER_WRITE_SUBMIT"] == 1
     assert cfg["roles"]["decode"]["engine_env"]["SGLANG_DECODE_DELTA_ONLY_OFFLOAD"] == 1
 
     hosts = [f"10.0.0.{i + 1}" for i in range(12)]
@@ -1702,4 +1705,206 @@ def test_decode_delta_offload_zero_sync_and_background_swa_validation():
     resolved_ok = captured["hash_resolver"](expanded_ok)
     assert [t.name for t in resolved_ok] == [PoolName.KV, PoolName.SWA]
     assert resolved_ok[1].keys == resolved_ok[0].keys
+
+
+def test_head_segment_gb_override_in_stack_start_mooncake_l2(tmp_path):
+    from evolving_infra.launch.__main__ import load as load_config
+    from evolving_infra.launch.serve import Stack
+
+    repo = Path(__file__).resolve().parents[2]
+    cfg = load_config(repo / "examples/gb300/v41-flash-memv2.yaml")
+    hosts = [f"10.0.0.{i + 1}" for i in range(12)]
+    nics = {0: "mlx5_0", 1: "mlx5_1", 2: "mlx5_4", 3: "mlx5_5"}
+
+    def _capture_seg_gb(rank: int) -> list[float]:
+        started = []
+        with (
+            mock.patch("evolving_infra.launch.hardware.gpu_count", return_value=4),
+            mock.patch("evolving_infra.launch.hardware.address", side_effect=lambda h: h),
+            mock.patch("evolving_infra.launch.serve._cpu_numa_node_for_nic", return_value=None),
+            mock.patch.object(Stack, "wait", return_value=None),
+            mock.patch.object(
+                Stack,
+                "start",
+                side_effect=lambda name, argv, env=None: started.append((name, argv)),
+            ),
+            mock.patch("urllib.request.urlopen") as m_open,
+        ):
+            m_open.return_value.__enter__.return_value.read.return_value = b"seg0"
+            stack = Stack(cfg, hosts, rank=rank, work_dir=tmp_path / f"r{rank}")
+            stack.start_mooncake_l2(nics)
+        seg_sizes = []
+        for name, argv in started:
+            if name.startswith("mooncake-seg-"):
+                seg_sizes.append(float(argv[argv.index("--segment-gb") + 1]))
+        return seg_sizes
+
+    head_segs = _capture_seg_gb(0)
+    worker_segs = _capture_seg_gb(1)
+    assert len(head_segs) == 4 and sum(head_segs) == pytest.approx(200.0)
+    assert len(worker_segs) == 4 and sum(worker_segs) == pytest.approx(340.0)
+
+
+def test_batch_exists_v2_two_stage_miss_short_circuit_and_swa_tail_window():
+    from decoupled_engine.srt.mem_cache.hicache_storage import (
+        PoolHitPolicy,
+        PoolName,
+        PoolTransfer,
+    )
+    from decoupled_engine.srt.mem_cache.storage.mooncake_store.mooncake_store import (
+        MooncakeStore,
+    )
+
+    store = object.__new__(MooncakeStore)
+    store.mem_pool_host = types.SimpleNamespace(kv_buffer=None)
+    store.config_prefix = None
+    store.mla_suffix = "cp0_pp0"
+    store.mha_suffix = "cp0_pp0"
+    store.is_mla_backend = True
+    store.should_split_heads = False
+
+    present: set[str] = set()
+    exist_calls: list[list[str]] = []
+
+    def _fake_batch_exist(key_strs):
+        exist_calls.append(list(key_strs))
+        return [1 if k in present else 0 for k in key_strs]
+
+    store._batch_exist = _fake_batch_exist
+    store._tag_keys = lambda ks: list(ks)
+    store._get_hybrid_page_component_keys = (
+        lambda ks, xfer: ([f"{k}_{xfer.name.value}" for k in ks], 1)
+    )
+
+    keys = [f"p{i}" for i in range(20)]
+    transfers = [
+        PoolTransfer(name=PoolName.KV, keys=keys, hit_policy=PoolHitPolicy.ALL_PAGES),
+        PoolTransfer(
+            name=PoolName.DEEPSEEK_V4_C2_INDEXER,
+            keys=keys,
+            hit_policy=PoolHitPolicy.ALL_PAGES,
+        ),
+        PoolTransfer(
+            name=PoolName.SWA, keys=keys[-2:], hit_policy=PoolHitPolicy.TRAILING_PAGES
+        ),
+    ]
+
+    # 1) Pure miss: short-circuits after probing primary ALL_PAGES pool only (1 RPC, 20 keys vs 60).
+    res_miss = store.batch_exists_v2(keys, transfers, trailing_tail_window=4)
+    assert res_miss.full_prefix_pages == 0
+    assert res_miss.restorable_prefix_pages == []
+    assert len(exist_calls) == 1
+    assert len(exist_calls[0]) == 20
+
+    # 2) Hit on first 16 pages (exact SWA at pages 14, 15): probes 20 primary + (16 indexer + 4 SWA) = 40 keys!
+    exist_calls.clear()
+    for i in range(16):
+        present.add(f"p{i}_{PoolName.KV.value}")
+        present.add(f"p{i}_{PoolName.DEEPSEEK_V4_C2_INDEXER.value}")
+    present.add(f"p14_{PoolName.SWA.value}")
+    present.add(f"p15_{PoolName.SWA.value}")
+
+    res_hit = store.batch_exists_v2(keys, transfers, trailing_tail_window=4)
+    assert res_hit.full_prefix_pages == 16
+    assert res_hit.restorable_prefix_pages == [16]
+    assert len(exist_calls) == 2
+    assert len(exist_calls[0]) == 20
+    # 16 indexer keys + ONLY 4 trailing SWA keys (not 20!)
+    assert len(exist_calls[1]) == 20
+    swa_probed = [k for k in exist_calls[1] if k.endswith(f"_{PoolName.SWA.value}")]
+    assert swa_probed == [
+        f"p12_{PoolName.SWA.value}",
+        f"p13_{PoolName.SWA.value}",
+        f"p14_{PoolName.SWA.value}",
+        f"p15_{PoolName.SWA.value}",
+    ]
+
+
+def test_prelookup_waiting_requests_eliminates_sync_match_rpc():
+    from decoupled_engine.srt.mem_cache.base_prefix_cache import MatchResult
+    from decoupled_engine.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
+    from decoupled_engine.srt.mem_cache.radix_cache import RadixKey
+    from decoupled_engine.srt.mem_cache.unified_cache.components.base import (
+        ComponentType,
+        LinkerTransferPhase,
+    )
+    from decoupled_engine.srt.mem_cache.unified_cache.unified_cache_linker import (
+        UnifiedCacheLinkerWrapper,
+    )
+
+    lookup_calls: list[tuple[str, int]] = []
+
+    class FakeComp:
+        component_type = ComponentType.FULL
+
+        def build_external_linker_transfer(self, phase, node, keys):
+            if phase == LinkerTransferPhase.LOOKUP:
+                return PoolTransfer(name=PoolName.KV, keys=list(keys))
+            return None
+
+    class FakeBackend:
+        pools = {PoolName.KV: object()}
+        layer_done_counter = None
+        stats = {"lookup_memo_hits": 0, "lookup_memo_misses": 0, "lookup_prelookup_hits": 0, "exact_hits": 0, "swa_branch_replays": 0}
+
+        def lookup_with_full_prefix(self, rid, transfers, *, trailing_tail_window=0):
+            lookup_calls.append((rid, len(transfers[0].keys)))
+            return [len(transfers[0].keys)], len(transfers[0].keys)
+
+        def close(self):
+            pass
+
+        def reset(self):
+            pass
+
+    root = types.SimpleNamespace(children={})
+    fake_cache = types.SimpleNamespace(
+        tree_components={ComponentType.FULL},
+        components={ComponentType.FULL: FakeComp()},
+        _components_tuple=(FakeComp(),),
+        page_size=4,
+        tree_core=types.SimpleNamespace(
+            root_node=root,
+            is_eagle=False,
+            enable_external_cache_linker=False,
+        ),
+        swa_reprefill_tail_tokens=lambda req: 0,
+        get_last_hash_value=lambda node: None,
+        _all_reduce_attn_groups=lambda t, op: None,
+    )
+    backend = FakeBackend()
+    wrapper = UnifiedCacheLinkerWrapper(fake_cache, backend)
+    try:
+        req = types.SimpleNamespace(
+            rid="wait-1",
+            full_untruncated_fill_ids=[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+            extra_key=None,
+            cache_salt=None,
+            finished=lambda: False,
+            pending_bootstrap=False,
+            beam_group=None,
+            positional_embed_overrides=None,
+        )
+        submitted = wrapper.prelookup_waiting_requests([req])
+        assert submitted == 1
+        # Wait for the background worker to finish before match() runs on scheduler thread.
+        fut = next(iter(wrapper._prelookup_futures.values()))
+        fut.result(timeout=5.0)
+        assert len(lookup_calls) == 1
+
+        base_match = MatchResult(
+            device_prefix_len=0,
+            last_device_node=0,
+            last_host_node=0,
+            host_hit_length=0,
+            best_match_node=0,
+        )
+        res = wrapper.match(RadixKey(req.full_untruncated_fill_ids), req, base_match)
+        # Consumed pre-warmed future with ZERO extra synchronous RPC!
+        assert res.host_hit_length == 12
+        assert len(lookup_calls) == 1
+        assert backend.stats["lookup_prelookup_hits"] == 1
+    finally:
+        wrapper.close()
+
 

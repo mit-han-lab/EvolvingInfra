@@ -226,6 +226,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             "lookup_ms": 0.0,
             "lookup_memo_hits": 0,
             "lookup_memo_misses": 0,
+            "lookup_prelookup_hits": 0,
             "exact_hits": 0,
             "swa_branch_replays": 0,
             "load": 0,
@@ -285,7 +286,11 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         )
 
     def lookup_with_full_prefix(
-        self, rid: str, transfers: list[PoolTransfer]
+        self,
+        rid: str,
+        transfers: list[PoolTransfer],
+        *,
+        trailing_tail_window: int = 0,
     ) -> tuple[list[int], int]:
         """Query Mooncake Shared L2 once and return ``(exact_restorable_pages, full_prefix_pages)``."""
         expanded = self.pool_group.resolve_transfers(transfers)
@@ -296,7 +301,15 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         if not page_keys:
             return [], 0
         t0 = time.perf_counter()
-        result = self.storage.batch_exists_v2(page_keys, expanded)
+        if trailing_tail_window > 0:
+            try:
+                result = self.storage.batch_exists_v2(
+                    page_keys, expanded, trailing_tail_window=trailing_tail_window
+                )
+            except TypeError:
+                result = self.storage.batch_exists_v2(page_keys, expanded)
+        else:
+            result = self.storage.batch_exists_v2(page_keys, expanded)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         restorable = result.restorable_prefix_pages or []
         full_prefix = int(getattr(result, "full_prefix_pages", 0) or 0)
@@ -779,7 +792,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self._last_stats_log_t = now
         s = self.get_stats()
         logger.info(
-            "MOONCAKE_L2_STATS lookup=%d (%.2fms memo_h=%d memo_m=%d exact=%d swa_replay=%d) "
+            "MOONCAKE_L2_STATS lookup=%d (%.2fms memo_h=%d memo_m=%d pre_h=%d exact=%d swa_replay=%d) "
             "load=%d (%dtok %.2fms) prefetch=%d (%dtok %.2fms) "
             "offload=%d (%dtok %.2fms skip_reoffload=%dtok) "
             "delta_offload=%d (%dtok %.2fms)",
@@ -787,6 +800,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             s["lookup_mean_ms"],
             s["lookup_memo_hits"],
             s["lookup_memo_misses"],
+            s["lookup_prelookup_hits"],
             s["exact_hits"],
             s["swa_branch_replays"],
             s["load"],

@@ -23,7 +23,7 @@ from __future__ import annotations
 import logging
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
@@ -302,6 +302,15 @@ class UnifiedCacheLinkerWrapper:
         # so repeated waiting-queue scans (calc_priority, chunk-share, lookahead)
         # issue at most ONE remote lookup RPC per request instead of 20-50x.
         self.miss_cache: dict[str, tuple[int, int]] = {}
+        # Background async pre-lookup state: overlaps waiting-queue ExistKey RPCs
+        # and tail SHA256 hashing with GPU forward execution.
+        # Keyed by (rid, device_hit_len, key_len, last_hash) for exact match safety.
+        self._prelookup_executor: Optional[ThreadPoolExecutor] = None
+        self._prelookup_futures: dict[
+            tuple[str, int, int, Optional[str]],
+            Future[tuple[list[str], list[int], int]],
+        ] = {}
+        self._prelookup_rids: dict[str, tuple[str, int, int, Optional[str]]] = {}
         # Requests loading in the batch being built, then its counter index once
         # the batch starts; finish_loads consumes both after its forward.
         self.inflight_load_rids: list[str] = []
@@ -437,26 +446,59 @@ class UnifiedCacheLinkerWrapper:
             self._bump_linker_stat("lookup_memo_misses", 1)
             return result
 
-        tail_hashes = self._tail_hashes(key, result, device_hit_len)
-        if not tail_hashes:
+        last_hash = (
+            self.cache.get_last_hash_value(result.last_device_node)
+            if device_hit_len > 0
+            else None
+        )
+        if device_hit_len > 0 and last_hash is None:
             return result
 
-        lookup_transfers = []
-        for component in self._components:
-            transfer = component.build_external_linker_transfer(
-                LinkerTransferPhase.LOOKUP, None, tail_hashes
-            )
-            if transfer is None:
-                return result
-            lookup_transfers.append(transfer)
-        by_pool = {transfer.name: transfer for transfer in lookup_transfers}
+        pre_key = (req.rid, device_hit_len, key_len, last_hash)
+        pre_fut = self._prelookup_futures.pop(pre_key, None)
+        if pre_fut is not None and self._prelookup_rids.get(req.rid) == pre_key:
+            self._prelookup_rids.pop(req.rid, None)
 
-        lookup_with_full = getattr(self.cache_linker, "lookup_with_full_prefix", None)
-        if lookup_with_full is not None:
-            restorable, local_full_pages = lookup_with_full(req.rid, lookup_transfers)
+        pre_result = None
+        if pre_fut is not None:
+            try:
+                pre_result = pre_fut.result()
+            except BaseException:
+                logger.debug(
+                    "Background prelookup failed for rid=%s; falling back synchronously",
+                    req.rid,
+                    exc_info=True,
+                )
+                pre_result = None
+
+        if pre_result is not None:
+            tail_hashes, restorable, local_full_pages = pre_result
+            if not tail_hashes:
+                return result
+            by_pool = {}
+            for component in self._components:
+                transfer = component.build_external_linker_transfer(
+                    LinkerTransferPhase.LOOKUP, None, tail_hashes
+                )
+                if transfer is None:
+                    return result
+                by_pool[transfer.name] = transfer
+            self._bump_linker_stat("lookup_prelookup_hits", 1)
         else:
-            restorable = self.cache_linker.lookup(req.rid, lookup_transfers)
-            local_full_pages = 0
+            tail_hashes = self._tail_hashes(key, result, device_hit_len)
+            if not tail_hashes:
+                return result
+
+            lookup_transfers = []
+            for component in self._components:
+                transfer = component.build_external_linker_transfer(
+                    LinkerTransferPhase.LOOKUP, None, tail_hashes
+                )
+                if transfer is None:
+                    return result
+                lookup_transfers.append(transfer)
+            by_pool = {transfer.name: transfer for transfer in lookup_transfers}
+            restorable, local_full_pages = self._call_lookup(req.rid, lookup_transfers)
 
         # Tail-relative: page 0 of `tail_hashes` is the first uncached page.
         exact_pages = self._sync_restorable_prefix(
@@ -541,6 +583,181 @@ class UnifiedCacheLinkerWrapper:
         if common.numel() == 0:
             return 0
         return int(common[-1].item())
+
+    def _call_lookup(
+        self, rid: str, lookup_transfers: list[PoolTransfer]
+    ) -> tuple[list[int], int]:
+        lookup_with_full = getattr(self.cache_linker, "lookup_with_full_prefix", None)
+        if lookup_with_full is not None:
+            tail_win = (
+                (self._swa_replay_pages + 2) if self._enable_swa_branch_replay else 0
+            )
+            if tail_win > 0:
+                try:
+                    return lookup_with_full(
+                        rid, lookup_transfers, trailing_tail_window=tail_win
+                    )
+                except TypeError:
+                    pass
+            return lookup_with_full(rid, lookup_transfers)
+        return self.cache_linker.lookup(rid, lookup_transfers), 0
+
+    def _peek_device_prefix(self, key: RadixKey) -> tuple[int, Optional[str]]:
+        """Read-only walk of the local L1 device tree returning ``(device_hit_len, last_hash)``
+        without splitting or mutating any tree nodes."""
+        tree_core = self.cache.tree_core
+        page = self.cache.page_size
+        swa_comp = self._swa_component
+        node = tree_core.root_node
+        key_offset = 0
+        best_len = 0
+        best_hash: Optional[str] = None
+        while key_offset < len(key):
+            child_key = key.child_key_at(key_offset, page)
+            child = node.children.get(child_key)
+            if child is None or child.evicted:
+                break
+            prefix_len = child.key.match_at(key, key_offset, page_size=page)
+            if prefix_len <= 0:
+                break
+            full_ok = child.component_data[ComponentType.FULL].value is not None
+            swa_ok = (
+                swa_comp is None
+                or self._skip_swa
+                or child.component_data[ComponentType.SWA].value is not None
+            )
+            if full_ok and swa_ok:
+                if prefix_len == len(child.key):
+                    best_len = key_offset + prefix_len
+                    best_hash = child.get_last_hash_value()
+                else:
+                    pages = prefix_len // page
+                    if pages > 0 and child.hash_value and len(child.hash_value) >= pages:
+                        best_len = key_offset + pages * page
+                        best_hash = child.hash_value[pages - 1]
+                    break
+            if prefix_len < len(child.key):
+                break
+            node = child
+            key_offset += prefix_len
+        return best_len, best_hash
+
+    def _run_prelookup(
+        self,
+        rid: str,
+        tail_key: RadixKey,
+        last_hash: Optional[str],
+        page: int,
+    ) -> tuple[list[str], list[int], int]:
+        tail_hashes = get_storage_hash_str(tail_key, last_hash, page_size=page)
+        if not tail_hashes:
+            return [], [], 0
+        lookup_transfers = []
+        for component in self._components:
+            transfer = component.build_external_linker_transfer(
+                LinkerTransferPhase.LOOKUP, None, tail_hashes
+            )
+            if transfer is None:
+                return [], [], 0
+            lookup_transfers.append(transfer)
+        restorable, local_full_pages = self._call_lookup(rid, lookup_transfers)
+        return tail_hashes, restorable, local_full_pages
+
+    def prelookup_waiting_requests(
+        self,
+        waiting_queue: Sequence[Any],
+        *,
+        max_scan: int = 48,
+        max_submit: int = 16,
+    ) -> int:
+        """Asynchronously pre-warm Mooncake ExistKey lookups for upcoming waiting
+        requests in GPU forward shadow (0 ms scheduler-thread RPC wait).
+
+        Zero tree mutation and zero TP collectives run on the background worker;
+        ``match()`` validates ``(rid, device_hit_len, key_len, last_hash)`` and
+        still runs the exact same TP consensus collectives synchronously.
+        """
+        if not waiting_queue or max_submit <= 0:
+            return 0
+        from decoupled_engine.srt.mem_cache.common import _req_radix_key
+
+        page = self.cache.page_size
+        is_eagle = self.cache.tree_core.is_eagle
+        submitted = 0
+        for idx, req in enumerate(waiting_queue):
+            if idx >= max_scan or submitted >= max_submit:
+                break
+            rid = getattr(req, "rid", None)
+            if not rid:
+                continue
+            if (
+                req.finished()
+                or getattr(req, "pending_bootstrap", False)
+                or getattr(req, "beam_group", None) is not None
+                or getattr(req, "positional_embed_overrides", None) is not None
+            ):
+                continue
+            if (
+                rid in self.ready_prefetches
+                or rid in self.staging_prefetches
+                or rid in self.inflight_prefetches
+                or rid in self._prelookup_rids
+            ):
+                continue
+            token_ids = getattr(req, "full_untruncated_fill_ids", None)
+            if not token_ids:
+                if hasattr(req, "is_dllm") and req.is_dllm():
+                    continue
+                if hasattr(req, "refresh_fill_ids"):
+                    req.refresh_fill_ids()
+                token_ids = getattr(req, "full_untruncated_fill_ids", None)
+                if not token_ids:
+                    continue
+            max_prefix_len = (
+                req._compute_max_prefix_len(len(token_ids))
+                if hasattr(req, "_compute_max_prefix_len")
+                else None
+            )
+            key = _req_radix_key(self.cache, req, token_ids, max_prefix_len)
+            key, _ = key.maybe_to_bigram_view(is_eagle)
+            key_len = len(key)
+            if key_len < page:
+                continue
+            device_hit_len, last_hash = self._peek_device_prefix(key)
+            if device_hit_len >= key_len or (device_hit_len > 0 and last_hash is None):
+                continue
+            tail_len = (key_len - device_hit_len) // page * page
+            if tail_len == 0:
+                continue
+            cached_hit = self.hit_markers.get(rid)
+            if (
+                cached_hit is not None
+                and cached_hit.device_hit_len == device_hit_len
+                and cached_hit.key_len == key_len
+            ):
+                continue
+            if self.miss_cache.get(rid) == (device_hit_len, key_len):
+                continue
+            pre_key = (rid, device_hit_len, key_len, last_hash)
+            if pre_key in self._prelookup_futures:
+                continue
+            if len(self._prelookup_futures) >= 2048:
+                oldest_key = next(iter(self._prelookup_futures))
+                self._prelookup_futures.pop(oldest_key, None)
+                if self._prelookup_rids.get(oldest_key[0]) == oldest_key:
+                    self._prelookup_rids.pop(oldest_key[0], None)
+            if self._prelookup_executor is None:
+                self._prelookup_executor = ThreadPoolExecutor(
+                    max_workers=2, thread_name_prefix="linker-prelookup"
+                )
+            tail_key = key[device_hit_len : device_hit_len + tail_len]
+            fut = self._prelookup_executor.submit(
+                self._run_prelookup, rid, tail_key, last_hash, page
+            )
+            self._prelookup_futures[pre_key] = fut
+            self._prelookup_rids[rid] = pre_key
+            submitted += 1
+        return submitted
 
     def _tail_hashes(
         self, key: RadixKey, result: MatchResult, device_hit_len: int
@@ -1205,6 +1422,8 @@ class UnifiedCacheLinkerWrapper:
     def reset(self) -> None:
         self.finish_prefetch()
         self.release_unadmitted_prefetches(set())
+        self._prelookup_futures.clear()
+        self._prelookup_rids.clear()
         self.cache_linker.reset()
         self.drain_completed_delta_offloads()
         self.hit_markers.clear()
@@ -1228,6 +1447,9 @@ class UnifiedCacheLinkerWrapper:
         self.hit_markers.pop(rid, None)
         self.miss_cache.pop(rid, None)
         self.loaded_prefix_lens.pop(rid, None)
+        pre_key = self._prelookup_rids.pop(rid, None)
+        if pre_key is not None:
+            self._prelookup_futures.pop(pre_key, None)
         if rid in self.ready_prefetches:
             self._abort_prefetched_entry(self.ready_prefetches.pop(rid))
         if rid in self.staging_prefetches:
@@ -1247,6 +1469,11 @@ class UnifiedCacheLinkerWrapper:
     def close(self) -> None:
         self.finish_prefetch()
         self.release_unadmitted_prefetches(set())
+        self._prelookup_futures.clear()
+        self._prelookup_rids.clear()
+        if self._prelookup_executor is not None:
+            self._prelookup_executor.shutdown(wait=True, cancel_futures=True)
+            self._prelookup_executor = None
         self.cache_linker.close()
         self.drain_completed_delta_offloads()
         self.inflight_load_rids.clear()
