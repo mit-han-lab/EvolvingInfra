@@ -984,22 +984,6 @@ class Gemma4Detector(BaseReasoningFormatDetector):
         self.think_start_self_label = "thought\n"
 
 
-_INKLING_CONTENT_KINDS = {
-    CONTENT_THINKING: "reasoning",
-    CONTENT_TEXT: "content",
-}
-_INKLING_END_TOKENS = {
-    CONTENT_MODEL_END_SAMPLING,
-    END_MESSAGE,
-}
-_INKLING_CONTROL_TOKENS = INKLING_CONTROL_TOKENS
-_INKLING_CONTROL_RE = re.compile(
-    "|".join(re.escape(t) for t in sorted(_INKLING_CONTROL_TOKENS))
-)
-
-
-
-
 class _DeepSeekV3Detector(Qwen3Detector):
     """DeepSeek-V3 reuses Qwen3 tokens but requires explicit thinking=True to enable."""
 

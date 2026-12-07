@@ -87,3 +87,14 @@ def test_target_model_families_import_and_register():
     # Verify non-target model families were pruned
     for pruned in ("LlamaForCausalLM", "Qwen2ForCausalLM", "MistralForCausalLM", "GemmaForCausalLM"):
         assert pruned not in supported, f"Unexpected pruned model still registered: {pruned}"
+
+
+def test_http_server_transcription_adapter_fallback():
+    pytest.importorskip("decoupled_engine")
+    from decoupled_engine.srt.entrypoints.openai.transcription_adapters import (
+        TranscriptionAdapter,
+        resolve_adapter,
+    )
+
+    adapter = resolve_adapter(["DeepseekV4ForCausalLM"])
+    assert isinstance(adapter, TranscriptionAdapter)

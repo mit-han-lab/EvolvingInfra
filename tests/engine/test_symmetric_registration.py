@@ -18,6 +18,7 @@ import pytest
 
 msgspec = pytest.importorskip("msgspec")
 SRT = Path(__file__).resolve().parents[2] / "evolving_infra/engine/decoupled_engine/srt"
+MEMORY = Path(__file__).resolve().parents[2] / "evolving_infra/memory"
 
 
 def definitions(path, names, namespace):
@@ -36,7 +37,7 @@ def definitions(path, names, namespace):
 def native():
     ns = dict(vars(typing), msgspec=msgspec, math=math, enum=enum, threading=threading,
               PROTOCOL_VERSION=1, logger=logging.getLogger(__name__))
-    definitions(SRT / "mem_cache/memory_pool.py", {"KvBufferDesc"}, ns)
+    definitions(MEMORY / "memory_pool.py", {"KvBufferDesc"}, ns)
     definitions(SRT / "disaggregation/pull/protocol.py", {
         "ProtocolError", "PoolRegion", "ItemRegion", "PoolLayout", "Registration",
         "_pool_region_from_layout", "_contiguous_runs", "build_page_read_plan",

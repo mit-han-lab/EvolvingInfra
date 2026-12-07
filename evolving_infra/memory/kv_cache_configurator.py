@@ -2651,34 +2651,8 @@ class KVCacheConfigurator:
             mla_pool_class=mla_pool_class,
             dsa_pool_class=dsa_pool_class,
         )
-        from decoupled_engine.srt.layers.attention.qsa.config import (
-            parse_qsa_profile,
-        )
-        from decoupled_engine.srt.mem_cache.qsa_kv_pool import (
-            QSATokenToKVPool,
-            resolve_qsa_indexer_dtype,
-        )
-
-        qsa_profile = parse_qsa_profile(self.model_config.hf_config)
-        qsa_indexer_dtype = get_model().qsa_indexer_dtype
-        if qsa_indexer_dtype != "auto" and qsa_profile is None:
-            raise ValueError(
-                f"--qsa-indexer-dtype {qsa_indexer_dtype} needs a model with a "
-                "compressed QSA indexer (Qwen4-Exp); this model has none"
-            )
-        if qsa_profile is None:
-            pool_class = HybridLinearKVPool
-            extra_args["use_mla"] = self.use_mla_backend
-        else:
-            pool_class = QSATokenToKVPool
-            extra_args.update(
-                qsa_index_kv_heads=qsa_profile.kv_heads,
-                qsa_index_head_dim=qsa_profile.head_dim,
-                qsa_compress_ratio=qsa_profile.compress_ratio,
-                qsa_token_topk=qsa_profile.budget,
-                num_request_slots=req_to_token_pool.req_to_token.shape[0],
-                qsa_indexer_dtype=resolve_qsa_indexer_dtype(qsa_indexer_dtype),
-            )
+        pool_class = HybridLinearKVPool
+        extra_args["use_mla"] = self.use_mla_backend
         token_to_kv_pool = pool_class(
             page_size=self.pool_page_size,
             size=max_total_num_tokens,

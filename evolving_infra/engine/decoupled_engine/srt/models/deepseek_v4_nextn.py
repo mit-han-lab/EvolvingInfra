@@ -190,11 +190,6 @@ class DeepseekV4ModelNextN(nn.Module):
                 ):
                     forward_batch.positions = positions
 
-        if _is_npu:
-            # Same per-forward rope prime as DeepseekV4Model.forward: the
-            # decoder layer reads the memoized gather instead of re-gathering.
-            prime_rope_cos_sin([self.decoder.self_attn], forward_batch, positions)
-
         if _is_cuda:
             residual_batch.start(forward_batch)
             try:

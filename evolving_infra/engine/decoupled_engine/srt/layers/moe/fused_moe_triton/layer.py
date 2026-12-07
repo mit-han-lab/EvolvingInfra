@@ -508,31 +508,20 @@ class FusedMoE(torch.nn.Module):
         # The method whose weight layout the loader follows when quant_method wraps another
         # one (None: quant_method itself).
         self.weight_load_method = None
-        server_args = get_server_args()
-        kt_config = create_kt_config_from_server_args(server_args, layer_id)
-        if kt_config is not None:
-            if self.quant_method is not None:
-                gpu_method = self.quant_method
-            elif quant_config is not None:
-                gpu_method = quant_config.get_quant_method(self, prefix)
-            else:
-                gpu_method = UnquantizedFusedMoEMethod(self.use_triton_kernels)
-            self.quant_method = KTEPWrapperMethod(gpu_method, kt_config)
-        else:
-            if self.quant_method is None and quant_config is not None:
-                self.quant_method = quant_config.get_quant_method(self, prefix)
-            if self.quant_method is None:
-                self.quant_method = UnquantizedFusedMoEMethod(
-                    self.use_triton_kernels,
-                    self.use_flashinfer_trtllm_moe,
-                    self.use_deep_gemm,
-                )
-            if get_exec().moe.enable_paged_experts:
-                from decoupled_engine.srt.layers.moe.paged_experts import make_for_layer
+        if self.quant_method is None and quant_config is not None:
+            self.quant_method = quant_config.get_quant_method(self, prefix)
+        if self.quant_method is None:
+            self.quant_method = UnquantizedFusedMoEMethod(
+                self.use_triton_kernels,
+                self.use_flashinfer_trtllm_moe,
+                self.use_deep_gemm,
+            )
+        if get_exec().moe.enable_paged_experts:
+            from decoupled_engine.srt.layers.moe.paged_experts import make_for_layer
 
-                self.quant_method = make_for_layer(
-                    layer=self, base_method=self.quant_method
-                )
+            self.quant_method = make_for_layer(
+                layer=self, base_method=self.quant_method
+            )
         # flashinfer_trtllm pads intermediate_size to a multiple of 128 here, except
         # NVFP4 which aligns it in create_weights
         if (
@@ -1272,14 +1261,6 @@ class FusedMoE(torch.nn.Module):
             if expert_id < 0 or expert_id >= self.num_local_experts:
                 return
 
-        if isinstance(
-            self.quant_method,
-            KTEPWrapperMethod,
-        ):
-            if self.quant_method.num_gpu_experts != -1:
-                if expert_id >= self.quant_method.num_gpu_experts:
-                    return
-
         self._weight_loader_impl(
             param=param,
             loaded_weight=loaded_weight,
@@ -1587,8 +1568,6 @@ class FusedMoE(torch.nn.Module):
         # Mirror _weight_loader_impl: the trtllm bf16 prep reshapes expert weights
         # into block layout; hot weight updates must restore canonical shapes first.
         method = _weight_layout_method(self)
-        if isinstance(method, KTEPWrapperMethod):
-            method = method.gpu_method
         if isinstance(method, UnquantizedFusedMoEMethod):
             method.maybe_restore_flashinfer_trtllm_bf16_weight_shape_for_load(
                 layer=self,

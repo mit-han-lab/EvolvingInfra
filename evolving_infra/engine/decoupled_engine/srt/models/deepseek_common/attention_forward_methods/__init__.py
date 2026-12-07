@@ -4,13 +4,16 @@ from .forward_mla import DeepseekMLAForwardMixin
 from .forward_mla_fused_rope_cpu import DeepseekMLACpuForwardMixin
 
 
-class _NoOpForwardMixin:
+class DeepseekMHARocmForwardMixin:
     pass
 
 
-DeepseekMHARocmForwardMixin = _NoOpForwardMixin
-DeepseekMLAFusedRopeRocmForwardMixin = _NoOpForwardMixin
-DeepseekMLARocmForwardMixin = _NoOpForwardMixin
+class DeepseekMLAFusedRopeRocmForwardMixin:
+    pass
+
+
+class DeepseekMLARocmForwardMixin:
+    pass
 
 __all__ = [
     "AttnForwardMethod",

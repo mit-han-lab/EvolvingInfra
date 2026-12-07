@@ -57,7 +57,7 @@ from decoupled_engine.srt.environ import envs
 from decoupled_engine.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from decoupled_engine.srt.eplb.expert_location import ModelConfigForExpertLocation
 Dsv4NpuRoPE = prime_rope_cos_sin = rope_cos_sin = None
-def use_npu_arch35_mxfp8_wo_a() -> bool:
+def use_npu_arch35_mxfp8_wo_a(*_args, **_kwargs) -> bool:
     return False
 from decoupled_engine.srt.layers.attention.dsa.utils import (
     is_dsa_enable_prefill_cp,

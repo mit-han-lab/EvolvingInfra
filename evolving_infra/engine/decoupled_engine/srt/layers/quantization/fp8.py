@@ -22,7 +22,7 @@ from decoupled_engine.srt.distributed.device_communicators.pynccl_allocator impo
     use_symmetric_memory,
 )
 from decoupled_engine.srt.environ import envs
-def is_npu_arch35() -> bool:
+def is_npu_arch35(*_args, **_kwargs) -> bool:
     return False
 from decoupled_engine.srt.layers.amx_utils import (
     CPUQuantMethod,

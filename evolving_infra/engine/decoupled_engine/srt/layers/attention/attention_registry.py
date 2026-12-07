@@ -310,102 +310,27 @@ def create_intel_amx_backend(runner):
 def attn_backend_wrapper_for_draft_extend(
     runner: "ModelRunner", full_attn_backend: "AttentionBackend"
 ):
-    """Apply the model's attention wrapper to a DRAFT-EXTEND backend, if it needs one.
-
-    ``DraftBackendFactory`` skips :func:`attn_backend_wrapper`, which is right for
-    the mamba hybrids whose MTP draft is all softmax attention. Inkling's draft has
-    its own short convs, so it must expose ``conv_state_metadata`` too.
-    """
-    from decoupled_engine.srt.configs.dots3 import Dots3Config
-    from decoupled_engine.srt.configs.inkling import InklingMMConfig, InklingModelConfig
-
-    if isinstance(runner.model_config.hf_config, (InklingModelConfig, InklingMMConfig)):
-        return attn_backend_wrapper(runner, full_attn_backend)
-    if isinstance(runner.model_config.hf_text_config, Dots3Config):
-        return attn_backend_wrapper(runner, full_attn_backend)
+    """Apply the model's attention wrapper to a DRAFT-EXTEND backend, if it needs one."""
+    del runner
     return full_attn_backend
 
 
 def attn_backend_wrapper_for_draft_decode(runner: "ModelRunner", backend):
-    """Apply the Dots model wrapper to per-step draft backends."""
-    from decoupled_engine.srt.configs.dots3 import Dots3Config
-
-    if not hasattr(runner, "model_config"):
-        return backend
-    hf_text_config = runner.model_config.hf_text_config
-    if isinstance(hf_text_config, Dots3Config):
-        return hf_text_config.wrap_draft_decode_attention_backend(backend)
+    """Apply model-specific wrapper to per-step draft backends."""
+    del runner
     return backend
-
-
-@register_attention_backend("minicpm_flashattn")
-def create_minicpm_flashattn_backend(runner):
-    from decoupled_engine.srt.layers.attention.minicpm.backend import MiniCPMSparseBackend
-
-    return MiniCPMSparseBackend(runner, use_flashinfer=False)
-
-
-@register_attention_backend("minicpm_flashinfer")
-def create_minicpm_flashinfer_backend(runner):
-    from decoupled_engine.srt.layers.attention.minicpm.backend import MiniCPMSparseBackend
-
-    return MiniCPMSparseBackend(runner, use_flashinfer=True)
 
 
 def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBackend"):
     """
-    Wrapper for special models like hybrid GDN, so we don't
+    Wrapper for special models like hybrid KDA / GDN, so we don't
     need to change the code of the original attention backend.
     """
     assert not (
         hybrid_gdn_config(runner.model_config) is not None and runner.use_mla_backend
     ), "hybrid_gdn can only be used with non-MLA models."
 
-    from decoupled_engine.srt.configs.dots3 import Dots3Config
-    from decoupled_engine.srt.configs.model_config import (
-        is_minimax_sparse,
-        uses_minimax_m3_nvfp4_native_stack,
-    )
-
-    if isinstance(runner.model_config.hf_text_config, Dots3Config):
-        return runner.model_config.hf_text_config.wrap_attention_backend(
-            runner, full_attn_backend
-        )
-
-    if is_minimax_sparse(runner.model_config.hf_config):
-        if uses_minimax_m3_nvfp4_native_stack(runner.model_config.quantization):
-            from decoupled_engine.srt.layers.attention.minimax_sparse_nvfp4_backend import (
-                MiniMaxSparseNvfp4AttnBackend,
-            )
-
-            return MiniMaxSparseNvfp4AttnBackend(runner)
-        from decoupled_engine.srt.layers.attention.minimax_sparse_backend import (
-            MiniMaxHybridAttnBackend,
-            MiniMaxSparseAttnBackend,
-        )
-
-        sparse_backend = MiniMaxSparseAttnBackend(runner)
-        return MiniMaxHybridAttnBackend(
-            full_attn_backend, sparse_backend, sparse_backend.sparse_layer_ids
-        )
-
     if cfg := mambaish_config(runner.model_config):
-        from decoupled_engine.srt.configs.inkling import InklingMMConfig, InklingModelConfig
-
-        if isinstance(
-            runner.model_config.hf_config, (InklingModelConfig, InklingMMConfig)
-        ):
-            from decoupled_engine.srt.layers.attention.linear.inkling_sconv_backend import (
-                InklingShortConvAttnBackend,
-                InklingShortConvHybridAttnBackend,
-            )
-
-            return InklingShortConvHybridAttnBackend(
-                full_attn_backend,
-                InklingShortConvAttnBackend(runner),
-                cfg.full_attention_layer_ids,
-            )
-
         from decoupled_engine.kernels.ops.attention.fla.utils import check_environments
         from decoupled_engine.srt.layers.attention.linear.kda_backend import (
             KDAAttnBackend,
@@ -483,56 +408,8 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
                 )
             logger.info(f"Using hybrid linear attention backend for hybrid GDN models.")
             linear_attn_backend = GDNAttnBackend(runner)
-            from decoupled_engine.srt.layers.attention.qsa.config import is_qwen_qsa
-
-            if is_qwen_qsa(runner.model_config.hf_config):
-                from decoupled_engine.srt.layers.attention.qwen_sparse_attn_backend import (
-                    QwenSparseAttnBackend,
-                )
-
-                logger.info("Using QSA for sparse full-attention layers.")
-                full_attn_backend = QwenSparseAttnBackend(runner)
         elif mamba2_config(runner.model_config) is not None:
-            from decoupled_engine.srt.configs.lfm2 import Lfm2Config
-            from decoupled_engine.srt.configs.lfm2_moe import Lfm2MoeConfig
-            from decoupled_engine.srt.configs.lfm2_vl import Lfm2VlConfig
-            from decoupled_engine.srt.configs.zaya import ZayaConfig
-
-            # Short-conv hybrids (ZAYA1 CCA, LFM2 short conv) share a conv-state
-            # sidecar that owns the per-request state plumbing and is invoked by
-            # the model via conv_state_metadata (never as a full-vs-linear
-            # alternative). Other mamba2 models keep the full Mamba2 SSM backend.
-            short_conv_cfgs = (
-                ZayaConfig,
-                Lfm2Config,
-                Lfm2MoeConfig,
-                Lfm2VlConfig,
-            )
-            if isinstance(mamba2_config(runner.model_config), short_conv_cfgs):
-                if is_npu():
-                    # The model conv layers call
-                    # get_attn_backend().conv_state_metadata() unconditionally,
-                    # but the Ascend hybrid/mamba backend has no such method.
-                    # Fail here (before model execution) with a clear message
-                    # rather than an AttributeError deep in the first conv layer.
-                    raise NotImplementedError(
-                        "Short-conv hybrid models (ZAYA1 CCA, LFM2 / LFM2-MoE) "
-                        "are not yet supported on NPU: the conv-state sidecar "
-                        "(ShortConvAttnBackend.conv_state_metadata) has no Ascend "
-                        "implementation. Add an Ascend conv-state backend before "
-                        "serving these models on NPU."
-                    )
-                from decoupled_engine.srt.layers.attention.hybrid_linear_attn_backend import (
-                    ShortConvHybridAttnBackend,
-                )
-                from decoupled_engine.srt.layers.attention.linear.short_conv_backend import (
-                    ShortConvAttnBackend,
-                )
-
-                linear_attn_backend = ShortConvAttnBackend(runner)
-                hybrid_backend_cls = ShortConvHybridAttnBackend
-            else:
-                linear_attn_backend = Mamba2AttnBackend(runner)
+            linear_attn_backend = Mamba2AttnBackend(runner)
         elif kimi_linear_config(runner.model_config) is not None:
             if _is_npu:
                 from decoupled_engine.srt.hardware_backend.npu.attention.ascend_kda_backend import (

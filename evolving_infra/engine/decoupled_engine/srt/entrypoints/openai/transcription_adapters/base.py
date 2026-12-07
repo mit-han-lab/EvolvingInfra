@@ -183,6 +183,27 @@ def register_transcription_adapter(
     return decorator
 
 
+class _UnsupportedTranscriptionAdapter(TranscriptionAdapter):
+    """Fallback adapter when ASR transcription adapters are not included."""
+
+    def build_sampling_params(self, request: TranscriptionRequest) -> dict:
+        raise NotImplementedError(
+            "Audio transcription adapters are not included in this build."
+        )
+
+    def build_verbose_response(
+        self,
+        request: TranscriptionRequest,
+        text: str,
+        ret: dict,
+        tokenizer,
+        usage: TranscriptionUsage,
+    ) -> TranscriptionVerboseResponse:
+        raise NotImplementedError(
+            "Audio transcription adapters are not included in this build."
+        )
+
+
 def resolve_adapter(architectures: List[str]) -> TranscriptionAdapter:
     """Pick the right adapter by matching architecture names against the registry."""
     for arch in architectures or []:
@@ -191,8 +212,5 @@ def resolve_adapter(architectures: List[str]) -> TranscriptionAdapter:
                 return adapter_cls()
     default_cls = _ADAPTER_REGISTRY.get(_DEFAULT_ADAPTER_KEY)
     if default_cls is None:
-        raise RuntimeError(
-            "No transcription adapters registered. "
-            "Make sure 'transcription_adapters' package is importable."
-        )
+        return _UnsupportedTranscriptionAdapter()
     return default_cls()
