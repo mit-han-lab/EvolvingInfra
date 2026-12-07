@@ -350,6 +350,7 @@ class Stack:
 
         if self.rank == 0:
             master_bin = shutil.which("mooncake_master") or "/opt/sglang/bin/mooncake_master"
+            client_ttl = int(mc.get("client_ttl", mc.get("client_live_ttl_sec", 600)))
             master_argv = [
                 master_bin,
                 f"--rpc_port={mc_port}",
@@ -358,6 +359,7 @@ class Stack:
                 f"--eviction_high_watermark_ratio={mc.get('eviction_high_watermark_ratio', 0.85)}",
                 f"--eviction_ratio={mc.get('eviction_ratio', 0.05)}",
                 f"--rpc_thread_num={int(mc.get('rpc_thread_num', 64))}",
+                f"--client_ttl={client_ttl}",
                 f"--default_kv_lease_ttl={mc.get('default_kv_lease_ttl', '5000')}",
             ]
             if mc.get("default_kv_soft_pin_ttl") is not None:

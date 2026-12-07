@@ -24,6 +24,10 @@ mooncake_l2:
   eviction_high_watermark_ratio: 0.85
   eviction_ratio: 0.05
   rpc_thread_num: 64
+  # Mooncake master defaults to client_ttl=10s; under high 7P:5D RPC load (~460 req/s,
+  # ~48M keys) transient heartbeat jitter falsely expires mounted segments and triggers
+  # a 75s unmount scan under master locks. 600s prevents false segment expirations.
+  client_ttl: 600
   rpc_enable_tcp_no_delay: true
   drop_log_memory: true
   default_kv_lease_ttl: 5000

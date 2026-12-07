@@ -596,3 +596,40 @@ def test_relative_file_values_get_full_paths_in_both_option_forms(tmp_path, monk
     assert config(parse(["serve", "--config", "top.yaml"]))[key] == [
         f"--first={tmp_path / 'a.json'}", "--second", str(tmp_path / "b.json"),
         "--name", "missing.json", "--size", "64"]
+
+
+def test_mooncake_master_passes_client_ttl_default_and_override(tmp_path):
+    from unittest import mock
+    from evolving_infra.launch.__main__ import load
+    from evolving_infra.launch.serve import Stack
+
+    cfg = load(Path(__file__).resolve().parents[2] / "examples/gb300/v41-flash-memv2.yaml")
+    assert cfg["mooncake_l2"]["client_ttl"] == 600
+
+    def _master_argv(mc_cfg):
+        started = []
+        with (
+            mock.patch("evolving_infra.launch.hardware.gpu_count", return_value=4),
+            mock.patch("evolving_infra.launch.hardware.address", side_effect=lambda h: h),
+            mock.patch("evolving_infra.launch.serve._cpu_numa_node_for_nic", return_value=None),
+            mock.patch.object(Stack, "wait", return_value=None),
+            mock.patch.object(
+                Stack,
+                "start",
+                side_effect=lambda name, argv, env=None: started.append((name, list(argv))),
+            ),
+            mock.patch("urllib.request.urlopen") as m_open,
+        ):
+            m_open.return_value.__enter__.return_value.read.return_value = b"seg0"
+            s = Stack(mc_cfg, [f"10.0.0.{i + 1}" for i in range(12)], rank=0, work_dir=tmp_path)
+            s.start_mooncake_l2({0: "mlx5_0"})
+        return dict(started)["mooncake-master"]
+
+    assert "--client_ttl=600" in _master_argv(cfg)
+
+    cfg_override = {**cfg, "mooncake_l2": {**cfg["mooncake_l2"], "client_ttl": 300}}
+    assert "--client_ttl=300" in _master_argv(cfg_override)
+
+    cfg_default = {**cfg, "mooncake_l2": {k: v for k, v in cfg["mooncake_l2"].items() if k != "client_ttl"}}
+    assert "--client_ttl=600" in _master_argv(cfg_default)
+

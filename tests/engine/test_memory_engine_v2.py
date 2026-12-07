@@ -1759,6 +1759,7 @@ def test_head_segment_gb_override_in_stack_start_mooncake_l2(tmp_path):
     assert "--eviction_ratio=0.05" in master_argv
     assert "--default_kv_soft_pin_ttl=3600000" in master_argv
     assert "--allow_evict_soft_pinned_objects=true" in master_argv
+    assert "--client_ttl=600" in master_argv
     assert "--rpc_enable_tcp_no_delay=true" in master_argv
     assert "--drop_log_memory=true" in master_argv
 
