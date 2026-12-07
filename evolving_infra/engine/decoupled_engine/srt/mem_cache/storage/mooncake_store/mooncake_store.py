@@ -381,6 +381,17 @@ class MooncakeBaseStore:
                 supports_group_ids = False
         return ReplicateConfig, supports_group_ids
 
+    def _import_mooncake_soft_pin_action(self):
+        try:
+            from mooncake.store import SoftPinAction
+        except ImportError:
+            return None
+        if not self._replicate_config_supports("soft_pin_action"):
+            return None
+        if not hasattr(SoftPinAction, "ENABLE"):
+            return None
+        return SoftPinAction
+
     def _load_config(self, storage_config: Any = None):
         extra_config = (
             getattr(storage_config, "extra_config", None) if storage_config else None
@@ -468,6 +479,9 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         # Mooncake builds with ReplicateConfig.session_ids publish the writing
         # session on their stored KV events.
         self._supports_session_ids = self._replicate_config_supports("session_ids")
+        # Mooncake builds with SoftPinAction + ReplicateConfig.soft_pin_action
+        # protect shared radix trie roots during two-pass memory eviction.
+        self._soft_pin_action_enum = self._import_mooncake_soft_pin_action()
         try:
             self.store = MooncakeDistributedStore()
 
@@ -1299,6 +1313,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         transfers: List[PoolTransfer],
         is_set: bool,
         session_id: Optional[str] = None,
+        soft_pin: bool = False,
     ):
         # Expand every pool first so one logical operation becomes one Mooncake
         # RPC rather than one RPC per hybrid-cache component.
@@ -1379,6 +1394,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                         if session_id and self._supports_session_ids
                         else None
                     ),
+                    soft_pin=soft_pin,
                 )
                 for i, res in zip(missing_idx, put_results):
                     io_results[i] = res
@@ -1461,10 +1477,14 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
     ) -> dict:
         # ``extra_info.extra_info["session_id"]`` names the session that wrote the
         # pages; Mooncake publishes it on the stored KV events.
-        session_id = (
-            (extra_info.extra_info or {}).get("session_id") if extra_info else None
+        # ``extra_info.extra_info["soft_pin"]`` marks shared radix roots so
+        # Mooncake evicts unpinned leaves before touching shared prefixes.
+        extra = (extra_info.extra_info or {}) if extra_info else {}
+        session_id = extra.get("session_id")
+        soft_pin = bool(extra.get("soft_pin", False))
+        return self._batch_io_v2(
+            transfers, is_set=True, session_id=session_id, soft_pin=soft_pin
         )
-        return self._batch_io_v2(transfers, is_set=True, session_id=session_id)
 
     def _get_mha_split_heads_buffer_meta(self, keys, indices):
         ptr_list, element_size_list = (
@@ -1837,6 +1857,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         buffer_sizes: List[Any],
         group_ids: Optional[List[str]] = None,
         session_ids: Optional[List[str]] = None,
+        soft_pin: bool = False,
     ) -> List[int]:
         config = None
         if self._can_use_group_semantics() and group_ids is not None:
@@ -1850,6 +1871,13 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         if session_ids is not None:
             config = config or self._replicate_config_cls()
             config.session_ids = session_ids
+        if (
+            soft_pin
+            and self._soft_pin_action_enum is not None
+            and self._replicate_config_cls is not None
+        ):
+            config = config or self._replicate_config_cls()
+            config.soft_pin_action = self._soft_pin_action_enum.ENABLE
 
         if self._uses_multi_buffer(buffer_ptrs):
             config = config or self._replicate_config_cls()

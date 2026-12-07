@@ -355,11 +355,18 @@ class Stack:
                 f"--rpc_port={mc_port}",
                 f"--metrics_port={mc_metrics}",
                 f"--allocation_strategy={mc.get('allocation_strategy', 'free_ratio_first')}",
-                f"--eviction_high_watermark_ratio={mc.get('eviction_high_watermark_ratio', 0.94)}",
-                f"--eviction_ratio={mc.get('eviction_ratio', 0.08)}",
+                f"--eviction_high_watermark_ratio={mc.get('eviction_high_watermark_ratio', 0.85)}",
+                f"--eviction_ratio={mc.get('eviction_ratio', 0.05)}",
                 f"--rpc_thread_num={int(mc.get('rpc_thread_num', 64))}",
                 f"--default_kv_lease_ttl={mc.get('default_kv_lease_ttl', '5000')}",
             ]
+            if mc.get("default_kv_soft_pin_ttl") is not None:
+                master_argv.append(
+                    f"--default_kv_soft_pin_ttl={mc['default_kv_soft_pin_ttl']}"
+                )
+            if mc.get("allow_evict_soft_pinned_objects") is not None:
+                allow = "true" if mc["allow_evict_soft_pinned_objects"] else "false"
+                master_argv.append(f"--allow_evict_soft_pinned_objects={allow}")
             if mc.get("rpc_enable_tcp_no_delay", True):
                 master_argv.append("--rpc_enable_tcp_no_delay=true")
             if mc.get("drop_log_memory", True):

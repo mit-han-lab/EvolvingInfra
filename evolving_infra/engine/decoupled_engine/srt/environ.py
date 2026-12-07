@@ -3729,6 +3729,20 @@ class Envs:
     # (I[R>0], -(m(tau)/R), t_last) (or -(tau/R) under LRU), evicting FULL+SWA
     # atomically when R == 0.
     SGLANG_KV_RETENTION_R_WEIGHTED = EnvBool(False)
+    # Skip persisting/querying giant SWA pages (~5.7 MB/page on V4.1-Flash, 24x
+    # larger than FULL KV) in Mooncake Shared L2 and rely on SWA branch replay
+    # (replaying ceil(W/P) = 1 page = 256 tokens on the ~1.9% L2 hits). Cuts
+    # Mooncake L2 memory & write traffic by ~57% and eliminates 5.7 MB slab
+    # fragmentation while keeping exact GPU L1 SWA.
+    SGLANG_MOONCAKE_LINKER_SKIP_SWA = EnvBool(False)
+    # Soft-pin shared radix trie roots / branch nodes in Mooncake Shared L2
+    # (ReplicateConfig.soft_pin_action = SoftPinAction.ENABLE) so Mooncake's
+    # two-pass eviction always evicts unpinned ephemeral leaves first instead
+    # of wiping active GPU-L1-resident shared trie roots.
+    SGLANG_MOONCAKE_SOFT_PIN_SHARED_ROOTS = EnvBool(False)
+    # Prefix depth threshold (tokens) below which offloaded root nodes are
+    # automatically soft-pinned in Mooncake Shared L2 alongside split/hit nodes.
+    SGLANG_MOONCAKE_SOFT_PIN_MAX_DEPTH_TOKENS = EnvInt(65536)
 
 
 envs = Envs()

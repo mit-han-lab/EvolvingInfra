@@ -214,7 +214,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             tuple[dict[str, list[PoolTransfer]], object, Future] | None
         ] = Queue()
         self.offload_queue: Queue[
-            tuple[list[PoolTransfer], int, list[object], str | None]
+            tuple[list[PoolTransfer], int, list[object], str | None, bool]
             | _DeltaOffloadTask
             | None
         ] = Queue()
@@ -239,6 +239,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             "offload": 0,
             "offload_tokens": 0,
             "offload_ms": 0.0,
+            "offload_soft_pinned": 0,
             "skipped_reoffload_tokens": 0,
             "delta_offload": 0,
             "delta_offload_tokens": 0,
@@ -294,7 +295,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         trailing_tail_window: int = 0,
     ) -> tuple[list[int], int]:
         """Query Mooncake Shared L2 once and return ``(exact_restorable_pages, full_prefix_pages)``."""
-        expanded = self.pool_group.resolve_transfers(transfers)
+        expanded = self.pool_group.resolve_transfers(transfers, allow_partial=True)
         if not expanded:
             return [], 0
         kv = next(transfer for transfer in transfers if transfer.name == PoolName.KV)
@@ -642,7 +643,11 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
     # ---- Offload & Decode Delta-Only Async Sharing Channel ----
 
     def offload(
-        self, transfers: list[PoolTransfer], session_id: str | None = None
+        self,
+        transfers: list[PoolTransfer],
+        session_id: str | None = None,
+        *,
+        soft_pin: bool = False,
     ) -> bool:
         expanded = self.pool_group.resolve_transfers(transfers, allow_partial=True)
         if not expanded:
@@ -658,7 +663,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             else max((len(t.keys) for t in transfers), default=0) * self.page_size
         )
         ready_events = self.record_offload_ready()
-        self.offload_queue.put((expanded, tokens, ready_events, session_id))
+        self.offload_queue.put(
+            (expanded, tokens, ready_events, session_id, bool(soft_pin))
+        )
         return True
 
     def offload_delta_pages(
@@ -725,12 +732,17 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 if isinstance(task, _DeltaOffloadTask):
                     self._run_delta_offload(task)
                     continue
-                expanded, tokens, ready_events, session_id = task
+                expanded, tokens, ready_events, session_id, soft_pin = task
                 for event in ready_events:
                     event.synchronize()
+                extra_dict: dict[str, Any] = {}
+                if session_id:
+                    extra_dict["session_id"] = session_id
+                if soft_pin:
+                    extra_dict["soft_pin"] = True
                 extra_info = (
-                    HiCacheStorageExtraInfo(extra_info={"session_id": session_id})
-                    if session_id
+                    HiCacheStorageExtraInfo(extra_info=extra_dict)
+                    if extra_dict
                     else None
                 )
                 t0 = time.perf_counter()
@@ -741,6 +753,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                     self.stats["offload"] += 1
                     self.stats["offload_tokens"] += tokens
                     self.stats["offload_ms"] += elapsed_ms
+                    if soft_pin:
+                        self.stats["offload_soft_pinned"] += 1
                     if self.stats["offload"] == 1:
                         logger.info(
                             "Mooncake direct linker offload: tokens=%d ms=%.2f",
@@ -795,7 +809,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         logger.info(
             "MOONCAKE_L2_STATS lookup=%d (%.2fms memo_h=%d memo_m=%d pre_h=%d fast_p=%d exact=%d swa_replay=%d) "
             "load=%d (%dtok %.2fms) prefetch=%d (%dtok %.2fms) "
-            "offload=%d (%dtok %.2fms skip_reoffload=%dtok) "
+            "offload=%d (%dtok %.2fms pin=%d skip_reoffload=%dtok) "
             "delta_offload=%d (%dtok %.2fms)",
             s["lookup"],
             s["lookup_mean_ms"],
@@ -814,6 +828,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             s["offload"],
             s["offload_tokens"],
             s["offload_mean_ms"],
+            s["offload_soft_pinned"],
             s["skipped_reoffload_tokens"],
             s["delta_offload"],
             s["delta_offload_tokens"],

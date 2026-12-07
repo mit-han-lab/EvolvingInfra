@@ -10,24 +10,27 @@ base: v41-flash-6p1d-ep24.yaml
 mooncake_l2:
   master_port: 50051
   metrics_port: 50052
-  # 280 GiB on head node 0 (co-hosting router + mooncake_master + indexer + w0)
-  # + 410 GiB/node on nodes 1..11 = 4.79 TiB (~4.68 TB) Shared L2 across all 12 hosts,
-  # keeping >= 120-260 GiB MemAvailable on every 929 GiB GB300 node even at c=7040.
-  # (On 1.8 TB GB300 nodes, can be raised to segment_gb_per_node: 640, head_segment_gb: 480.)
-  segment_gb_per_node: 410
-  head_segment_gb: 280
+  # 320 GiB on head node 0 (co-hosting router + mooncake_master + indexer + w0)
+  # + 480 GiB/node on nodes 1..11 = 5,600 GiB (~5.47 TB) Shared L2 across all 12 hosts,
+  # keeping >= 170-290 GiB MemAvailable on every 909-929 GiB GB300 node even at c=7040.
+  segment_gb_per_node: 480
+  head_segment_gb: 320
   per_nic_segments: true
   # Balance allocations evenly across all 12 P+D host segments so no Prefill segment
   # hits 100% early and triggers premature need_mem_eviction=1 loops.
   allocation_strategy: free_ratio_first
-  eviction_high_watermark_ratio: 0.94
-  # 8% eviction frees ~375 GB per sweep (buying ~90-120s of zero-eviction breathing room)
-  # instead of small ratios whose fixed O(N) scan traps mooncake_master in a continuous loop.
-  eviction_ratio: 0.08
+  # 0.85 watermark keeps ~820 GB of free headroom during background eviction scans so
+  # BatchPutStart never hits insufficient-space / need_mem_eviction=1 cascades.
+  eviction_high_watermark_ratio: 0.85
+  eviction_ratio: 0.05
   rpc_thread_num: 64
   rpc_enable_tcp_no_delay: true
   drop_log_memory: true
   default_kv_lease_ttl: 5000
+  # Protect soft-pinned shared radix roots for 60 min; Mooncake two-pass eviction
+  # always evicts unpinned ephemeral leaves first and only falls back if exhausted.
+  default_kv_soft_pin_ttl: 3600000
+  allow_evict_soft_pinned_objects: true
   whole_batch_load: true
   metadata_server: P2PHANDSHAKE
 roles:
@@ -43,18 +46,26 @@ roles:
       # while immediately publishing KV events so router sees hits with ~0 ms pre-launch stall.
       SGLANG_PREFILL_DEFER_WRITE_SUBMIT: 1
       SGLANG_FINISH_RELEASE_TOKENS_PER_PASS: 2097152
-      # Whole-batch single-RPC GPUDirect RDMA load + SWA branch replay on mid-prompt branches.
+      # Whole-batch single-RPC GPUDirect RDMA load + SWA branch replay on L2 hits.
+      # Skip storing giant 5.7 MB/page SWA objects in Mooncake L2 (-57% L2 bytes & write BW,
+      # zero 5.7 MB slab fragmentation); L2 hits replay 1 page (256 tok = 0.17% compute)
+      # while 98%+ GPU L1 hits still keep exact L1 SWA.
       SGLANG_MOONCAKE_LINKER_WHOLE_BATCH_LOAD: 1
       SGLANG_MOONCAKE_LINKER_SWA_BRANCH_REPLAY: 1
+      SGLANG_MOONCAKE_LINKER_SKIP_SWA: 1
+      # Soft-pin shared radix trie roots / branch nodes so Mooncake evicts ephemeral leaves first.
+      SGLANG_MOONCAKE_SOFT_PIN_SHARED_ROOTS: 1
+      SGLANG_MOONCAKE_SOFT_PIN_MAX_DEPTH_TOKENS: 65536
       # Retain SWA only at ΔR != 0 branch checkpoints & request tails; Belady R-weighted L1 eviction.
       SGLANG_SWA_DELTA_R_CHECKPOINT: 1
       SGLANG_KV_RETENTION_R_WEIGHTED: 1
   decode:
     engine_env:
-      # Stop redundant full-prompt write-through on Decode; share ONLY newly generated output pages
-      # (+ trailing SWA) asynchronously into Mooncake Shared L2 so Prefill reuses them next turn.
+      # Stop redundant full-prompt write-through on Decode; share ONLY newly generated FULL output
+      # pages asynchronously into Mooncake Shared L2 (skipping 5.7 MB/page SWA bloat).
       SGLANG_DECODE_DELTA_ONLY_OFFLOAD: 1
       SGLANG_MOONCAKE_LINKER_WHOLE_BATCH_LOAD: 1
+      SGLANG_MOONCAKE_LINKER_SKIP_SWA: 1
       SGLANG_SWA_DELTA_R_CHECKPOINT: 1
       SGLANG_KV_RETENTION_R_WEIGHTED: 1
 router_args:

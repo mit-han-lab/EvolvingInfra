@@ -706,10 +706,13 @@ def test_v41_flash_memv2_yaml_and_stack_generation(tmp_path):
 
     repo = Path(__file__).resolve().parents[2]
     cfg = load_config(repo / "examples/gb300/v41-flash-memv2.yaml")
-    assert cfg["mooncake_l2"]["segment_gb_per_node"] == 410
-    assert cfg["mooncake_l2"]["head_segment_gb"] == 280
+    assert cfg["mooncake_l2"]["segment_gb_per_node"] == 480
+    assert cfg["mooncake_l2"]["head_segment_gb"] == 320
     assert cfg["mooncake_l2"]["allocation_strategy"] == "free_ratio_first"
-    assert cfg["mooncake_l2"]["eviction_ratio"] == pytest.approx(0.08)
+    assert cfg["mooncake_l2"]["eviction_high_watermark_ratio"] == pytest.approx(0.85)
+    assert cfg["mooncake_l2"]["eviction_ratio"] == pytest.approx(0.05)
+    assert cfg["mooncake_l2"]["default_kv_soft_pin_ttl"] == 3600000
+    assert cfg["mooncake_l2"]["allow_evict_soft_pinned_objects"] is True
     assert cfg["mooncake_l2"]["rpc_enable_tcp_no_delay"] is True
     assert "--ep-placement-scope=node" in cfg["engine_args"]
     assert "--copy-price=auto" in cfg["router_args"]
@@ -1749,10 +1752,13 @@ def test_head_segment_gb_override_in_stack_start_mooncake_l2(tmp_path):
 
     head_segs, master_argv = _capture_started(0)
     worker_segs, _ = _capture_started(1)
-    assert len(head_segs) == 4 and sum(head_segs) == pytest.approx(280.0)
-    assert len(worker_segs) == 4 and sum(worker_segs) == pytest.approx(410.0)
+    assert len(head_segs) == 4 and sum(head_segs) == pytest.approx(320.0)
+    assert len(worker_segs) == 4 and sum(worker_segs) == pytest.approx(480.0)
     assert "--allocation_strategy=free_ratio_first" in master_argv
-    assert "--eviction_ratio=0.08" in master_argv
+    assert "--eviction_high_watermark_ratio=0.85" in master_argv
+    assert "--eviction_ratio=0.05" in master_argv
+    assert "--default_kv_soft_pin_ttl=3600000" in master_argv
+    assert "--allow_evict_soft_pinned_objects=true" in master_argv
     assert "--rpc_enable_tcp_no_delay=true" in master_argv
     assert "--drop_log_memory=true" in master_argv
 
@@ -2082,6 +2088,361 @@ def test_fast_miss_head_probe_cold_short_delta_and_deep_l2_hit():
         assert wrapper.hit_markers["deep-80"].tail_hashes == expected_hashes
     finally:
         wrapper.close()
+
+
+def test_skip_external_swa_store_offload_and_branch_replay(monkeypatch):
+    """SGLANG_MOONCAKE_LINKER_SKIP_SWA=1 skips 5.7 MB/page SWA in Mooncake L2
+    for Prefill offload, Decode delta offload, and Lookup, while reconstructing
+    the 1-page SWA window via SWA branch replay on L2 hits."""
+    from decoupled_engine.srt.mem_cache.base_prefix_cache import MatchResult
+    from decoupled_engine.srt.mem_cache.hicache_storage import (
+        PoolHitPolicy,
+        PoolName,
+        PoolTransfer,
+    )
+    from decoupled_engine.srt.mem_cache.radix_cache import RadixKey
+    from decoupled_engine.srt.mem_cache.unified_cache.components import ComponentType
+    from decoupled_engine.srt.mem_cache.unified_cache.unified_cache_linker import (
+        UnifiedCacheLinkerWrapper,
+    )
+
+    monkeypatch.setenv("SGLANG_MOONCAKE_LINKER_SWA_BRANCH_REPLAY", "1")
+    monkeypatch.setenv("SGLANG_MOONCAKE_LINKER_SKIP_SWA", "1")
+
+    page = 4
+
+    class FakeFullComp:
+        component_type = ComponentType.FULL
+        sliding_window_size = 0
+
+        def build_external_linker_transfer(self, phase, indices, keys):
+            return PoolTransfer(
+                name=PoolName.KV,
+                device_indices=None,
+                keys=list(keys),
+                hit_policy=PoolHitPolicy.ALL_PAGES,
+            )
+
+    class FakeSWAComp:
+        component_type = ComponentType.SWA
+        sliding_window_size = 2  # ceil(2 / 4) = 1 replay page
+
+        def build_external_linker_transfer(self, phase, indices, keys):
+            raise AssertionError("SWA transfer must NOT be built during LOOKUP when SKIP_SWA=1")
+
+    lookup_pools_seen: list[list[PoolName]] = []
+    offload_pools_seen: list[list[PoolName]] = []
+    delta_pools_seen: list[list[PoolName]] = []
+    hit_pages_box = [6]
+
+    class FakeBackend:
+        pools = {PoolName.KV: object(), PoolName.SWA: object()}
+        layer_done_counter = object()
+        stats = {
+            "lookup_memo_hits": 0,
+            "lookup_memo_misses": 0,
+            "lookup_prelookup_hits": 0,
+            "lookup_fast_miss_probes": 0,
+            "exact_hits": 0,
+            "swa_branch_replays": 0,
+            "skipped_reoffload_tokens": 0,
+        }
+
+        def lookup_with_full_prefix(self, rid, transfers, *, trailing_tail_window=0):
+            lookup_pools_seen.append([t.name for t in transfers])
+            d = min(len(transfers[0].keys), hit_pages_box[0])
+            return list(range(1, d + 1)), d
+
+        def offload(self, transfers, session_id=None, *, soft_pin=False):
+            offload_pools_seen.append([t.name for t in transfers])
+            return True
+
+        def offload_delta_pages(
+            self, transfers, *, release_payload, tokens, session_id=None, hash_resolver=None
+        ):
+            delta_pools_seen.append([t.name for t in transfers])
+            return True
+
+        def close(self):
+            pass
+
+        def reset(self):
+            pass
+
+    node = types.SimpleNamespace(
+        id=1,
+        key=list(range(16)),
+        parent=None,
+        children={},
+        hit_count=0,
+        external_cache_stored=False,
+    )
+    root = types.SimpleNamespace(children={})
+    node.parent = root
+
+    class FakeTreeCore:
+        root_node = root
+        is_eagle = False
+        enable_external_cache_linker = False
+
+        def build_external_linker_offload_transfers(self, nid):
+            return [
+                PoolTransfer(
+                    name=PoolName.KV,
+                    device_indices=torch.arange(16, dtype=torch.int64),
+                    keys=["k0", "k1", "k2", "k3"],
+                    hit_policy=PoolHitPolicy.ALL_PAGES,
+                ),
+                PoolTransfer(
+                    name=PoolName.SWA,
+                    device_indices=torch.arange(4, dtype=torch.int64),
+                    keys=["k3"],
+                    hit_policy=PoolHitPolicy.TRAILING_PAGES,
+                ),
+            ]
+
+        def node_by_id(self, nid):
+            return node
+
+        def mark_external_linker_offload_pending(self, nid):
+            pass
+
+        def finish_external_linker_offload(self, nids, lock_id, ok):
+            pass
+
+    full_c = FakeFullComp()
+    swa_c = FakeSWAComp()
+    fake_cache = types.SimpleNamespace(
+        tree_components={ComponentType.FULL, ComponentType.SWA},
+        components={ComponentType.FULL: full_c, ComponentType.SWA: swa_c},
+        _components_tuple=(full_c, swa_c),
+        page_size=page,
+        tree_core=FakeTreeCore(),
+        decoder_swa_bounded_replay=True,
+        req_to_token_pool=types.SimpleNamespace(
+            req_to_token=torch.arange(64, dtype=torch.int32).reshape(1, 64)
+        ),
+        token_to_kv_pool_allocator=types.SimpleNamespace(
+            translate_swa_indices_for_transfer=lambda x: x
+        ),
+        inc_lock_ref=lambda nid: types.SimpleNamespace(to_dec_params=lambda: None),
+        dec_lock_ref=lambda nid, p: None,
+        get_last_hash_value=lambda n: None,
+        _all_reduce_attn_groups=lambda t, op: None,
+    )
+    backend = FakeBackend()
+    wrapper = UnifiedCacheLinkerWrapper(fake_cache, backend)
+    assert wrapper._skip_external_swa_store is True
+    try:
+        # 1) Lookup skips SWA completely and uses SWA branch replay (F - 1 = 5 pages)
+        base_match = MatchResult(
+            device_prefix_len=0,
+            last_device_node=0,
+            last_host_node=0,
+            host_hit_length=0,
+            best_match_node=0,
+        )
+        req = types.SimpleNamespace(rid="r-replay")
+        res = wrapper.match(RadixKey(list(range(1, 41))), req, base_match)
+        assert lookup_pools_seen == [[PoolName.KV]]
+        assert res.swa_branch_replay is True
+        assert res.host_hit_length == 5 * page
+        assert res.swa_branching_seqlen == 6 * page
+        assert res.swa_host_hit_length == 0
+        assert backend.stats["swa_branch_replays"] == 1
+
+        # 2) Short 1-page hit (<= 1 replay page) cleanly falls back to miss
+        hit_pages_box[0] = 1
+        req_short = types.SimpleNamespace(rid="r-short")
+        res_short = wrapper.match(RadixKey(list(range(1, 41))), req_short, base_match)
+        assert res_short.host_hit_length == 0
+
+        # 3) Prefill offload drops SWA transfer
+        wrapper.offload_nodes([1])
+        assert offload_pools_seen == [[PoolName.KV]]
+
+        # 4) Decode delta offload drops SWA transfer
+        decode_req = types.SimpleNamespace(
+            origin_input_ids=list(range(1, 9)),
+            output_ids=list(range(9, 25)),
+            kv=types.SimpleNamespace(
+                req_pool_idx=0,
+                cache_protected_len=8,
+                get_evicted_seqlen=lambda ct: 0,
+            ),
+            extra_key=None,
+            cache_salt=None,
+            session_id="s1",
+            decode_delta_prompt_tail_hash="anchor",
+        )
+        span = wrapper.offload_decode_delta(decode_req, prompt_len=8, owned_kv_len=24)
+        assert span == (8, 24)
+        assert delta_pools_seen == [[PoolName.KV]]
+    finally:
+        wrapper.close()
+
+
+def test_soft_pin_shared_roots_and_mooncake_store_replicate_config(monkeypatch):
+    """Shared radix roots (shallow depth, branched, or hit) pass soft_pin=True
+    while deep unshared leaves pass soft_pin=False; MooncakeStore sets
+    ReplicateConfig.soft_pin_action = SoftPinAction.ENABLE when supported."""
+    from decoupled_engine.srt.mem_cache.hicache_storage import (
+        PoolHitPolicy,
+        PoolName,
+        PoolTransfer,
+    )
+    from decoupled_engine.srt.mem_cache.storage.mooncake_store.mooncake_store import (
+        MooncakeStore,
+    )
+    from decoupled_engine.srt.mem_cache.unified_cache.components import ComponentType
+    from decoupled_engine.srt.mem_cache.unified_cache.unified_cache_linker import (
+        UnifiedCacheLinkerWrapper,
+    )
+
+    monkeypatch.setenv("SGLANG_MOONCAKE_SOFT_PIN_SHARED_ROOTS", "1")
+    monkeypatch.setenv("SGLANG_MOONCAKE_SOFT_PIN_MAX_DEPTH_TOKENS", "16")
+
+    root = types.SimpleNamespace(id=0, key=[], parent=None, children={}, hit_count=0)
+    # 1) Shallow root [0, 16) -> soft_pin=True (node_start=0 < 16)
+    n_shallow = types.SimpleNamespace(
+        id=1, key=[0] * 16, parent=root, children={}, hit_count=0, external_cache_stored=False
+    )
+    # 2) Deep unshared leaf [16, 32) -> soft_pin=False
+    n_deep_leaf = types.SimpleNamespace(
+        id=2, key=[0] * 16, parent=n_shallow, children={}, hit_count=0, external_cache_stored=False
+    )
+    # 3) Deep branch [16, 32) with child -> soft_pin=True
+    n_deep_branch = types.SimpleNamespace(
+        id=3,
+        key=[0] * 16,
+        parent=n_shallow,
+        children={"c": object()},
+        hit_count=0,
+        external_cache_stored=False,
+    )
+    # 4) Deep reused node [16, 32) with hit_count=2 -> soft_pin=True
+    n_deep_hit = types.SimpleNamespace(
+        id=4, key=[0] * 16, parent=n_shallow, children={}, hit_count=2, external_cache_stored=False
+    )
+    nodes = {1: n_shallow, 2: n_deep_leaf, 3: n_deep_branch, 4: n_deep_hit}
+    recorded_pins: list[tuple[int, bool]] = []
+
+    class FakeBackend:
+        pools = {PoolName.KV: object()}
+        layer_done_counter = object()
+
+        def offload(self, transfers, session_id=None, *, soft_pin=False):
+            recorded_pins.append((int(transfers[0].keys[0]), bool(soft_pin)))
+            return True
+
+        def close(self):
+            pass
+
+        def reset(self):
+            pass
+
+    class FakeTreeCore:
+        root_node = root
+        is_eagle = False
+        enable_external_cache_linker = False
+
+        def build_external_linker_offload_transfers(self, nid):
+            return [
+                PoolTransfer(
+                    name=PoolName.KV,
+                    device_indices=torch.arange(16, dtype=torch.int64),
+                    keys=[str(nid)],
+                    hit_policy=PoolHitPolicy.ALL_PAGES,
+                )
+            ]
+
+        def node_by_id(self, nid):
+            return nodes[nid]
+
+        def mark_external_linker_offload_pending(self, nid):
+            pass
+
+        def finish_external_linker_offload(self, nids, lock_id, ok):
+            pass
+
+    full_c = types.SimpleNamespace(component_type=ComponentType.FULL, sliding_window_size=0)
+    fake_cache = types.SimpleNamespace(
+        tree_components={ComponentType.FULL},
+        components={ComponentType.FULL: full_c},
+        _components_tuple=(full_c,),
+        page_size=4,
+        tree_core=FakeTreeCore(),
+        inc_lock_ref=lambda nid: types.SimpleNamespace(to_dec_params=lambda: None),
+        dec_lock_ref=lambda nid, p: None,
+        _all_reduce_attn_groups=lambda t, op: None,
+    )
+    wrapper = UnifiedCacheLinkerWrapper(fake_cache, FakeBackend())
+    try:
+        wrapper.offload_nodes([1, 2, 3, 4])
+        assert recorded_pins == [(1, True), (2, False), (3, True), (4, True)]
+    finally:
+        wrapper.close()
+
+    # Verify MooncakeStore._put_batch_zero_copy_impl sets ReplicateConfig.soft_pin_action
+    class FakeSoftPinAction:
+        PRESERVE = 0
+        ENABLE = 1
+        DISABLE = 2
+
+    class FakeReplicateConfig:
+        def __init__(self):
+            self.soft_pin_action = FakeSoftPinAction.PRESERVE
+            self.group_ids = None
+            self.session_ids = None
+
+    captured_cfgs = []
+
+    class FakeRawStore:
+        def batch_put_from_multi_buffers(self, keys, ptrs, sizes, cfg):
+            captured_cfgs.append(cfg)
+            return [0] * len(keys)
+
+    ms_obj = MooncakeStore.__new__(MooncakeStore)
+    ms_obj.store = FakeRawStore()
+    ms_obj._use_group_semantics = False
+    ms_obj._replicate_config_cls = FakeReplicateConfig
+    ms_obj._soft_pin_action_enum = FakeSoftPinAction
+
+    ms_obj._put_batch_zero_copy_impl(["k1"], [[100]], [[64]], soft_pin=True)
+    ms_obj._put_batch_zero_copy_impl(["k2"], [[200]], [[64]], soft_pin=False)
+    assert len(captured_cfgs) == 2
+    assert captured_cfgs[0].soft_pin_action == FakeSoftPinAction.ENABLE
+    assert captured_cfgs[1].soft_pin_action == FakeSoftPinAction.PRESERVE
+
+
+def test_v41_flash_memv2_yaml_eviction_hardening():
+    """v41-flash-memv2.yaml enables SKIP_SWA, SOFT_PIN_SHARED_ROOTS, 5.47 TB L2,
+    and 0.85 eviction watermark to prevent the 817904 eviction cliff."""
+    from pathlib import Path
+    import yaml
+
+    cfg_path = (
+        Path(__file__).resolve().parents[2]
+        / "examples"
+        / "gb300"
+        / "v41-flash-memv2.yaml"
+    )
+    cfg = yaml.safe_load(cfg_path.read_text())
+    mc = cfg["mooncake_l2"]
+    assert mc["segment_gb_per_node"] == 480
+    assert mc["head_segment_gb"] == 320
+    assert mc["eviction_high_watermark_ratio"] == 0.85
+    assert mc["eviction_ratio"] == 0.05
+    assert mc["default_kv_soft_pin_ttl"] == 3600000
+    assert mc["allow_evict_soft_pinned_objects"] is True
+    p_env = cfg["roles"]["prefill"]["engine_env"]
+    d_env = cfg["roles"]["decode"]["engine_env"]
+    assert p_env["SGLANG_MOONCAKE_LINKER_SKIP_SWA"] == 1
+    assert p_env["SGLANG_MOONCAKE_SOFT_PIN_SHARED_ROOTS"] == 1
+    assert p_env["SGLANG_MOONCAKE_SOFT_PIN_MAX_DEPTH_TOKENS"] == 65536
+    assert p_env["SGLANG_HICACHE_PREFETCH_MAX_TOKENS"] == 1048576
+    assert d_env["SGLANG_MOONCAKE_LINKER_SKIP_SWA"] == 1
+
 
 
 

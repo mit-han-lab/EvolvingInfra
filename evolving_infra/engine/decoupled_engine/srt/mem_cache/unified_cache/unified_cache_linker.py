@@ -296,6 +296,19 @@ class UnifiedCacheLinkerWrapper:
             and self._swa_replay_pages > 0
             and envs.SGLANG_MOONCAKE_LINKER_SWA_BRANCH_REPLAY.get()
         )
+        # Skip persisting/querying giant SWA pages in the external L2 store when
+        # SWA branch replay can reconstruct the 1-page window on L2 hits.
+        self._skip_external_swa_store = bool(
+            swa is not None
+            and not self._skip_swa
+            and self._enable_swa_branch_replay
+            and envs.SGLANG_MOONCAKE_LINKER_SKIP_SWA.get()
+        )
+        self._lookup_components = (
+            tuple(c for c in self._components if c.component_type != ComponentType.SWA)
+            if self._skip_external_swa_store
+            else self._components
+        )
         # rid -> what match found, consumed by the next init_load_back.
         self.hit_markers: dict[str, ExternalCacheHitMarker] = {}
         # Deterministic per-request miss memoization: rid -> (device_hit_len, key_len)
@@ -483,7 +496,7 @@ class UnifiedCacheLinkerWrapper:
             if not tail_hashes:
                 return result
             by_pool = {}
-            for component in self._components:
+            for component in self._lookup_components:
                 transfer = component.build_external_linker_transfer(
                     LinkerTransferPhase.LOOKUP, None, tail_hashes
                 )
@@ -507,7 +520,7 @@ class UnifiedCacheLinkerWrapper:
                 if not probe_hashes:
                     return result
                 probe_transfers = []
-                for component in self._components:
+                for component in self._lookup_components:
                     transfer = component.build_external_linker_transfer(
                         LinkerTransferPhase.LOOKUP, None, probe_hashes
                     )
@@ -540,7 +553,7 @@ class UnifiedCacheLinkerWrapper:
                     )
                     tail_hashes = probe_hashes + suffix_hashes
                     lookup_transfers = []
-                    for component in self._components:
+                    for component in self._lookup_components:
                         transfer = component.build_external_linker_transfer(
                             LinkerTransferPhase.LOOKUP, None, tail_hashes
                         )
@@ -557,7 +570,7 @@ class UnifiedCacheLinkerWrapper:
                     return result
 
                 lookup_transfers = []
-                for component in self._components:
+                for component in self._lookup_components:
                     transfer = component.build_external_linker_transfer(
                         LinkerTransferPhase.LOOKUP, None, tail_hashes
                     )
@@ -659,6 +672,14 @@ class UnifiedCacheLinkerWrapper:
         self, rid: str, lookup_transfers: list[PoolTransfer]
     ) -> tuple[list[int], int]:
         lookup_with_full = getattr(self.cache_linker, "lookup_with_full_prefix", None)
+        if self._skip_external_swa_store:
+            # SWA is intentionally not persisted in L2; treat every FULL hit as
+            # an SWA-branch-replay candidate (replays ceil(W/P) = 1 page).
+            if lookup_with_full is not None:
+                restorable, full_pages = lookup_with_full(rid, lookup_transfers)
+                return [], max(full_pages, max(restorable, default=0))
+            restorable = self.cache_linker.lookup(rid, lookup_transfers)
+            return [], max(restorable, default=0)
         if lookup_with_full is not None:
             tail_win = (
                 (self._swa_replay_pages + 2) if self._enable_swa_branch_replay else 0
@@ -732,7 +753,7 @@ class UnifiedCacheLinkerWrapper:
             if not probe_hashes:
                 return [], [], 0
             probe_transfers = []
-            for component in self._components:
+            for component in self._lookup_components:
                 transfer = component.build_external_linker_transfer(
                     LinkerTransferPhase.LOOKUP, None, probe_hashes
                 )
@@ -752,7 +773,7 @@ class UnifiedCacheLinkerWrapper:
             if not tail_hashes:
                 return [], [], 0
         lookup_transfers = []
-        for component in self._components:
+        for component in self._lookup_components:
             transfer = component.build_external_linker_transfer(
                 LinkerTransferPhase.LOOKUP, None, tail_hashes
             )
@@ -1189,6 +1210,10 @@ class UnifiedCacheLinkerWrapper:
         (single-copy write-through).
         """
         delta_r_swa = envs.SGLANG_SWA_DELTA_R_CHECKPOINT.get()
+        soft_pin_roots = envs.SGLANG_MOONCAKE_SOFT_PIN_SHARED_ROOTS.get()
+        soft_pin_max_depth = max(
+            0, int(envs.SGLANG_MOONCAKE_SOFT_PIN_MAX_DEPTH_TOKENS.get())
+        )
         tree_core = self.cache.tree_core
         page = self.cache.page_size
         cover_tokens = self._swa_checkpoint_cover_tokens() if delta_r_swa else 0
@@ -1199,8 +1224,12 @@ class UnifiedCacheLinkerWrapper:
             if transfers is None:
                 continue
             node = tree_core.node_by_id(node_id)
+            node_start = 0
+            node_end = 0
+            span_computed = False
             if external_stored_len > 0:
                 node_start, node_end = self._node_token_span(node)
+                span_computed = True
                 if node_end <= external_stored_len:
                     node.external_cache_stored = True
                     self._bump_linker_stat("skipped_reoffload_tokens", len(node.key))
@@ -1230,7 +1259,7 @@ class UnifiedCacheLinkerWrapper:
                             node.external_cache_stored = True
                             continue
 
-            skip_swa = self._skip_swa
+            skip_swa = self._skip_swa or self._skip_external_swa_store
             if not skip_swa and delta_r_swa:
                 keep_swa = (
                     needs_swa_fn(node, cover_tokens)
@@ -1243,15 +1272,39 @@ class UnifiedCacheLinkerWrapper:
                 transfers = [t for t in transfers if t.name != PoolName.SWA]
             if not transfers:
                 continue
-            self._offload_node(node_id, transfers)
+            soft_pin = False
+            if soft_pin_roots:
+                if not span_computed:
+                    node_start, node_end = self._node_token_span(node)
+                soft_pin = (
+                    node_start < soft_pin_max_depth
+                    or bool(getattr(node, "children", None))
+                    or int(getattr(node, "hit_count", 0) or 0) > 0
+                )
+            self._offload_node(node_id, transfers, soft_pin=soft_pin)
 
-    def _offload_node(self, node_id: NodeId, transfers: list[PoolTransfer]) -> None:
+    def _offload_node(
+        self,
+        node_id: NodeId,
+        transfers: list[PoolTransfer],
+        *,
+        soft_pin: bool = False,
+    ) -> None:
         cache = self.cache
         lock_params = cache.inc_lock_ref(node_id).to_dec_params()
+        session_id = getattr(cache, "insert_session_id", None)
         try:
-            queued = self.cache_linker.offload(
-                transfers, session_id=getattr(cache, "insert_session_id", None)
-            )
+            if soft_pin:
+                try:
+                    queued = self.cache_linker.offload(
+                        transfers, session_id=session_id, soft_pin=True
+                    )
+                except TypeError:
+                    queued = self.cache_linker.offload(
+                        transfers, session_id=session_id
+                    )
+            else:
+                queued = self.cache_linker.offload(transfers, session_id=session_id)
         except BaseException:
             cache.dec_lock_ref(node_id, lock_params)
             raise
@@ -1318,6 +1371,7 @@ class UnifiedCacheLinkerWrapper:
         if (
             swa_comp is not None
             and not self._skip_swa
+            and not self._skip_external_swa_store
             and self._swa_replay_pages > 0
             and delta_end > swa_evicted
         ):
