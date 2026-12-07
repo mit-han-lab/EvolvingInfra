@@ -15,10 +15,15 @@ pools and a real radix tree. The host-tier tests (the HiCache controller) and th
 kernels) need CUDA; the others run on CPU.
 """
 import dataclasses
+from pathlib import Path
+import sys
 import unittest
 from array import array
 
 import pytest
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 torch = pytest.importorskip("torch")
 pytest.importorskip("decoupled_engine")
@@ -35,7 +40,7 @@ from decoupled_engine.srt.mem_cache.memory_pool import ReqToTokenPool  # noqa: E
 from decoupled_engine.srt.mem_cache.radix_cache import RadixKey  # noqa: E402
 from decoupled_engine.srt.mem_cache.unified_cache.components import ComponentType  # noqa: E402
 from decoupled_engine.srt.mem_cache.unified_radix_cache import UnifiedRadixCache  # noqa: E402
-from decoupled_engine.test.unified_allocator_fixtures import (  # noqa: E402
+from _fixtures.unified_allocator_fixtures import (  # noqa: E402
     build_swa_pool,
     setup_allocator_context,
 )
@@ -266,8 +271,8 @@ def _host_tier_replay(kit, *, evict_before_match=True, load_branch=True, tokens=
     from unittest import mock
 
     from decoupled_engine.srt.mem_cache.unified_cache.tree_core_registry import _TREE_CORE_REGISTRY
-    from decoupled_engine.test.kits.unified_radix_cache.fixtures import build_fixture
-    from decoupled_engine.test.kits.unified_radix_cache.unified_tree_core_inspector import (
+    from _fixtures.unified_radix_cache.fixtures import build_fixture
+    from _fixtures.unified_radix_cache.unified_tree_core_inspector import (
         UnifiedTreeCoreInspector,
     )
 
@@ -309,8 +314,8 @@ def _host_tier_replay(kit, *, evict_before_match=True, load_branch=True, tokens=
 
 
 def _host_tier_kit():
-    from decoupled_engine.test.kits.unified_radix_cache.config import CacheConfig
-    from decoupled_engine.test.kits.unified_radix_cache.mixins import UnifiedRadixCacheFixtures
+    from _fixtures.unified_radix_cache.config import CacheConfig
+    from _fixtures.unified_radix_cache.mixins import UnifiedRadixCacheFixtures
 
     class Kit(UnifiedRadixCacheFixtures, unittest.TestCase):
         cfg = CacheConfig(

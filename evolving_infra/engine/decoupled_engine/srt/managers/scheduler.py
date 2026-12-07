@@ -2966,17 +2966,7 @@ class Scheduler(
         self.grammar_manager = GrammarManager(self)
 
     def maybe_init_scripted_scheduler_hook(self) -> None:
-        if envs.SGLANG_TEST_SCRIPTED_RUNTIME.get():
-            from decoupled_engine.test.scripted_runtime.scheduler_hook import (
-                ScriptedSchedulerHook,
-            )
-
-            self.scripted_scheduler_hook = ScriptedSchedulerHook(
-                scheduler=self,
-                tokenizer_recv_proxy=self.ipc_channels.recv_from_tokenizer,
-            )
-        else:
-            self.scripted_scheduler_hook = None
+        self.scripted_scheduler_hook = None
 
     def _hosts_rust_server(self) -> bool:
         """Whether this scheduler rank embeds the Rust server (rank 0 only) —

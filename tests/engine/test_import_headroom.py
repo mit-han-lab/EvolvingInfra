@@ -12,7 +12,12 @@ also arrive in bursts; with SGLANG_SYMMETRIC_IMPORT_ADMITS_PER_PASS a burst is a
 Needs the engine (``decoupled_engine``); CPU only: real paged pools and a real radix tree.
 """
 from array import array
+from pathlib import Path
+import sys
 from types import SimpleNamespace
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from decoupled_engine.srt.disaggregation.symmetric.import_queue import ImportEntry, ImportQueue
 from decoupled_engine.srt.disaggregation.symmetric.scheduler_mixin import SchedulerSymmetricMixin
@@ -22,7 +27,7 @@ from decoupled_engine.srt.mem_cache.memory_pool import ReqToTokenPool
 from decoupled_engine.srt.mem_cache.radix_cache import RadixKey
 from decoupled_engine.srt.mem_cache.unified_cache.components import ComponentType
 from decoupled_engine.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
-from decoupled_engine.test.unified_allocator_fixtures import build_swa_pool, setup_allocator_context
+from _fixtures.unified_allocator_fixtures import build_swa_pool, setup_allocator_context
 
 PAGE = 4
 PAGES = 100  # per pool (build_swa_pool)
