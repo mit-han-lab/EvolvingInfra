@@ -208,3 +208,154 @@ def test_expand_prefill_causally_slot_indices_distinct_padding():
     )
     assert res_cpu.req_slot_indices_repeated is not None
     assert res_cpu.req_slot_indices_repeated.tolist() == [0, 0, 1, 1, 1, 2, 3, 3, 3]
+
+
+def test_deepgemm_mxfp8_precompile_hook_and_executor(monkeypatch):
+    from decoupled_engine.srt.layers.deep_gemm_wrapper import (
+        compile_utils as dg_compile,
+    )
+
+    # 1. Verify gemm_nt_mxfp8_f8f8bf16 passes GEMM_NT_MXFP8_F8F8BF16 to the hook.
+    hook_calls = []
+
+    def fake_hook(m, n, k, num_groups, kernel_type):
+        hook_calls.append((m, n, k, num_groups, kernel_type))
+        return contextlib.nullcontext()
+
+    monkeypatch.setattr(dg_entrypoint.compile_utils, "deep_gemm_execution_hook", fake_hook)
+    monkeypatch.setattr(
+        dg_entrypoint,
+        "deep_gemm",
+        SimpleNamespace(fp8_fp4_gemm_nt=lambda *a, **kw: None),
+        raising=False,
+    )
+    a = (torch.empty((64, 512), dtype=torch.uint8), torch.empty((64, 4), dtype=torch.int32))
+    b = (torch.empty((256, 512), dtype=torch.uint8), torch.empty((256, 4), dtype=torch.int32))
+    out = torch.empty((64, 256), dtype=torch.bfloat16)
+    dg_entrypoint.gemm_nt_mxfp8_f8f8bf16(a, b, out)
+    assert hook_calls == [
+        (64, 256, 512, 1, dg_compile.DeepGemmKernelType.GEMM_NT_MXFP8_F8F8BF16)
+    ]
+
+    # 2. Verify _MXFP8WarmupExecutor uses 1D-1D block-32 scales and forwards compiled_dims="nk".
+    exec_calls = []
+
+    def fake_fp8_fp4_gemm_nt(lhs, rhs, out_buf, **kwargs):
+        exec_calls.append(
+            (tuple(lhs[0].shape), tuple(lhs[1].shape), lhs[1].dtype,
+             tuple(rhs[0].shape), tuple(rhs[1].shape), rhs[1].dtype,
+             tuple(out_buf.shape), dict(kwargs))
+        )
+
+    real_empty = torch.empty
+
+    def cpu_empty_token_fp8(size, block_size=128):
+        *dims, k = size
+        return (
+            real_empty(size, dtype=torch.float8_e4m3fn),
+            torch.ones((*dims, (k + block_size - 1) // block_size), dtype=torch.float32),
+        )
+
+    def cpu_empty(*args, **kwargs):
+        kwargs.pop("device", None)
+        return real_empty(*args, **kwargs)
+
+    monkeypatch.setattr(dg_compile, "_empty_token_fp8", cpu_empty_token_fp8)
+    monkeypatch.setattr(dg_compile.torch, "empty", cpu_empty)
+    monkeypatch.setattr(
+        dg_compile,
+        "deep_gemm",
+        SimpleNamespace(fp8_fp4_gemm_nt=fake_fp8_fp4_gemm_nt),
+        raising=False,
+    )
+
+    monkeypatch.setenv("SGLANG_OPT_DEEPGEMM_COMPILED_DIMS_NK", "1")
+    ex_nk = dg_compile._BaseWarmupExecutor.create(
+        dg_compile.DeepGemmKernelType.GEMM_NT_MXFP8_F8F8BF16,
+        max_m=128,
+        n=256,
+        k=512,
+        num_groups=1,
+    )
+    ex_nk.execute(96)
+    assert exec_calls[-1] == (
+        (96, 512),
+        (96, 16),
+        torch.float32,
+        (256, 512),
+        (256, 16),
+        torch.float32,
+        (96, 256),
+        {
+            "recipe_a": (1, 32),
+            "recipe_b": (1, 32),
+            "disable_ue8m0_cast": False,
+            "compiled_dims": "nk",
+        },
+    )
+
+    monkeypatch.setenv("SGLANG_OPT_DEEPGEMM_COMPILED_DIMS_NK", "0")
+    ex_plain = dg_compile._BaseWarmupExecutor.create(
+        dg_compile.DeepGemmKernelType.GEMM_NT_MXFP8_F8F8BF16,
+        max_m=128,
+        n=256,
+        k=512,
+        num_groups=1,
+    )
+    ex_plain.execute(64)
+    assert "compiled_dims" not in exec_calls[-1][-1]
+    assert exec_calls[-1][-1]["recipe_a"] == (1, 32)
+    assert exec_calls[-1][-1]["recipe_b"] == (1, 32)
+    assert exec_calls[-1][-1]["disable_ue8m0_cast"] is False
+
+    # 3. Verify get_memory_requirement accounts for 1D-1D per-row RHS scales.
+    mem_mxfp8 = dg_compile._BaseWarmupExecutor.get_memory_requirement(
+        dg_compile.DeepGemmKernelType.GEMM_NT_MXFP8_F8F8BF16,
+        max_m=16384,
+        n=5120,
+        k=15360,
+        num_groups=1,
+    )
+    mem_b32 = dg_compile._BaseWarmupExecutor.get_memory_requirement(
+        dg_compile.DeepGemmKernelType.GEMM_NT_F8F8BF16_BLOCK32,
+        max_m=16384,
+        n=5120,
+        k=15360,
+        num_groups=1,
+    )
+    assert mem_mxfp8 > mem_b32 > 0.0
+
+
+def test_dspark_prewarm_commit_kv_proj(monkeypatch):
+    from decoupled_engine.srt.speculative.dspark_components import (
+        dspark_worker_v2 as dw_mod,
+    )
+
+    called = []
+    fake_pool = object()
+
+    class FakeDraftModel:
+        def __init__(self):
+            self.stages = [SimpleNamespace(main_proj=SimpleNamespace(input_size=15360))]
+
+        def project_commit_kv(self, *, main_hidden, pool):
+            called.append((tuple(main_hidden.shape), main_hidden.dtype, pool is fake_pool))
+            return []
+
+    worker = dw_mod.DSparkWorkerV2.__new__(dw_mod.DSparkWorkerV2)
+    worker.draft_model = FakeDraftModel()
+    worker.draft_model_runner = SimpleNamespace(
+        token_to_kv_pool=fake_pool, dtype=torch.bfloat16
+    )
+    worker.device = torch.device("cpu")
+
+    monkeypatch.setattr(dw_mod.torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(dw_mod, "get_parallel", lambda: SimpleNamespace(tp_rank=0))
+
+    worker._prewarm_commit_kv_proj()
+    assert called == [((16, 15360), torch.bfloat16, True)]
+
+    # Safe no-op when draft_model lacks project_commit_kv.
+    worker.draft_model = SimpleNamespace()
+    worker._prewarm_commit_kv_proj()
+    assert len(called) == 1

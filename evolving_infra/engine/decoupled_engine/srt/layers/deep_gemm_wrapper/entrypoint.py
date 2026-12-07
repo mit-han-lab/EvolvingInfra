@@ -251,7 +251,7 @@ def gemm_nt_mxfp8_f8f8bf16(
     m, k = lhs[0].shape
     n, _ = rhs[0].shape
     num_groups = 1
-    kernel_type = compile_utils.DeepGemmKernelType.GEMM_NT_F8F8BF16
+    kernel_type = compile_utils.DeepGemmKernelType.GEMM_NT_MXFP8_F8F8BF16
 
     _sanity_check_input(lhs)
     _sanity_check_input(rhs)

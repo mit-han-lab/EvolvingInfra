@@ -117,6 +117,7 @@ class DeepGemmKernelType(IntEnum):
     GROUPED_GEMM_NT_BF16_CONTIG = auto()
     GEMM_NT_F8F8BF16 = auto()
     GEMM_NT_F8F8BF16_BLOCK32 = auto()
+    GEMM_NT_MXFP8_F8F8BF16 = auto()
     GEMM_NT_BF16BF16F32 = auto()
 
 
@@ -274,6 +275,7 @@ class _BaseWarmupExecutor:
             DeepGemmKernelType.GEMM_NT_F8F8BF16_BLOCK32: partial(
                 _NormalWarmupExecutor, block_size=32
             ),
+            DeepGemmKernelType.GEMM_NT_MXFP8_F8F8BF16: _MXFP8WarmupExecutor,
             DeepGemmKernelType.GROUPED_GEMM_NT_F8F8BF16_CONTIG: _GroupedContWarmupExecutor,
             DeepGemmKernelType.GROUPED_GEMM_NT_F8F8BF16_MASKED: _GroupedMaskedWarmupExecutor,
             DeepGemmKernelType.GEMM_NT_BF16BF16F32: _BF16F32WarmupExecutor,
@@ -290,14 +292,23 @@ class _BaseWarmupExecutor:
         is_dense_fp8 = kernel_type in (
             DeepGemmKernelType.GEMM_NT_F8F8BF16,
             DeepGemmKernelType.GEMM_NT_F8F8BF16_BLOCK32,
+            DeepGemmKernelType.GEMM_NT_MXFP8_F8F8BF16,
         )
         block_size = (
             32
-            if kernel_type == DeepGemmKernelType.GEMM_NT_F8F8BF16_BLOCK32
+            if kernel_type
+            in (
+                DeepGemmKernelType.GEMM_NT_F8F8BF16_BLOCK32,
+                DeepGemmKernelType.GEMM_NT_MXFP8_F8F8BF16,
+            )
             else _BLOCK_SIZE
         )
         lhs_scales = max_m * ceil_div(k, block_size) * 4
-        rhs_scales = ceil_div(n, block_size) * ceil_div(k, block_size) * 4
+        rhs_scales = (
+            n * ceil_div(k, block_size) * 4
+            if kernel_type == DeepGemmKernelType.GEMM_NT_MXFP8_F8F8BF16
+            else ceil_div(n, block_size) * ceil_div(k, block_size) * 4
+        )
         scale_workspace = _get_fp8_scale_workspace(
             max_m,
             n,
@@ -426,6 +437,32 @@ class _NormalWarmupExecutor(_BaseWarmupExecutor):
             (self.rhs_q, self.rhs_s),
             self.out[:m],
             recipe=self.recipe,
+        )
+
+
+class _MXFP8WarmupExecutor(_BaseWarmupExecutor):
+    """Warmup executor for 1D-1D MXFP8 dense GEMMs (``fp8_fp4_gemm_nt`` with
+    ``recipe_a=(1, 32), recipe_b=(1, 32)`` and optional ``compiled_dims="nk"``)."""
+
+    def __init__(self, max_m: int, n: int, k: int, num_groups: int):
+        self.lhs_q, self.lhs_s = _empty_token_fp8((max_m, k), block_size=32)
+        self.rhs_q, self.rhs_s = _empty_token_fp8((n, k), block_size=32)
+        self.out = torch.empty((max_m, n), device="cuda", dtype=torch.bfloat16)
+        self.extra_kwargs = (
+            {"compiled_dims": "nk"}
+            if envs.SGLANG_OPT_DEEPGEMM_COMPILED_DIMS_NK.get()
+            else {}
+        )
+
+    def execute(self, m):
+        deep_gemm.fp8_fp4_gemm_nt(
+            (self.lhs_q[:m], self.lhs_s[:m]),
+            (self.rhs_q, self.rhs_s),
+            self.out[:m],
+            recipe_a=(1, 32),
+            recipe_b=(1, 32),
+            disable_ue8m0_cast=False,
+            **self.extra_kwargs,
         )
 
 

@@ -674,8 +674,43 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
             if commit is not None:
                 commit.disarm()
+            if is_cuda():
+                self._prewarm_commit_kv_proj()
         if self._verify_planner.dynamic_ragged_enabled and is_cuda():
             self._prewarm_rp_topt_triton_kernels()
+
+    def _prewarm_commit_kv_proj(self) -> None:
+        """Warm ``draft_model.project_commit_kv`` (``main_proj`` + ``CommitKvProj``)
+        at startup before serving begins. ``project_commit_kv`` runs eagerly on a
+        side stream outside both Target and Draft CUDA graph capture, so without
+        this warmup ``main_proj`` (e.g. N=5120, K=15360) would skip DeepGEMM's
+        startup M-sweep pre-compilation and stall live decode with nvcc compiles
+        as batch size ramps."""
+        draft_model = getattr(self, "draft_model", None)
+        if draft_model is None or not hasattr(draft_model, "project_commit_kv"):
+            return
+        stages = getattr(draft_model, "stages", None)
+        if not stages or not hasattr(stages[0], "main_proj"):
+            return
+        main_proj = stages[0].main_proj
+        in_features = getattr(main_proj, "input_size", None)
+        if not in_features and hasattr(main_proj, "weight"):
+            in_features = int(main_proj.weight.shape[1])
+        if not in_features:
+            return
+        pool = getattr(self.draft_model_runner, "token_to_kv_pool", None)
+        if pool is None:
+            return
+        dtype = getattr(self.draft_model_runner, "dtype", torch.bfloat16)
+        dummy = torch.zeros((16, int(in_features)), dtype=dtype, device=self.device)
+        with torch.inference_mode():
+            draft_model.project_commit_kv(main_hidden=dummy, pool=pool)
+        torch.cuda.synchronize()
+        if get_parallel().tp_rank == 0:
+            logger.info(
+                "Pre-warmed DSpark project_commit_kv (main_proj K=%d, rows=16).",
+                int(in_features),
+            )
 
     def _prewarm_rp_topt_triton_kernels(self) -> None:
         """Pre-compile rp_topt's ragged-verify Triton kernels at startup so the
