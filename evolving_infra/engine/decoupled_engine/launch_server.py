@@ -30,17 +30,7 @@ def run_server(server_args):
     cfg = resolving_view(server_args)
 
     if cfg.encoder_only:
-        # For encoder disaggregation
-        if cfg.smg_grpc_mode or cfg.grpc_mode:
-            from decoupled_engine.srt.disaggregation.encoder.grpc_server import (
-                serve_grpc_encoder,
-            )
-
-            asyncio.run(serve_grpc_encoder(server_args))
-        else:
-            from decoupled_engine.srt.disaggregation.encoder.http_server import launch_server
-
-            launch_server(server_args)
+        raise NotImplementedError("Encoder-only disaggregation is not included in this lean build.")
     elif cfg.smg_grpc_mode:
         # Legacy SMG gRPC server (--smg-grpc-mode, or the deprecated --grpc-mode
         # which __post_init__ folds into smg_grpc_mode). The native Rust gRPC

@@ -779,61 +779,6 @@ def get_kv_class(
             KVClassType.RECEIVER: MooncakeKVReceiver,
             KVClassType.BOOTSTRAP_SERVER: MooncakeKVBootstrapServer,
         }
-    elif transfer_backend == TransferBackend.MORI:
-        from decoupled_engine.srt.disaggregation.mori import (
-            MoriKVBootstrapServer,
-            MoriKVManager,
-            MoriKVReceiver,
-            MoriKVSender,
-        )
-
-        class_mapping = {
-            KVClassType.MANAGER: MoriKVManager,
-            KVClassType.SENDER: MoriKVSender,
-            KVClassType.RECEIVER: MoriKVReceiver,
-            KVClassType.BOOTSTRAP_SERVER: MoriKVBootstrapServer,
-        }
-    elif transfer_backend == TransferBackend.ASCEND:
-        from decoupled_engine.srt.disaggregation.ascend import (
-            AscendKVBootstrapServer,
-            AscendKVManager,
-            AscendKVReceiver,
-            AscendKVSender,
-        )
-
-        class_mapping = {
-            KVClassType.MANAGER: AscendKVManager,
-            KVClassType.SENDER: AscendKVSender,
-            KVClassType.RECEIVER: AscendKVReceiver,
-            KVClassType.BOOTSTRAP_SERVER: AscendKVBootstrapServer,
-        }
-    elif transfer_backend == TransferBackend.NIXL:
-        from decoupled_engine.srt.disaggregation.nixl import (
-            NixlKVBootstrapServer,
-            NixlKVManager,
-            NixlKVReceiver,
-            NixlKVSender,
-        )
-
-        class_mapping = {
-            KVClassType.MANAGER: NixlKVManager,
-            KVClassType.SENDER: NixlKVSender,
-            KVClassType.RECEIVER: NixlKVReceiver,
-            KVClassType.BOOTSTRAP_SERVER: NixlKVBootstrapServer,
-        }
-    elif transfer_backend == TransferBackend.FAKE:
-        from decoupled_engine.srt.disaggregation.fake import (
-            FakeKVManager,
-            FakeKVReceiver,
-            FakeKVSender,
-        )
-
-        # No bootstrap server: the fake backend never registers one.
-        class_mapping = {
-            KVClassType.MANAGER: FakeKVManager,
-            KVClassType.SENDER: FakeKVSender,
-            KVClassType.RECEIVER: FakeKVReceiver,
-        }
     else:
         raise ValueError(f"Unsupported transfer backend: {transfer_backend}")
 

@@ -218,34 +218,8 @@ def get_allocator_from_storage(allocator_type, host_dedup=None):
                 "Fallback to use default allocator."
             )
             return HostTensorAllocator()
-    elif allocator_type == "mori":
-        try:
-            from decoupled_engine.srt.mem_cache.storage.umbp.umbp_host_allocator import (
-                UMBPHostTensorAllocator,
-            )
-
-            return UMBPHostTensorAllocator()
-        except (ImportError, RuntimeError) as exc:
-            logger.warning(
-                "UMBPHostTensorAllocator unavailable (%s). "
-                "Falling back to torch.empty-based allocator.",
-                exc,
-            )
-            return HostTensorAllocator()
     elif allocator_type == "shm":
         return ShmHostTensorAllocator()
-    elif allocator_type == "tensorcast":
-        try:
-            from decoupled_engine.srt.mem_cache.storage.tensorcast_store.host_allocator import (
-                get_tensorcast_host_allocator_from_runtime,
-            )
-
-            return get_tensorcast_host_allocator_from_runtime()
-        except ImportError:
-            logger.warning(
-                "TensorCast's tensor allocator requires tensorcast >= 0.1.1. Please install TensorCast by 'pip install tensorcast' or build from source by following https://tensorcast.ai/development/build-from-source/. Fallback to use default allocator"
-            )
-            return HostTensorAllocator()
     else:
         return HostTensorAllocator()
 

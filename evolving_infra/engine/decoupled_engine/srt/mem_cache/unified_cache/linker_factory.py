@@ -104,12 +104,6 @@ def create_unified_cache_linker(
         )
 
         linker_cls = MooncakeDirectLinker
-    elif backend == "mori":
-        from decoupled_engine.srt.mem_cache.storage.umbp.umbp_direct_linker import (
-            UMBPDirectLinker,
-        )
-
-        linker_cls = UMBPDirectLinker
     else:
         raise ValueError(f"Unknown unified cache external linker backend: {backend!r}")
     return linker_cls(
