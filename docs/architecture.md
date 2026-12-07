@@ -27,12 +27,13 @@ engine restarts.
 
 | Component | Directory | Language | Role |
 |---|---|---|---|
-| DecoupledEngine | [`evolving_infra/engine/`](../evolving_infra/engine/README.md) | Python (CUDA kernels) | SGLang-derived engine. `--disaggregation-mode symmetric` makes every worker able to run either leg. Moves KV from P to D with one-sided Mooncake RDMA reads while P is still computing, keeps a host-memory KV tier, and can pull KV from a peer's host pool. |
-| Router | [`evolving_infra/router/core/`](../evolving_infra/router/core/README.md) | Rust (`sgl-router`) | Serves one model. Under `--policy symmetric_pd` it picks a P and a D for every request, keeps per-worker work reservations, accepts role changes, and keeps the session registry used for KV retention. |
+| Router | [`evolving_infra/router/core/`](../evolving_infra/router/core/README.md) | Rust (`sgl-router`) | Serves one model. Under `--policy symmetric_pd` it picks a P and a D for every request with prefill-time `cost(q, c)` and `TieredSptf`, keeps per-worker work reservations, accepts role changes, and keeps the session registry used for KV retention. |
 | Frontend (T) | [`evolving_infra/router/frontend/`](../evolving_infra/router/frontend/README.md) | Python | Tokenizes and hashes the input, stores the token IDs, uploads the input to the chosen P and D, streams D's output to the caller, and reports progress to the router. One per replay or client process. |
 | Indexer | [`evolving_infra/router/indexer/`](../evolving_infra/router/indexer/README.md) | Python, runs Dynamo | Supervises the pinned `python -m dynamo.indexer` (`ai-dynamo==1.4.0`), one KV event bridge per worker, and a hash-query adapter. It answers which worker holds which prefix blocks. |
 | Client SDK | [`evolving_infra/router/client/`](../evolving_infra/router/client/__init__.py) | Python | `Agent`, `Scheduler` and `Backend` for the prepared path. Gives each request an agent / sub-agent / request identity. |
 | Planner | [`evolving_infra/planner/`](../evolving_infra/planner/README.md) | Python | Fits per-worker step-time models from engine traces, then switches the P/D split through the router's role API when the predicted gain is significant. |
+| Memory Engine | [`evolving_infra/memory/`](../evolving_infra/memory/README.md) | Python / C++ (Mooncake RDMA) | Decoupled Shared KV Memory tier: cluster-wide Mooncake GPUDirect IB RDMA Shared L2 (`MooncakeDirectLinker` + standalone C++ `segment.py`), `UnifiedRadixCache`, SWA skip/branch replay, `D→P` delta sharing, agent-aware branch retention, and host-memory dedup pools. Bridged canonically to `decoupled_engine.srt.mem_cache`. |
+| DecoupledEngine | [`evolving_infra/engine/`](../evolving_infra/engine/README.md) | Python (CUDA kernels) | Lean CUDA symmetric P/D engine scoped strictly to `DeepSeek-V4.1`, `DeepSeek-V4`, `GLM-5.2`, and `GLM-5.3`. `--disaggregation-mode symmetric` lets every worker run either leg and move KV from P to D over one-sided Mooncake RDMA. |
 | Replay | [`benchmarks/`](../benchmarks/README.md) | Python | Trie strict-replay client, the adapter that runs it through the prepared path, and the run validity checks. |
 
 ## Request path (prepared path)
@@ -98,14 +99,16 @@ unreferenced host KV first. It is off in the tested configurations. See
 
 ```text
 evolving-infra/
-├── evolving_infra/            # the system; also the Python import root (evolving_infra.planner, ...)
-│   ├── engine/                # DecoupledEngine (SGLang-derived), its own package decoupled_engine; srt/ holds the runtime
+├── evolving_infra/            # the system; also the Python import root (evolving_infra.memory, evolving_infra.planner, ...)
 │   ├── router/
 │   │   ├── core/              # Rust router, binary sgl-router (sgl-kv-indexer/ is its KV index client crate)
 │   │   ├── frontend/          # tokenizer frontend (T): /prepare, /forward_pd
 │   │   ├── indexer/           # KV directory: supervises Dynamo's indexer, event bridges, query adapter
+│   │   ├── gateway/           # agent gateway
 │   │   └── client/            # Python client SDK: Agent, Scheduler, Backend
 │   ├── planner/               # online P/D controller, step-time fit, trace servers
+│   ├── memory/                # decoupled Shared KV Memory tier (Mooncake RDMA L2, segment daemon, unified radix cache, retention, host pools)
+│   ├── engine/                # lean symmetric P/D engine (decoupled_engine) strictly for DSv4.1 / DSv4 / GLM-5.2 / GLM-5.3
 │   └── launch/                # evolving-infra serve
 ├── benchmarks/                # trie/ (strict-replay client), replay/ (adapter, run checks), reference results
 ├── examples/                  # a config per hardware and model; slurm/ and modal/ run one

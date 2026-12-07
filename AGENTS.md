@@ -27,10 +27,11 @@ moves through it.
 
 | Path | Contents | Read first |
 |---|---|---|
-| `evolving_infra/engine/` | Serving engine, derived from SGLang (`decoupled_engine`) | [`evolving_infra/engine/README.md`](evolving_infra/engine/README.md) |
-| `evolving_infra/router/core/` | Rust router (`sgl-router`): placement, late decode choice, role API | [`evolving_infra/router/core/README.md`](evolving_infra/router/core/README.md) |
+| `evolving_infra/router/core/` | Rust router (`sgl-router`): prefill-time placement, late decode choice, role API | [`evolving_infra/router/core/README.md`](evolving_infra/router/core/README.md) |
 | `evolving_infra/router/frontend/`, `evolving_infra/router/indexer/`, `evolving_infra/router/client/` | Tokenizer service, KV directory, Python client | [`evolving_infra/router/frontend/README.md`](evolving_infra/router/frontend/README.md), [`evolving_infra/router/indexer/README.md`](evolving_infra/router/indexer/README.md) |
 | `evolving_infra/planner/` | Online P/D planner | [`evolving_infra/planner/README.md`](evolving_infra/planner/README.md) |
+| `evolving_infra/memory/` | Decoupled Shared KV Memory tier (Mooncake RDMA L2, unified radix cache, SWA replay, agent branch retention, host pools) | [`evolving_infra/memory/README.md`](evolving_infra/memory/README.md) |
+| `evolving_infra/engine/` | Lean symmetric P/D engine (`decoupled_engine`) scoped to `DeepSeek-V4.1`, `DeepSeek-V4`, `GLM-5.2`, `GLM-5.3` | [`evolving_infra/engine/README.md`](evolving_infra/engine/README.md) |
 | `evolving_infra/launch/` | `evolving-infra serve`: starts every component on one or more hosts | [`examples/gb300/README.md`](examples/gb300/README.md) |
 | `examples/` | A config per hardware and model (`gb300/`, `h200/`) and running one under Slurm (`slurm/`); the Modal H200 benchmark (`modal/`), whose settings are constants in `modal/stack.py` | [`examples/README.md`](examples/README.md) |
 | `benchmarks/` | Trie replay client, replay adapters, run checks, scoring | [`benchmarks/README.md`](benchmarks/README.md) |
@@ -110,6 +111,7 @@ repository root down to the directory it starts in, and Claude Code loads a guid
 `CLAUDE.md` beside it) once it works on a file in that directory. If the guide conflicts with the
 requested change, stop and say so.
 
+- [`evolving_infra/memory/AGENTS.md`](evolving_infra/memory/AGENTS.md): Shared L2 Mooncake RDMA, SWA checkpoint/skip, soft-pinning, canonical alias bridge.
 - [`evolving_infra/engine/AGENTS.md`](evolving_infra/engine/AGENTS.md): resolved settings, where defaults live, ports, TP ranks.
 - [`evolving_infra/router/core/AGENTS.md`](evolving_infra/router/core/AGENTS.md): the preset, the test helper, which routes
   late decode choice and role control accept.

@@ -26,6 +26,7 @@ RUN apt-get update \
 # The base image's working directory is /sgl-workspace/sglang, which this step deletes; build from
 # /opt/evolving-infra so pip never runs in a removed directory.
 COPY evolving_infra/engine /opt/evolving-infra/evolving_infra/engine
+COPY evolving_infra/memory /opt/evolving-infra/evolving_infra/memory
 WORKDIR /opt/evolving-infra
 RUN pip uninstall -y sglang sgl-router sglang-router 2>/dev/null || true \
  && rm -rf /sgl-workspace/sglang \
@@ -88,6 +89,7 @@ COPY evolving_infra/router/indexer /opt/evolving-infra/evolving_infra/router/ind
 COPY evolving_infra/router/client /opt/evolving-infra/evolving_infra/router/client
 COPY evolving_infra/router/gateway /opt/evolving-infra/evolving_infra/router/gateway
 COPY evolving_infra/planner /opt/evolving-infra/evolving_infra/planner
+COPY evolving_infra/memory /opt/evolving-infra/evolving_infra/memory
 COPY evolving_infra/launch /opt/evolving-infra/evolving_infra/launch
 COPY examples /opt/evolving-infra/examples
 RUN python3 -m venv /opt/indexer-venv \

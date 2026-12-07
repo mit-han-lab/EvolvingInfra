@@ -1,8 +1,11 @@
 # DecoupledEngine
 
-The serving engine of evolving-infra: SGLang's runtime (`srt`) with symmetric
-prefill/decode workers, late decode binding, pull-based and peer KV transfer, a
-unified host KV cache with session retention, and DeepSeek-V4 attention changes.
+The lean symmetric prefill/decode execution engine of evolving-infra, focused strictly on
+**DeepSeek-V4.1**, **DeepSeek-V4**, **GLM-5.2**, and **GLM-5.3** on NVIDIA Hopper/Blackwell
+(H200/GB300) GPUs. All KV cache storage, Mooncake Shared L2 GPUDirect RDMA, unified radix
+cache, SWA checkpointing/replay, and agent-aware branch retention live in the decoupled
+[`evolving_infra/memory/`](../memory/README.md) package (canonically bridged to
+`decoupled_engine.srt.mem_cache` via `__path__`).
 
 ## Install and run
 
