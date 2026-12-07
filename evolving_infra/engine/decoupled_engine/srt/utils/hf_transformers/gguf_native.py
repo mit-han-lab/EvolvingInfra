@@ -34,11 +34,7 @@ from typing import Any, Callable, Dict, Optional
 
 from transformers import PretrainedConfig
 
-from decoupled_engine.srt.configs.muse_glimmer import MuseGlimmerConfig
-
-GGUF_NATIVE_CONFIG_BUILDERS: Dict[str, Callable[[str], PretrainedConfig]] = {
-    "muse-glimmer": MuseGlimmerConfig.from_gguf,
-}
+GGUF_NATIVE_CONFIG_BUILDERS: Dict[str, Callable[[str], PretrainedConfig]] = {}
 
 
 def read_gguf_architecture(gguf_path: str) -> Optional[str]:

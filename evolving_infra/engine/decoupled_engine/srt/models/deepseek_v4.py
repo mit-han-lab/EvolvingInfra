@@ -154,7 +154,7 @@ from decoupled_engine.srt.model_loader.weight_utils import (
 )
 from decoupled_engine.srt.models import deepseek_v4_boundary as hc_boundary
 from decoupled_engine.srt.models import deepseek_v4_mhc as mhc
-from decoupled_engine.srt.models.dbrx import ReplicatedLinear
+from decoupled_engine.srt.layers.linear import ReplicatedLinear
 from decoupled_engine.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (
     is_cross_layer_mhc_fusion_enabled,
 )

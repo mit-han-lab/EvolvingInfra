@@ -9,7 +9,6 @@ import torch
 from decoupled_engine.srt.layers.rotary_embedding import MRotaryEmbedding
 from decoupled_engine.srt.managers.schedule_batch import Modality, MultimodalProcessorOutput
 from decoupled_engine.srt.models.glm4v import Glm4vForConditionalGeneration
-from decoupled_engine.srt.models.glm4v_moe import Glm4vMoeForConditionalGeneration
 from decoupled_engine.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor as SGLangBaseProcessor,
 )
@@ -510,7 +509,6 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
         m
         for m in [
             Glm4vForConditionalGeneration,
-            Glm4vMoeForConditionalGeneration,
             Glm5NextForConditionalGeneration,
             GlmOcrForConditionalGeneration,
         ]

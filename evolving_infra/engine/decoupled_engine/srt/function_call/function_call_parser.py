@@ -11,51 +11,19 @@ from decoupled_engine.srt.entrypoints.openai.protocol import (
     ToolChoice,
 )
 from decoupled_engine.srt.environ import ToolStrictLevel, envs
-from decoupled_engine.srt.function_call.apertus2509_detector import Apertus2509Detector
 from decoupled_engine.srt.function_call.base_format_detector import BaseFormatDetector
-from decoupled_engine.srt.function_call.beam_detector import BeamDetector
-from decoupled_engine.srt.function_call.cohere_command4_detector import CohereCommand4Detector
 from decoupled_engine.srt.function_call.core_types import ToolCallItem
 from decoupled_engine.srt.function_call.deepseekv3_detector import DeepSeekV3Detector
 from decoupled_engine.srt.function_call.deepseekv4_detector import DeepSeekV4Detector
 from decoupled_engine.srt.function_call.deepseekv31_detector import DeepSeekV31Detector
 from decoupled_engine.srt.function_call.deepseekv32_detector import DeepSeekV32Detector
 from decoupled_engine.srt.function_call.deepseekv41_detector import DeepSeekV41Detector
-from decoupled_engine.srt.function_call.dots_detector import DotsToolDetector
-from decoupled_engine.srt.function_call.gemma4_detector import Gemma4Detector
-from decoupled_engine.srt.function_call.gigachat3_detector import GigaChat3Detector
-from decoupled_engine.srt.function_call.gigachat35_detector import GigaChat35Detector
 from decoupled_engine.srt.function_call.glm4_moe_detector import (
     Glm4MoeDetector,
     GlmSpecialTokenConfig,
     generate_glm_grammar,
 )
 from decoupled_engine.srt.function_call.glm47_moe_detector import Glm47MoeDetector
-from decoupled_engine.srt.function_call.gpt_oss_detector import GptOssDetector
-from decoupled_engine.srt.function_call.hermes_detector import HermesDetector
-from decoupled_engine.srt.function_call.hunyuan_detector import HunyuanDetector
-from decoupled_engine.srt.function_call.inkling_detector import InklingDetector
-from decoupled_engine.srt.function_call.internlm_detector import InternlmDetector
-from decoupled_engine.srt.function_call.iquest_q1_detector import IQuestQ1Detector
-from decoupled_engine.srt.function_call.k2_v3_detector import K2V3Detector
-from decoupled_engine.srt.function_call.kimik2_detector import KimiK2Detector
-from decoupled_engine.srt.function_call.kimik3_detector import KimiK3Detector
-from decoupled_engine.srt.function_call.lfm2_detector import Lfm2Detector
-from decoupled_engine.srt.function_call.ling3_detector import Ling3Detector
-from decoupled_engine.srt.function_call.llama32_detector import Llama32Detector
-from decoupled_engine.srt.function_call.mimo_detector import MiMoDetector
-from decoupled_engine.srt.function_call.minicpm5_detector import MiniCPM5Detector
-from decoupled_engine.srt.function_call.minimax_m2 import MinimaxM2Detector
-from decoupled_engine.srt.function_call.minimax_m3 import MinimaxM3Detector
-from decoupled_engine.srt.function_call.mistral_detector import MistralDetector
-from decoupled_engine.srt.function_call.muse_glimmer_detector import MuseGlimmerDetector
-from decoupled_engine.srt.function_call.poolside_v1_detector import PoolsideV1Detector
-from decoupled_engine.srt.function_call.pythonic_detector import PythonicDetector
-from decoupled_engine.srt.function_call.qwen3_coder_detector import Qwen3CoderDetector
-from decoupled_engine.srt.function_call.qwen25_detector import Qwen25Detector
-from decoupled_engine.srt.function_call.spark25_detector import Spark25Detector
-from decoupled_engine.srt.function_call.step3_detector import Step3Detector
-from decoupled_engine.srt.function_call.trinity_detector import TrinityDetector
 from decoupled_engine.srt.function_call.utils import (
     _get_tool_schema_defs,
     get_json_schema_constraint,
@@ -75,49 +43,14 @@ class FunctionCallParser:
     """
 
     ToolCallParserEnum: Dict[str, Type[BaseFormatDetector]] = {
-        "apertus2509": Apertus2509Detector,
-        "beam": BeamDetector,
-        "cohere_command4": CohereCommand4Detector,
         "deepseekv3": DeepSeekV3Detector,
         "deepseekv31": DeepSeekV31Detector,
         "deepseekv32": DeepSeekV32Detector,
         "deepseekv4": DeepSeekV4Detector,
         "deepseekv41": DeepSeekV41Detector,
-        "dots": DotsToolDetector,
         "glm": Glm4MoeDetector,
         "glm45": Glm4MoeDetector,
         "glm47": Glm47MoeDetector,
-        "gpt-oss": GptOssDetector,
-        "k2_horizon": K2V3Detector,
-        "kimi_k2": KimiK2Detector,
-        "kimi_k3": KimiK3Detector,
-        "lfm2": Lfm2Detector,
-        "ling3": Ling3Detector,
-        "llama3": Llama32Detector,
-        "mimo": MiMoDetector,
-        "minicpm5": MiniCPM5Detector,
-        "mistral": MistralDetector,
-        "muse": MuseGlimmerDetector,
-        "poolside_v1": PoolsideV1Detector,
-        "pythonic": PythonicDetector,
-        "qwen": Qwen25Detector,
-        "qwen25": Qwen25Detector,
-        "qwen3_coder": Qwen3CoderDetector,
-        "spark25": Spark25Detector,
-        "step3": Step3Detector,
-        "step3p5": Qwen3CoderDetector,
-        "minimax-m2": MinimaxM2Detector,
-        "minimax-m3": MinimaxM3Detector,
-        "nanbeige": Qwen3CoderDetector,
-        "trinity": TrinityDetector,
-        "interns1": InternlmDetector,
-        "hermes": HermesDetector,
-        "hunyuan": HunyuanDetector,
-        "gigachat3": GigaChat3Detector,
-        "gigachat35": GigaChat35Detector,
-        "gemma4": Gemma4Detector,
-        "inkling": InklingDetector,
-        "iquest_q1": IQuestQ1Detector,
         "response_template": ResponseTemplateToolDetector,
     }
 

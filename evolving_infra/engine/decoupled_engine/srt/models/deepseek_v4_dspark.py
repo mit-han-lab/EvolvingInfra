@@ -52,7 +52,7 @@ from decoupled_engine.srt.model_executor.runner import get_is_capture_mode
 from decoupled_engine.srt.model_loader.weight_utils import default_weight_loader
 from decoupled_engine.srt.models import deepseek_v4_boundary as hc_boundary
 from decoupled_engine.srt.models import deepseek_v4_mhc as mhc
-from decoupled_engine.srt.models.dbrx import ReplicatedLinear
+from decoupled_engine.srt.layers.linear import ReplicatedLinear
 from decoupled_engine.srt.models.deepseek_v4 import (
     DEEPSEEK_V4_STACKED_PARAMS_MAPPING,
     DeepseekV4CudaDecoderLayer,

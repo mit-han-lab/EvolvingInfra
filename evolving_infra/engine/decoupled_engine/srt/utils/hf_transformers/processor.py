@@ -212,35 +212,8 @@ def _build_processor_manually(
 
 
 def _get_minimax_m31_processor(model_path, config, revision):
-    from transformers import MiniMaxM3VLProcessor
-
-    from decoupled_engine.srt.multimodal.processors.minimax_m31_media import (
-        MiniMaxM31ImageProcessor,
-        MiniMaxM31VideoProcessor,
-    )
-
-    filename = cached_file(model_path, "preprocessor_config.json", revision=revision)
-    with open(filename) as f:
-        raw = json.load(f)
-    compression = raw.get("img_token_compression_config", {})
-    common = {
-        "patch_size": raw.get("patch_size", 14),
-        "merge_size": compression.get("spatial_merge_size", 2),
-        "temporal_patch_size": compression.get("temporal_patch_size", 2),
-        "image_mean": raw.get("image_mean", [0.48145466, 0.4578275, 0.40821073]),
-        "image_std": raw.get("image_std", [0.26862954, 0.26130258, 0.27577711]),
-    }
-    size = raw.get("size", [672, 672])
-    max_size = (
-        size if isinstance(size, (list, tuple)) else (size["height"], size["width"])
-    )
-    tokenizer = get_tokenizer(model_path, trust_remote_code=False, revision=revision)
-    return MiniMaxM3VLProcessor(
-        image_processor=MiniMaxM31ImageProcessor(max_size=max_size, **common),
-        video_processor=MiniMaxM31VideoProcessor(max_size=max_size, **common),
-        tokenizer=tokenizer,
-        chat_template=getattr(tokenizer, "chat_template", None),
-    )
+    del model_path, config, revision
+    raise ValueError("MiniMaxM3VLProcessor is not included in this build.")
 
 
 def get_processor(
