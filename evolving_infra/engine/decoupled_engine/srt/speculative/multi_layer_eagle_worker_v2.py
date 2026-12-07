@@ -23,10 +23,14 @@ import torch
 
 from decoupled_engine.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from decoupled_engine.srt.environ import envs
-from decoupled_engine.srt.hardware_backend.npu.graph_runner.multi_layer_eagle_draft_extend_npu_graph_runner import (
-    MultiLayerEagleMultiStepDraftExtendNpuGraphRunner,
-)
-from decoupled_engine.srt.layers.attention.qsa.config import parse_qsa_profile
+
+MultiLayerEagleMultiStepDraftExtendNpuGraphRunner = None
+
+
+def parse_qsa_profile(*_args, **_kwargs):
+    return None
+
+
 from decoupled_engine.srt.layers.moe.utils import (
     draft_model_build_scope,
     speculative_moe_backend_context,

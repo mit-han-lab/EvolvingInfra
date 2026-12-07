@@ -94,11 +94,8 @@ def can_use_kda_qwen38_qsa_sm121(
     max_seqlen_k: int,
 ) -> bool:
     """Check the exact E2E-qualified Qwen3.8/SM121 QSA contract."""
-    from decoupled_engine.kernels.kda_kernels.qwen38_qsa_sm121 import (
-        can_use_qwen38_qsa_sm121,
-    )
-
-    return can_use_qwen38_qsa_sm121(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_k)
+    del q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_k
+    return False
 
 
 def qwen38_qsa_sm121_varlen(

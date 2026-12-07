@@ -12,7 +12,8 @@ from decoupled_engine.srt.arg_groups.overrides import (
     record_foreign_defaults,
     resolving_view,
 )
-from decoupled_engine.srt.hardware_backend.mlx.runtime import use_mlx
+def use_mlx() -> bool:
+    return False
 from decoupled_engine.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from decoupled_engine.srt.runtime_context import get_platform
 from decoupled_engine.srt.utils.common import is_host_cpu_arm64

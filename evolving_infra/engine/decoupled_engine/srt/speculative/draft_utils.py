@@ -1,6 +1,6 @@
 from typing import Optional
 
-from decoupled_engine.srt.layers.attention.qsa.config import QSAProfile
+QSAProfile = object
 from decoupled_engine.srt.runtime_context import attention_backends, get_spec
 from decoupled_engine.srt.utils.common import (
     cpu_has_amx_support,

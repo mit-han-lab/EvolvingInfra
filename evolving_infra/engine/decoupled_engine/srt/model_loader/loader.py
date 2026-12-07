@@ -42,9 +42,6 @@ import numpy as np
 import torch
 
 from decoupled_engine.srt.constants import GIB_BYTES
-from decoupled_engine.srt.kernel_plugins.amd.binding import (
-    monokernel_weights_iterator,
-)
 from decoupled_engine.srt.model_loader.post_load import stage_module_for_post_load
 from decoupled_engine.srt.model_loader.remote_instance_weight_loader_utils import (
     RemoteInstanceWeightLoaderBackend,
@@ -1060,7 +1057,6 @@ class DefaultModelLoader(BaseModelLoader):
                 for name, loaded_weight in weights
             )
 
-        weights = monokernel_weights_iterator(model=model, weights=weights)
         model.load_weights(weights)
         if (is_nvfp4_online or is_modelopt_fp4_online) and target_device.type == "cuda":
             torch.cuda.synchronize()
@@ -4242,9 +4238,7 @@ def get_model_loader(
         return GGUFModelLoader(load_config)
 
     if load_config.load_format == LoadFormat.EXPERT_PACK:
-        from decoupled_engine.srt.model_loader.expert_pack_loader import ExpertPackModelLoader
-
-        return ExpertPackModelLoader(load_config)
+        raise ValueError("LoadFormat.EXPERT_PACK is not included in this lean build.")
 
     if load_config.load_format == LoadFormat.LAYERED:
         return LayeredModelLoader(load_config)

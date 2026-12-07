@@ -80,9 +80,6 @@ from decoupled_engine.srt.eplb.expert_location import (
     set_global_expert_location_metadata,
 )
 from decoupled_engine.srt.eplb.expert_location_updater import ExpertLocationUpdater
-from decoupled_engine.srt.kernel_plugins.amd.binding import (
-    install_monokernel_forward,
-)
 from decoupled_engine.srt.kernel_plugins.nvidia.binding import install_megakernel
 from decoupled_engine.srt.kv_canary.api import install_canary
 from decoupled_engine.srt.kv_canary.runner.canary_manager import context_tuple
@@ -1356,11 +1353,6 @@ class ModelRunner:
             get_offloader().post_init()
 
         self.maybe_precompile_model_kernels_after_loading()
-        install_monokernel_forward(
-            model=self.model,
-            hf_config=self.model_config.hf_config,
-            capture_tail_hooks=self.capture_tail_hooks,
-        )
 
         # Register model for layerwise NVTX profiling if enabled
         if get_exec().comm.enable_layerwise_nvtx_marker:

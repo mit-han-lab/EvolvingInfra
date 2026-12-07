@@ -66,7 +66,6 @@ from decoupled_engine.srt.layers.linear import (
     RowParallelLinear,
 )
 from decoupled_engine.srt.layers.quantization import QuantizationConfig
-from decoupled_engine.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
 from decoupled_engine.srt.runtime_context import get_parallel
 from decoupled_engine.srt.utils import add_prefix, get_device
 
@@ -341,7 +340,7 @@ class MLP2(nn.Module):
         self.quant_config = quant_config
         use_tensor_parallel = use_tensor_parallel and not use_data_parallel
         tp_size = get_parallel().attn_tp_size if use_tensor_parallel else 1
-        if isinstance(self.quant_config, ModelSlimConfig):
+        if False:  # ModelSlim removed
             self.fc0 = ReplicatedLinear(
                 dims[0],
                 dims[1],
@@ -391,7 +390,7 @@ class MLP2(nn.Module):
         self.activation = activation
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if isinstance(self.quant_config, ModelSlimConfig):
+        if False:  # ModelSlim removed
             x = x.flatten(0, 1)
             x, _ = self.fc0(x)
             x = self.activation(x)

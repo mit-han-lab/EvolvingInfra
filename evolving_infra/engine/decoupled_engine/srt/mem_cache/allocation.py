@@ -15,10 +15,11 @@ from decoupled_engine.kernels.ops.memory.common import (
     get_last_loc_triton_safe,
     write_req_to_token_pool_triton,
 )
-from decoupled_engine.srt.hardware_backend.npu.dsv4.dsv4_common_hooks import (
-    maybe_write_dsv4_decode,
-    maybe_write_dsv4_extend,
-)
+def maybe_write_dsv4_decode(*_args, **_kwargs):
+    return None
+
+def maybe_write_dsv4_extend(*_args, **_kwargs):
+    return None
 from decoupled_engine.srt.managers.scheduler_components.phase_timers import timed_phase
 from decoupled_engine.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from decoupled_engine.srt.mem_cache.base_prefix_cache import BasePrefixCache, EvictParams

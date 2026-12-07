@@ -51,8 +51,10 @@ from decoupled_engine.srt.arg_groups.validation_hook import (
     validate_standard_mps_server_args,
 )
 from decoupled_engine.srt.environ import envs
-from decoupled_engine.srt.hardware_backend.mlx.runtime import use_mlx
-from decoupled_engine.srt.hardware_backend.mps.runtime import validate_mps_runtime
+def use_mlx() -> bool:
+    return False
+def validate_mps_runtime(*_args, **_kwargs):
+    return None
 from decoupled_engine.srt.runtime_context import (
     attn_dp_enabled_of,
     get_platform,

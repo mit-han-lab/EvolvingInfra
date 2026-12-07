@@ -23,7 +23,6 @@ from decoupled_engine.kernels.ops.quantization.fp8_kernel import fp8_dtype, is_f
 from decoupled_engine.srt.compilation.compilation_config import register_split_op
 from decoupled_engine.srt.environ import envs
 from decoupled_engine.srt.layers.attention.dsa.dsa_indexer_metadata import BaseIndexerMetadata
-from decoupled_engine.srt.layers.attention.dsa.dsa_npu_indexer import DSANPUIndexerMixin
 from decoupled_engine.srt.layers.attention.dsa.dsa_prefill_cuda_graph import (
     GRAPH_WEIGHTS_PROJ_LORA_ERROR,
     _is_in_piecewise_or_breakable_cuda_graph,
@@ -269,7 +268,7 @@ def rotate_activation(x: torch.Tensor) -> torch.Tensor:
     return hadamard_transform(x, scale=hidden_size**-0.5)
 
 
-class Indexer(DSANPUIndexerMixin, BaseFusedOp):
+class Indexer(BaseFusedOp):
     _MQA_LOGITS_BYTES_PER_ELEM = MQA_LOGITS_BYTES_PER_ELEM
     _MQA_LOGITS_STATIC_SKIP_ELEMS = MQA_LOGITS_STATIC_SKIP_ELEMS
     _MQA_LOGITS_TOTAL_MEM_FRACTION = MQA_LOGITS_TOTAL_MEM_FRACTION

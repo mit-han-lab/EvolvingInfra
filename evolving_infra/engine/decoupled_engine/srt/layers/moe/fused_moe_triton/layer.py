@@ -33,14 +33,7 @@ from decoupled_engine.srt.layers.moe import (
     get_moe_a2a_backend,
     get_moe_runner_backend,
 )
-from decoupled_engine.srt.layers.moe.kt_ep_wrapper import (
-    KTEPWrapperMethod,
-    create_kt_config_from_server_args,
-)
 from decoupled_engine.srt.layers.moe.token_dispatcher import CombineInput, DispatchOutput
-from decoupled_engine.srt.layers.moe.token_dispatcher.ascend_tp import (
-    AscendTPDispatcher,
-)
 from decoupled_engine.srt.layers.moe.token_dispatcher.base import BaseDispatcher
 from decoupled_engine.srt.layers.moe.token_dispatcher.deepep_v2 import DeepEPv2Dispatcher
 from decoupled_engine.srt.layers.moe.token_dispatcher.flashinfer import FlashinferDispatcher
@@ -73,7 +66,6 @@ from decoupled_engine.srt.layers.quantization.compressed_tensors.schemes import 
 )
 from decoupled_engine.srt.layers.quantization.fp8 import Fp8MoEMethod
 from decoupled_engine.srt.layers.quantization.fp8_utils import quantize_block_fp8_weight_to_mxfp4
-from decoupled_engine.srt.layers.quantization.minimax_m3_nvfp4 import MiniMaxM3Nvfp4MoE
 from decoupled_engine.srt.layers.quantization.modelopt_quant import ModelOptNvFp4FusedMoEMethod
 from decoupled_engine.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
 from decoupled_engine.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
@@ -182,13 +174,10 @@ def create_moe_dispatcher(
     quant_method: FusedMoEMethodBase,
 ) -> BaseDispatcher:
     a2a_backend = get_moe_a2a_backend()
-    if a2a_backend.is_none() and is_npu():
-        return AscendTPDispatcher(moe_runner_config)
-    elif (
+    if (
         a2a_backend.is_none()
         or a2a_backend.is_megamoe()
         or a2a_backend.is_flashinfer_megamoe()
-        or a2a_backend.is_ascend_fuseep()
     ):
         # ascend_fuseep bypasses the dispatcher abstraction (see
         # forward_fuseep in hardware_backend/npu/moe/fuseep.py); a
@@ -578,11 +567,7 @@ class FusedMoE(torch.nn.Module):
         )
         # Packed NVFP4 experts on the routed TRT-LLM runner also return the
         # do_finalize=False triple; their compressed-tensors method holds the scheme.
-        packed_nvfp4_routed_deferred = (
-            isinstance(self.quant_method, CompressedTensorsFusedMoEMethod)
-            and isinstance(self.scheme, MiniMaxM3Nvfp4MoE)
-            and self.scheme.use_flashinfer_trtllm
-        )
+        packed_nvfp4_routed_deferred = False
         qwen4_bf16_deferred = (
             isinstance(self.quant_method, UnquantizedFusedMoEMethod)
             and params_dtype == torch.bfloat16

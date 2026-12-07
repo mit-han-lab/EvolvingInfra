@@ -132,7 +132,8 @@ from decoupled_engine.srt.distributed.parallel_state import (
 from decoupled_engine.srt.dllm.mixin.scheduler import SchedulerDllmMixin
 from decoupled_engine.srt.environ import envs
 from decoupled_engine.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
-from decoupled_engine.srt.hardware_backend.mlx.runtime import use_mlx
+def use_mlx() -> bool:
+    return False
 from decoupled_engine.srt.layers.dp_attention import get_dp_tp_group
 from decoupled_engine.srt.layers.moe import initialize_moe_config
 from decoupled_engine.srt.layers.quantization.fp4_utils import initialize_fp4_gemm_config

@@ -1951,9 +1951,3 @@ def fused_experts_flashinfer_to_flashinfer_trtllm(
     if isinstance(dispatch_output, StandardDispatchOutput):
         return result
     return FlashinferCombineInput(hidden_states=result.hidden_states)
-
-
-# Register the experimental experimental_sgl_trtllm MoE fused-func (MoeRunner needs it at
-# build time even for LoRA); gated by the master switch so the upstream path is untouched.
-if _SGLANG_EXPERIMENTAL_LORA_OPTI:
-    from decoupled_engine.srt.lora.trtllm_lora_temp import sgl_backend  # noqa: E402,F401

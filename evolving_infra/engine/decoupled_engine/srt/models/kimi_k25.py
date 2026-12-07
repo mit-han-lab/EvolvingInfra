@@ -27,8 +27,6 @@ from decoupled_engine.srt.layers.conv import Conv2dLayer
 from decoupled_engine.srt.layers.dp_attention import is_dp_attention_enabled
 from decoupled_engine.srt.layers.linear import ReplicatedLinear
 from decoupled_engine.srt.layers.quantization.base_config import QuantizationConfig
-from decoupled_engine.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
-from decoupled_engine.srt.layers.quantization.quark.quark import QuarkConfig
 from decoupled_engine.srt.managers.mm_utils import (
     general_mm_embed_routine,
     pad_mm_tokens,
@@ -682,9 +680,7 @@ class KimiK25ForConditionalGeneration(nn.Module):
         self.vision_tower = MoonViT3dPretrainedModel(
             config.vision_config,
             use_data_parallel=self.use_data_parallel,
-            quant_config=(
-                quant_config if isinstance(quant_config, ModelSlimConfig) else None
-            ),
+            quant_config=None,
             prefix="vision_tower",
         )
         # Create mm projector
@@ -695,11 +691,7 @@ class KimiK25ForConditionalGeneration(nn.Module):
             self.language_model = DeepseekV3ForCausalLM(
                 config.text_config,
                 quant_config,
-                prefix=(
-                    "language_model"
-                    if isinstance(quant_config, (ModelSlimConfig, QuarkConfig))
-                    else ""
-                ),
+                prefix="",
             )
 
         # Ensure that the dtype of the vision_tower and mm_projector matches that of the language_model.

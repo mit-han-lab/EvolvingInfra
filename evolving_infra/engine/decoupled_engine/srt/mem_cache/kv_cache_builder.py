@@ -38,7 +38,8 @@ from decoupled_engine.srt.configs.hybrid_arch import (
 )
 from decoupled_engine.srt.configs.model_config import ModelImpl, is_deepseek_dsa
 from decoupled_engine.srt.environ import envs
-from decoupled_engine.srt.hardware_backend.mlx.runtime import use_mlx
+def use_mlx() -> bool:
+    return False
 from decoupled_engine.srt.managers.mm_schedule import init_mm_embedding_cache
 from decoupled_engine.srt.mem_cache.allocator.swa import is_swa_req_ring
 from decoupled_engine.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool

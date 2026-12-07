@@ -35,7 +35,8 @@ from decoupled_engine.kernels.ops.quantization.fp8_kernel import (
     create_per_token_group_quant_fp8_output_scale,
 )
 from decoupled_engine.srt.environ import envs
-from decoupled_engine.srt.hardware_backend.npu.utils import is_npu_arch35
+def is_npu_arch35() -> bool:
+    return False
 from decoupled_engine.srt.layers.layernorm import RMSNorm
 from decoupled_engine.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
 from decoupled_engine.srt.model_executor.forward_batch_info import ForwardBatch

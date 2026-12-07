@@ -35,7 +35,6 @@ from decoupled_engine.kernels.ops.kvcache.dsv4_c128_cleanup import (
 from decoupled_engine.kernels.ops.kvcache.dsv4_main_kv_store import NopeFp8RopeBf16Pack
 from decoupled_engine.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from decoupled_engine.srt.environ import envs
-from decoupled_engine.srt.layers.attention.hip_flash_mla import resolve_hip_flashmla_backend
 from decoupled_engine.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from decoupled_engine.srt.mem_cache.deepseek_v4_compress_state import CompressStatePool
 from decoupled_engine.srt.mem_cache.memory_pool import KVCache
@@ -220,7 +219,7 @@ def select_dsv4_kv_layout() -> Tuple[KVLayout, Optional[str]]:
     )
     if _is_hip:
         supported = (
-            is_gfx95_supported() and resolve_hip_flashmla_backend() == "aiter_sparse"
+            False
         )
         if mode == "auto" and not supported:
             return KVLayout.V4, None

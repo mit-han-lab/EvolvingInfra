@@ -22,7 +22,8 @@ from decoupled_engine.srt.distributed.device_communicators.pynccl_allocator impo
     use_symmetric_memory,
 )
 from decoupled_engine.srt.environ import envs
-from decoupled_engine.srt.hardware_backend.npu.utils import is_npu_arch35
+def is_npu_arch35() -> bool:
+    return False
 from decoupled_engine.srt.layers.amx_utils import (
     CPUQuantMethod,
     _amx_process_weight_after_loading,
@@ -79,7 +80,7 @@ from decoupled_engine.srt.layers.quantization.fp8_utils import (
     use_aiter_bpreshuffle_gemm,
 )
 from decoupled_engine.srt.layers.quantization.kv_cache import BaseKVCacheMethod
-from decoupled_engine.srt.layers.quantization.marlin_utils_fp8 import prepare_fp8_layer_for_marlin
+prepare_fp8_layer_for_marlin = None
 from decoupled_engine.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
 from decoupled_engine.srt.layers.quantization.unquant import (
     UnquantizedFusedMoEMethod,

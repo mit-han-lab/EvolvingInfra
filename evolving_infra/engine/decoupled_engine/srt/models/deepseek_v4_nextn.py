@@ -7,7 +7,6 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import PretrainedConfig
 
-from decoupled_engine.srt.hardware_backend.npu.dsv4.dsv4_rope import prime_rope_cos_sin
 from decoupled_engine.srt.layers.attention.dsa.utils import (
     dsa_use_prefill_cp,
 )
@@ -29,7 +28,6 @@ from decoupled_engine.srt.layers.moe.utils import (
     get_num_fused_shared_experts,
 )
 from decoupled_engine.srt.layers.quantization.base_config import QuantizationConfig
-from decoupled_engine.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
 from decoupled_engine.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -98,10 +96,7 @@ class DeepseekV4ModelNextN(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("h_proj", prefix),
         )
-        if isinstance(quant_config, ModelSlimConfig):
-            prefix = "mtp.0"
-        else:
-            prefix = add_prefix("decoder", prefix)
+        prefix = add_prefix("decoder", prefix)
 
         with (
             layer_stack(final_read=hc_boundary.FinalRead())

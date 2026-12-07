@@ -27,7 +27,8 @@ from decoupled_engine.kernels.ops.quantization.fp8_kernel import (
     static_quant_fp8,
 )
 from decoupled_engine.srt.environ import envs
-from decoupled_engine.srt.hardware_backend.npu.utils import is_npu_arch35
+def is_npu_arch35() -> bool:
+    return False
 from decoupled_engine.srt.layers import deep_gemm_wrapper
 from decoupled_engine.srt.layers.quantization.mxfp4_tensor import MXFP4QuantizeUtil
 from decoupled_engine.srt.runtime_context import (

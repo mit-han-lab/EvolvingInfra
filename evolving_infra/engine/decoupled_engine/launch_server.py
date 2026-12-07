@@ -50,16 +50,7 @@ def run_server(server_args):
 
         asyncio.run(serve_grpc(server_args))
     elif cfg.use_ray:
-        # Ray mode: HTTP mode with Ray backend.
-        try:
-            from decoupled_engine.srt.ray.http_server import launch_server
-        except ImportError:
-            raise ImportError(
-                "Ray is required for --use-ray mode. "
-                "Install it with: pip install 'decoupled-engine[ray]'"
-            )
-
-        launch_server(server_args)
+        raise NotImplementedError("Ray mode is not included in this lean EvolvingInfra engine build.")
     else:
         # Default mode: HTTP mode.
         from decoupled_engine.srt.entrypoints.http_server import launch_server

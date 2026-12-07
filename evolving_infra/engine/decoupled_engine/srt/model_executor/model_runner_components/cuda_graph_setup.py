@@ -17,8 +17,7 @@ from decoupled_engine.srt.distributed.device_communicators.pynccl_allocator impo
 )
 from decoupled_engine.srt.distributed.utils import all_gather_single
 from decoupled_engine.srt.environ import envs
-from decoupled_engine.srt.hardware_backend.npu.graph_runner.npu_graph_runner import NPUGraphRunner
-from decoupled_engine.srt.hardware_backend.xpu.graph_runner.xpu_graph_runner import XPUGraphRunner
+NPUGraphRunner = XPUGraphRunner = None
 from decoupled_engine.srt.model_executor.cpu_graph_runner import CPUGraphRunner
 from decoupled_engine.srt.model_executor.cuda_graph_config import (
     Backend,

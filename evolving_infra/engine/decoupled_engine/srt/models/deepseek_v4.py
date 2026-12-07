@@ -56,14 +56,9 @@ from decoupled_engine.srt.distributed.device_communicators.pynccl_allocator impo
 from decoupled_engine.srt.environ import envs
 from decoupled_engine.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from decoupled_engine.srt.eplb.expert_location import ModelConfigForExpertLocation
-from decoupled_engine.srt.hardware_backend.npu.dsv4.dsv4_rope import (
-    Dsv4NpuRoPE,
-    prime_rope_cos_sin,
-    rope_cos_sin,
-)
-from decoupled_engine.srt.hardware_backend.npu.utils import (
-    use_npu_arch35_mxfp8_wo_a,
-)
+Dsv4NpuRoPE = prime_rope_cos_sin = rope_cos_sin = None
+def use_npu_arch35_mxfp8_wo_a() -> bool:
+    return False
 from decoupled_engine.srt.layers.attention.dsa.utils import (
     is_dsa_enable_prefill_cp,
 )
