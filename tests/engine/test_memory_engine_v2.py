@@ -1760,6 +1760,7 @@ def test_head_segment_gb_override_in_stack_start_mooncake_l2(tmp_path):
     assert "--default_kv_soft_pin_ttl=3600000" in master_argv
     assert "--allow_evict_soft_pinned_objects=true" in master_argv
     assert "--client_ttl=600" in master_argv
+    assert "--default_kv_lease_ttl=60000" in master_argv
     assert "--rpc_enable_tcp_no_delay=true" in master_argv
     assert "--drop_log_memory=true" in master_argv
 
@@ -2434,6 +2435,8 @@ def test_v41_flash_memv2_yaml_eviction_hardening():
     assert mc["head_segment_gb"] == 320
     assert mc["eviction_high_watermark_ratio"] == 0.85
     assert mc["eviction_ratio"] == 0.05
+    assert mc["default_kv_lease_ttl"] == 60000
+    assert mc["client_ttl"] == 600
     assert mc["default_kv_soft_pin_ttl"] == 3600000
     assert mc["allow_evict_soft_pinned_objects"] is True
     p_env = cfg["roles"]["prefill"]["engine_env"]
@@ -2443,6 +2446,105 @@ def test_v41_flash_memv2_yaml_eviction_hardening():
     assert p_env["SGLANG_MOONCAKE_SOFT_PIN_MAX_DEPTH_TOKENS"] == 65536
     assert p_env["SGLANG_HICACHE_PREFETCH_MAX_TOKENS"] == 1048576
     assert d_env["SGLANG_MOONCAKE_LINKER_SKIP_SWA"] == 1
+
+
+def test_load_whole_batch_retries_once_on_lease_expired_after_refresh():
+    """Transient LEASE_EXPIRED failures in load_whole_batch refresh leases via
+    batch_is_exist and retry failed pages once before raising."""
+    from decoupled_engine.srt.mem_cache.hicache_storage import (
+        PoolHitPolicy,
+        PoolName,
+        PoolTransfer,
+    )
+
+    class _Counter:
+        def __init__(self):
+            self.completed = []
+
+        def complete(self, idx, layer):
+            self.completed.append((idx, layer))
+
+    def _make_linker(storage):
+        linker = object.__new__(MooncakeDirectLinker)
+        linker.storage = storage
+        linker.num_layers = 2
+        linker.page_size = 2
+        linker.layer_done_counter = _Counter()
+        linker.stats = {"load_tokens": 0, "load_ms": 0.0}
+        linker._maybe_log_stats = lambda: None
+        return linker
+
+    # Case 1: Partial page failure (1 of 2 pages returns False), batch_is_exist refreshes -> retry succeeds on only the failed page.
+    calls = []
+    refreshed_keys = []
+
+    class _PartialLeaseStorage:
+        def _get_hybrid_page_component_keys(self, keys, transfer):
+            return [f"{k}_c1" for k in keys], 1
+
+        def _tag_keys(self, keys):
+            return [f"tag:{k}" for k in keys]
+
+        def _batch_exist(self, keys):
+            refreshed_keys.append(list(keys))
+            return [1] * len(keys)
+
+        def batch_get_v2(self, transfers):
+            calls.append([(t.name, list(t.keys), t.host_indices.tolist()) for t in transfers])
+            if len(calls) == 1:
+                return {PoolName.DEEPSEEK_V4_C1: [True, False]}
+            return {PoolName.DEEPSEEK_V4_C1: [True]}
+
+    linker = _make_linker(_PartialLeaseStorage())
+    t_full = PoolTransfer(
+        name=PoolName.DEEPSEEK_V4_C1,
+        keys=["k0", "k1"],
+        host_indices=torch.tensor([10, 11, 20, 21]),
+        hit_policy=PoolHitPolicy.ALL_PAGES,
+    )
+    linker.load_whole_batch(7, [[t_full]])
+    assert len(calls) == 2
+    assert calls[1] == [(PoolName.DEEPSEEK_V4_C1, ["k1"], [20, 21])]
+    assert refreshed_keys == [["tag:k1_c1"]]
+    assert linker.layer_done_counter.completed == [(7, 0), (7, 1)]
+
+    # Case 2: C++ RuntimeError("LEASE_EXPIRED (-706)") refreshes all keys and succeeds on retry.
+    calls2 = []
+    refreshed2 = []
+
+    class _ExcLeaseStorage(_PartialLeaseStorage):
+        def _batch_exist(self, keys):
+            refreshed2.append(list(keys))
+            return [1] * len(keys)
+
+        def batch_get_v2(self, transfers):
+            calls2.append([list(t.keys) for t in transfers])
+            if len(calls2) == 1:
+                raise RuntimeError("BatchGet failed: LEASE_EXPIRED (-706)")
+            return {PoolName.DEEPSEEK_V4_C1: [True, True]}
+
+    linker2 = _make_linker(_ExcLeaseStorage())
+    linker2.load_whole_batch(8, [[t_full]])
+    assert len(calls2) == 2
+    assert refreshed2 == [["tag:k0_c1", "tag:k1_c1"]]
+    assert linker2.layer_done_counter.completed == [(8, 0), (8, 1)]
+
+    # Case 3: Genuine miss (batch_is_exist returns 0) must NOT retry and must raise RuntimeError.
+    calls3 = []
+
+    class _GenuineMissStorage(_PartialLeaseStorage):
+        def _batch_exist(self, keys):
+            return [0] * len(keys)
+
+        def batch_get_v2(self, transfers):
+            calls3.append([list(t.keys) for t in transfers])
+            return {PoolName.DEEPSEEK_V4_C1: [True, False]}
+
+    linker3 = _make_linker(_GenuineMissStorage())
+    with pytest.raises(RuntimeError, match="Mooncake whole-batch direct RDMA get failed"):
+        linker3.load_whole_batch(9, [[t_full]])
+    assert len(calls3) == 1
+
 
 
 

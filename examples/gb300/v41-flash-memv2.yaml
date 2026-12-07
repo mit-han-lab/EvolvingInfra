@@ -30,7 +30,9 @@ mooncake_l2:
   client_ttl: 600
   rpc_enable_tcp_no_delay: true
   drop_log_memory: true
-  default_kv_lease_ttl: 5000
+  # 60s lease TTL (vs 5s) rides out transient Mooncake master rehash pauses (~16s at
+  # ~55M keys) without triggering LEASE_EXPIRED -> owner_abort -> Decode recompute.
+  default_kv_lease_ttl: 60000
   # Protect soft-pinned shared radix roots for 60 min; Mooncake two-pass eviction
   # always evicts unpinned ephemeral leaves first and only falls back if exhausted.
   default_kv_soft_pin_ttl: 3600000

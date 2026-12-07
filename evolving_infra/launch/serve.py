@@ -360,7 +360,7 @@ class Stack:
                 f"--eviction_ratio={mc.get('eviction_ratio', 0.05)}",
                 f"--rpc_thread_num={int(mc.get('rpc_thread_num', 64))}",
                 f"--client_ttl={client_ttl}",
-                f"--default_kv_lease_ttl={mc.get('default_kv_lease_ttl', '5000')}",
+                f"--default_kv_lease_ttl={mc.get('default_kv_lease_ttl', '60000')}",
             ]
             if mc.get("default_kv_soft_pin_ttl") is not None:
                 master_argv.append(

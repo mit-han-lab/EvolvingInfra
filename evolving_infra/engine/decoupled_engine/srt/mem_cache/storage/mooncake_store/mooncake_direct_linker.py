@@ -546,6 +546,66 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             finally:
                 self.load_queue.task_done()
 
+    def _refresh_transfer_leases(self, transfers: list[PoolTransfer]) -> bool:
+        """Re-issue ``batch_is_exist`` on failed transfer keys to refresh Mooncake leases."""
+        if not transfers:
+            return False
+        tagged_keys: list[str] = []
+        get_comp = getattr(self.storage, "_get_hybrid_page_component_keys", None)
+        tag_fn = getattr(self.storage, "_tag_keys", None)
+        for transfer in transfers:
+            if not transfer.keys:
+                continue
+            if callable(get_comp):
+                comp_keys, _ = get_comp(list(transfer.keys), transfer)
+            else:
+                comp_keys = list(transfer.keys)
+            if callable(tag_fn):
+                comp_keys = tag_fn(comp_keys)
+            tagged_keys.extend(comp_keys)
+        if not tagged_keys:
+            return False
+        batch_exist = getattr(self.storage, "_batch_exist", None)
+        if not callable(batch_exist):
+            store = getattr(self.storage, "store", None)
+            batch_exist = getattr(store, "batch_is_exist", None)
+        if not callable(batch_exist):
+            return False
+        exist_res = batch_exist(tagged_keys)
+        return bool(exist_res) and all(state == 1 for state in exist_res)
+
+    @staticmethod
+    def _subset_failed_transfers(
+        transfers: list[PoolTransfer],
+        results: Optional[dict],
+    ) -> list[PoolTransfer]:
+        """Extract only the failed page slices from ``transfers`` for a targeted retry."""
+        if not results:
+            return list(transfers)
+        retry_transfers: list[PoolTransfer] = []
+        for transfer in transfers:
+            pool_res = results.get(transfer.name)
+            if pool_res is None or len(pool_res) != len(transfer.keys):
+                retry_transfers.append(transfer)
+                continue
+            failed_pages = [i for i, ok in enumerate(pool_res) if not ok]
+            if not failed_pages:
+                continue
+            if len(failed_pages) == len(transfer.keys):
+                retry_transfers.append(transfer)
+                continue
+            page_size = len(transfer.host_indices) // len(transfer.keys)
+            idx_2d = transfer.host_indices.reshape(len(transfer.keys), page_size)
+            retry_transfers.append(
+                PoolTransfer(
+                    name=transfer.name,
+                    keys=[transfer.keys[i] for i in failed_pages],
+                    host_indices=idx_2d[failed_pages].reshape(-1),
+                    hit_policy=transfer.hit_policy,
+                )
+            )
+        return retry_transfers
+
     def load_whole_batch(
         self, counter_index: int, request_transfers: list[list[PoolTransfer]]
     ) -> None:
@@ -556,8 +616,46 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             for layer in range(self.num_layers):
                 self.layer_done_counter.complete(counter_index, layer)
             return
-        results = self.storage.batch_get_v2(merged)
-        if not results or not all(all(pool_res) for pool_res in results.values()):
+
+        def _all_ok(res: Optional[dict]) -> bool:
+            return bool(res) and all(all(pool_res) for pool_res in res.values())
+
+        results = None
+        first_err: Optional[BaseException] = None
+        try:
+            results = self.storage.batch_get_v2(merged)
+        except RuntimeError as err:
+            msg = str(err)
+            if "LEASE_EXPIRED" in msg or "-706" in msg:
+                first_err = err
+            else:
+                raise
+
+        if first_err is not None or not _all_ok(results):
+            retry_transfers = self._subset_failed_transfers(merged, results)
+            refreshed = False
+            try:
+                refreshed = self._refresh_transfer_leases(retry_transfers)
+            except Exception:
+                logger.warning(
+                    "Mooncake lease-refresh batch_is_exist failed", exc_info=True
+                )
+            if refreshed:
+                logger.warning(
+                    "Mooncake whole-batch direct RDMA get hit transient failure "
+                    "(err=%s); refreshed leases for %d pool(s) and retrying once",
+                    first_err,
+                    len(retry_transfers),
+                )
+                retry_results = self.storage.batch_get_v2(retry_transfers)
+                if _all_ok(retry_results):
+                    results = {t.name: [True] * len(t.keys) for t in merged}
+                else:
+                    results = retry_results
+            elif first_err is not None:
+                raise first_err
+
+        if not _all_ok(results):
             failed_pools = [
                 str(name)
                 for name, pool_res in (results or {}).items()
