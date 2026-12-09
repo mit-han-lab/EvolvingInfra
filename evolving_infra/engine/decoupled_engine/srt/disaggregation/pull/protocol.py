@@ -103,6 +103,17 @@ class ProtocolError(ValueError):
     """Malformed or unexpected wire message."""
 
 
+def _validated_prompt_tail_hash(value: Any) -> Optional[str]:
+    """Validate an optional 64-char hex SHA256 page hash on FINAL."""
+    if not isinstance(value, str) or len(value) != 64:
+        return None
+    try:
+        int(value, 16)
+    except ValueError:
+        return None
+    return value
+
+
 def _validated_owner_cache_epoch(value: Optional[str]) -> Optional[str]:
     """Return the optional FINAL lifetime unchanged, or reject malformed metadata."""
     if value is not None and (not isinstance(value, str) or not 1 <= len(value) <= 128):
@@ -573,6 +584,7 @@ class Message(msgspec.Struct):
             # Optional: owners that predate it (or run no servicer) omit it.
             owner_peer_kv_addr=str(addr) if addr else None,
             owner_cache_epoch=_validated_owner_cache_epoch(p.get("owner_cache_epoch")),
+            prompt_tail_hash=_validated_prompt_tail_hash(p.get("prompt_tail_hash")),
         )
 
     def final_generations(self) -> Dict[str, Dict[int, int]]:
@@ -776,6 +788,9 @@ def make_final(
     epoch = _validated_owner_cache_epoch(final.owner_cache_epoch)
     if epoch is not None:
         payload["owner_cache_epoch"] = epoch
+    tail_hash = _validated_prompt_tail_hash(final.prompt_tail_hash)
+    if tail_hash is not None:
+        payload["prompt_tail_hash"] = tail_hash
     return Message(
         type=MSG_FINAL,
         transfer_id=final.transfer_id,

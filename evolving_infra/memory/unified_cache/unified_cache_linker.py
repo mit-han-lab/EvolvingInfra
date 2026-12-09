@@ -428,7 +428,17 @@ class UnifiedCacheLinkerWrapper:
 
         key, _ = key.maybe_to_bigram_view(cache.tree_core.is_eagle)
         key_len = len(key)
+        prompt_pages = key_len // page if page > 0 else 0
         if device_hit_len >= key_len:
+            if (
+                not cache.tree_core.is_eagle
+                and prompt_pages > 0
+                and device_hit_len == prompt_pages * page
+            ):
+                tail_h = self.cache.get_last_hash_value(result.last_device_node)
+                if isinstance(tail_h, str) and len(tail_h) == 64:
+                    req.decode_delta_prompt_tail_hash = tail_h
+                    req.decode_delta_prompt_tail_pages = prompt_pages
             return result
 
         # Deterministic per-request memoization (100% rank-consensus safe):
@@ -489,6 +499,15 @@ class UnifiedCacheLinkerWrapper:
 
         total_tail_pages = (key_len - device_hit_len) // page
         if total_tail_pages <= 0:
+            if (
+                not cache.tree_core.is_eagle
+                and prompt_pages > 0
+                and device_hit_len == prompt_pages * page
+                and isinstance(last_hash, str)
+                and len(last_hash) == 64
+            ):
+                req.decode_delta_prompt_tail_hash = last_hash
+                req.decode_delta_prompt_tail_pages = prompt_pages
             return result
 
         if pre_result is not None:
@@ -581,6 +600,19 @@ class UnifiedCacheLinkerWrapper:
                 restorable, local_full_pages = self._call_lookup(
                     req.rid, lookup_transfers
                 )
+
+        # Cache the last full-page prompt hash on `req` for zero-cost P->D handoff
+        # when `tail_hashes` covers the full prompt tail (99%+ of requests).
+        if (
+            not cache.tree_core.is_eagle
+            and prompt_pages > 0
+            and len(tail_hashes) == total_tail_pages
+            and device_hit_len + len(tail_hashes) * page == prompt_pages * page
+        ):
+            tail_h = tail_hashes[-1]
+            if isinstance(tail_h, str) and len(tail_h) == 64:
+                req.decode_delta_prompt_tail_hash = tail_h
+                req.decode_delta_prompt_tail_pages = prompt_pages
 
         # Tail-relative: page 0 of `tail_hashes` is the first uncached page.
         # Always size the consensus mask to `total_tail_pages` so TP ranks match
@@ -1336,8 +1368,10 @@ class UnifiedCacheLinkerWrapper:
             return None
         cache = self.cache
         page = cache.page_size
-        fill_ids = req.origin_input_ids + req.output_ids
-        usable_len = min(owned_kv_len, len(fill_ids))
+        origin_ids = req.origin_input_ids
+        output_ids = req.output_ids
+        prompt_n = len(origin_ids)
+        usable_len = min(owned_kv_len, prompt_n + len(output_ids))
         prompt_pages = max(0, prompt_len) // page
         total_pages = usable_len // page
         if total_pages <= prompt_pages:
@@ -1405,25 +1439,59 @@ class UnifiedCacheLinkerWrapper:
                         )
                     )
 
-        # Copy immutable token slice & optional prefill-provided hash anchor for
-        # background hash computation (zero scheduler-thread SHA256 cost!).
+        # Slice ONLY [delta_start, delta_end) when Prefill provided the prompt-tail
+        # hash anchor (zero 130K list concat/copy on the scheduler thread and zero
+        # 130K array('q') GIL unboxing on the background thread!).
+        from array import array as _py_array
+
         anchor_hash = getattr(req, "decode_delta_prompt_tail_hash", None)
+        anchor_pages = getattr(req, "decode_delta_prompt_tail_pages", None)
         is_eagle = cache.tree_core.is_eagle
         extra_key = req.extra_key
         cache_salt = req.cache_salt
-        if anchor_hash is not None:
-            # O(delta_tokens) hashing from prefill's prompt_tail_hash!
-            token_slice = list(fill_ids[delta_start:delta_end])
+        use_anchor = (
+            anchor_hash is not None
+            and not is_eagle
+            and (anchor_pages is None or anchor_pages == prompt_pages)
+        )
+        if use_anchor:
+            # O(delta_tokens) copy into compact C array('q') so native_hash takes
+            # its zero-copy buffer path without Python int unboxing under the GIL.
+            p_lo = min(delta_start, prompt_n)
+            p_hi = min(delta_end, prompt_n)
+            o_lo = max(0, delta_start - prompt_n)
+            o_hi = max(0, delta_end - prompt_n)
+            token_slice = _py_array("q", origin_ids[p_lo:p_hi])
+            if o_hi > o_lo:
+                token_slice.extend(output_ids[o_lo:o_hi])
+            fallback_origin = None
+            fallback_output = None
             prefix_anchor = anchor_hash
         else:
-            # Background fallback: native C++ hash over [0, delta_end) (~0.15ms
-            # off the scheduler thread).
-            token_slice = list(fill_ids[:delta_end])
+            # Rare fallback (cold prompt > 64 uncached pages or legacy owner):
+            # avoid concatenating 130K tokens on the scheduler thread; keep a
+            # shallow ref to immutable origin_ids and copy only the output slice.
+            token_slice = None
+            fallback_origin = origin_ids
+            o_hi = max(0, delta_end - prompt_n)
+            fallback_output = (
+                _py_array("q", output_ids[:o_hi]) if o_hi > 0 else _py_array("q")
+            )
             prefix_anchor = None
 
         def _resolve_hashes(expanded: list[PoolTransfer]) -> list[PoolTransfer]:
+            if prefix_anchor is not None:
+                tokens_for_hash = token_slice
+            else:
+                buf = _py_array("q", fallback_origin[: min(delta_end, prompt_n)])
+                if len(fallback_output) > 0:
+                    buf.extend(fallback_output)
+                tokens_for_hash = buf
             rk = RadixKey(
-                token_slice, extra_key=extra_key, is_bigram=is_eagle, cache_salt=cache_salt
+                tokens_for_hash,
+                extra_key=extra_key,
+                is_bigram=is_eagle,
+                cache_salt=cache_salt,
             )
             rk, _ = rk.maybe_to_bigram_view(is_eagle)
             if prefix_anchor is not None:
@@ -1448,7 +1516,11 @@ class UnifiedCacheLinkerWrapper:
                     if idx is None or idx.numel() == 0:
                         swa_valid = False
                         break
-                    slots = idx.detach().to(device="cpu", dtype=torch.int64)
+                    slots = (
+                        idx
+                        if (idx.device.type == "cpu" and idx.dtype == torch.int64)
+                        else idx.detach().to(device="cpu", dtype=torch.int64)
+                    )
                     if not bool((slots > 0).all()):
                         swa_valid = False
                         break

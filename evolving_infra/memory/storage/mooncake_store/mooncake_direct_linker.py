@@ -80,6 +80,11 @@ class _DeltaOffloadTask:
     release_payload: Any
     session_id: Optional[str] = None
     hash_resolver: Optional[Callable[[list[PoolTransfer]], list[PoolTransfer]]] = None
+    # Non-blocking side-stream pinned CPU index copies keyed by transfer index
+    # -> (pooled_pinned_buf, numel, shape) plus source GPU tensor refs held until
+    # copy_done synchronizes. Eliminates Legacy Stream-0 D2H syncs on offload thread.
+    staged_cpu_copies: Optional[dict[int, tuple[torch.Tensor, int, tuple[int, ...]]]] = None
+    staged_gpu_refs: Optional[list[torch.Tensor]] = None
 
 
 class MooncakeDirectLinker(UnifiedCacheLinker):
@@ -221,6 +226,11 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.offload_results: Queue[bool] = Queue()
         self.completed_delta_offloads: Queue[tuple[bool, Any]] = Queue()
         self._inflight_delta_count = 0
+        self._delta_copy_stream = self._maybe_create_delta_copy_stream()
+        self._delta_pin_memory = bool(self._delta_copy_stream is not None and torch.cuda.is_available())
+        self._delta_pinned_pool: list[torch.Tensor] = []
+        self._delta_pool_lock = threading.Lock()
+        self._delta_max_batch = 16
         self.stats = {
             "lookup": 0,
             "lookup_ms": 0.0,
@@ -794,7 +804,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         if not self.offload_owner:
             self.completed_delta_offloads.put((True, release_payload))
             return True
-        ready_events = self.record_offload_ready()
+        ready_events, staged_copies, staged_gpu_refs = self._stage_delta_indices_async(
+            expanded
+        )
         self.offload_queue.put(
             _DeltaOffloadTask(
                 transfers=expanded,
@@ -803,6 +815,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 release_payload=release_payload,
                 session_id=session_id,
                 hash_resolver=hash_resolver,
+                staged_cpu_copies=staged_copies,
+                staged_gpu_refs=staged_gpu_refs,
             )
         )
         return True
@@ -821,15 +835,119 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
     def has_inflight_delta_offloads(self) -> bool:
         return self._inflight_delta_count > 0
 
+    @staticmethod
+    def _maybe_create_delta_copy_stream() -> Any:
+        stream_cls = getattr(device_module, "Stream", None)
+        stream_ctx = getattr(device_module, "stream", None)
+        if stream_cls is None or stream_ctx is None:
+            return None
+        try:
+            if not torch.cuda.is_available():
+                return None
+            return stream_cls()
+        except Exception:
+            return None
+
+    def _acquire_delta_pinned_buf(self, numel: int, dtype: torch.dtype) -> torch.Tensor:
+        with self._delta_pool_lock:
+            for i in range(len(self._delta_pinned_pool) - 1, -1, -1):
+                buf = self._delta_pinned_pool[i]
+                if buf.dtype == dtype and buf.numel() >= numel:
+                    return self._delta_pinned_pool.pop(i)
+        cap = max(int(numel), 4096)
+        return torch.empty((cap,), dtype=dtype, device="cpu", pin_memory=self._delta_pin_memory)
+
+    def _release_delta_pinned_buf(self, buf: torch.Tensor) -> None:
+        with self._delta_pool_lock:
+            if len(self._delta_pinned_pool) < 64:
+                self._delta_pinned_pool.append(buf)
+
+    def _stage_delta_indices_async(
+        self, expanded: list[PoolTransfer]
+    ) -> tuple[
+        list[Any],
+        Optional[dict[int, tuple[torch.Tensor, int, tuple[int, ...]]]],
+        Optional[list[torch.Tensor]],
+    ]:
+        """Stage GPU delta ``host_indices`` to pinned CPU memory on a dedicated
+        non-blocking CUDA side stream so the background offload thread never
+        executes Legacy Stream-0 synchronous ``cudaMemcpy D2H`` inside
+        ``batch_set_v2``."""
+        copy_stream = self._delta_copy_stream
+        stream_ctx = getattr(device_module, "stream", None)
+        if copy_stream is None or stream_ctx is None:
+            return self.record_offload_ready(), None, None
+        unique_gpu: dict[int, torch.Tensor] = {}
+        transfer_map: list[tuple[int, int]] = []
+        for idx_pos, xfer in enumerate(expanded):
+            hi = xfer.host_indices
+            if hi is not None and hi.is_cuda and hi.numel() > 0:
+                tid = id(hi)
+                unique_gpu.setdefault(tid, hi)
+                transfer_map.append((idx_pos, tid))
+        if not unique_gpu:
+            return self.record_offload_ready(), None, None
+
+        # GPU-side dependency only (zero CPU sync, zero Legacy Stream-0 barrier):
+        # copy_stream waits for both the index-producing stream and forward_stream
+        # (KV writes), so one copy_done event guarantees KV + CPU indices ready.
+        cur_evt = device_module.Event()
+        cur_evt.record()
+        copy_stream.wait_event(cur_evt)
+        if self.forward_stream is not None:
+            kv_evt = device_module.Event()
+            kv_evt.record(self.forward_stream)
+            copy_stream.wait_event(kv_evt)
+
+        staged_by_id: dict[int, tuple[torch.Tensor, int, tuple[int, ...]]] = {}
+        gpu_refs: list[torch.Tensor] = []
+        with stream_ctx(copy_stream):
+            for tid, gpu_t in unique_gpu.items():
+                flat = gpu_t.detach().reshape(-1)
+                n = int(flat.numel())
+                pinned = self._acquire_delta_pinned_buf(n, flat.dtype)
+                pinned[:n].copy_(flat, non_blocking=True)
+                staged_by_id[tid] = (pinned, n, tuple(gpu_t.shape))
+                gpu_refs.append(flat)
+            copy_done = device_module.Event()
+            copy_done.record(copy_stream)
+
+        staged_copies = {idx_pos: staged_by_id[tid] for idx_pos, tid in transfer_map}
+        return [copy_done], staged_copies, gpu_refs
+
     def offload_thread_func(self) -> None:
+        no_deferred = object()
+        deferred_next: Any = no_deferred
         while True:
-            task = self.offload_queue.get()
+            if deferred_next is not no_deferred:
+                task = deferred_next
+                deferred_next = no_deferred
+            else:
+                task = self.offload_queue.get()
+            if task is None:
+                self.offload_queue.task_done()
+                return
+            if isinstance(task, _DeltaOffloadTask):
+                batch: list[_DeltaOffloadTask] = [task]
+                while len(batch) < self._delta_max_batch:
+                    try:
+                        nxt = self.offload_queue.get_nowait()
+                    except Empty:
+                        break
+                    if isinstance(nxt, _DeltaOffloadTask):
+                        batch.append(nxt)
+                    else:
+                        deferred_next = nxt
+                        break
+                try:
+                    self._run_delta_offload_batch(batch)
+                except BaseException:
+                    logger.exception("Mooncake delta offload batch failed")
+                finally:
+                    for _ in batch:
+                        self.offload_queue.task_done()
+                continue
             try:
-                if task is None:
-                    return
-                if isinstance(task, _DeltaOffloadTask):
-                    self._run_delta_offload(task)
-                    continue
                 expanded, tokens, ready_events, session_id, soft_pin = task
                 for event in ready_events:
                     event.synchronize()
@@ -870,32 +988,171 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             finally:
                 self.offload_queue.task_done()
 
+    def _materialize_delta_cpu_indices(self, task: _DeltaOffloadTask) -> None:
+        """Wait for non-blocking side-stream copy & swap CPU tensors onto transfers."""
+        try:
+            for event in task.ready_events:
+                event.synchronize()
+        finally:
+            task.staged_gpu_refs = None
+        staged = task.staged_cpu_copies
+        if not staged:
+            return
+        task.staged_cpu_copies = None
+        # Deduplicate pinned buffers (C1/C2/INDEXER share one pinned copy).
+        materialized: dict[int, torch.Tensor] = {}
+        unique_bufs: dict[int, torch.Tensor] = {}
+        try:
+            for idx_pos, (pinned, n, shape) in staged.items():
+                bid = id(pinned)
+                unique_bufs.setdefault(bid, pinned)
+                cpu_t = materialized.get(bid)
+                if cpu_t is None:
+                    cpu_t = pinned[:n].reshape(shape).to(dtype=torch.int64, copy=True)
+                    materialized[bid] = cpu_t
+                task.transfers[idx_pos].host_indices = cpu_t
+        finally:
+            for buf in unique_bufs.values():
+                self._release_delta_pinned_buf(buf)
+
     def _run_delta_offload(self, task: _DeltaOffloadTask) -> None:
-        for event in task.ready_events:
-            event.synchronize()
-        transfers = task.transfers
-        if task.hash_resolver is not None:
-            transfers = task.hash_resolver(transfers)
-        if not transfers:
-            self.completed_delta_offloads.put((True, task.release_payload))
+        self._run_delta_offload_batch([task])
+
+    def _run_delta_offload_batch(self, tasks: list[_DeltaOffloadTask]) -> None:
+        # Prepare each task individually (materialize CPU indices + O(delta) hash),
+        # then coalesce consecutive compatible tasks into one batched batch_set_v2 RPC.
+        ready_items: list[tuple[_DeltaOffloadTask, list[PoolTransfer]]] = []
+        for task in tasks:
+            try:
+                self._materialize_delta_cpu_indices(task)
+                transfers = task.transfers
+                if task.hash_resolver is not None:
+                    transfers = task.hash_resolver(transfers)
+                if not transfers or not self.offload_owner:
+                    self.completed_delta_offloads.put((True, task.release_payload))
+                    continue
+                ready_items.append((task, transfers))
+            except BaseException:
+                logger.exception("Mooncake delta offload prep failed")
+                self.completed_delta_offloads.put((False, task.release_payload))
+
+        if not ready_items:
             return
-        if not self.offload_owner:
-            self.completed_delta_offloads.put((True, task.release_payload))
-            return
-        extra_info = (
-            HiCacheStorageExtraInfo(extra_info={"session_id": task.session_id})
-            if task.session_id
-            else None
-        )
-        t0 = time.perf_counter()
-        results = self.storage.batch_set_v2(transfers, extra_info)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        success = all(all(pool_results) for pool_results in results.values())
-        if success:
-            self.stats["delta_offload"] += 1
-            self.stats["delta_offload_tokens"] += task.tokens
-            self.stats["delta_offload_ms"] += elapsed_ms
-        self.completed_delta_offloads.put((success, task.release_payload))
+
+        # Partition into coalesced RPC groups: same session_id and disjoint keys per pool.
+        groups: list[list[tuple[_DeltaOffloadTask, list[PoolTransfer]]]] = []
+        cur_group: list[tuple[_DeltaOffloadTask, list[PoolTransfer]]] = []
+        cur_session: Optional[str] = None
+        cur_seen_keys: dict[PoolName, set[str]] = {}
+        for item in ready_items:
+            task, transfers = item
+            conflict = False
+            if cur_group:
+                if task.session_id != cur_session:
+                    conflict = True
+                else:
+                    for xfer in transfers:
+                        seen = cur_seen_keys.get(xfer.name)
+                        if seen and any(k in seen for k in xfer.keys):
+                            conflict = True
+                            break
+            if conflict:
+                groups.append(cur_group)
+                cur_group = []
+                cur_seen_keys = {}
+            if not cur_group:
+                cur_session = task.session_id
+            cur_group.append(item)
+            for xfer in transfers:
+                cur_seen_keys.setdefault(xfer.name, set()).update(xfer.keys)
+        if cur_group:
+            groups.append(cur_group)
+
+        for group in groups:
+            if len(group) == 1:
+                task, transfers = group[0]
+                try:
+                    extra_info = (
+                        HiCacheStorageExtraInfo(extra_info={"session_id": task.session_id})
+                        if task.session_id
+                        else None
+                    )
+                    t0 = time.perf_counter()
+                    results = self.storage.batch_set_v2(transfers, extra_info)
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    success = all(all(pool_results) for pool_results in results.values())
+                    if success:
+                        self.stats["delta_offload"] += 1
+                        self.stats["delta_offload_tokens"] += task.tokens
+                        self.stats["delta_offload_ms"] += elapsed_ms
+                    self.completed_delta_offloads.put((success, task.release_payload))
+                except BaseException:
+                    logger.exception("Mooncake delta offload failed")
+                    self.completed_delta_offloads.put((False, task.release_payload))
+                continue
+
+            # Coalesced multi-request delta offload: merge by PoolName -> ONE batch_set_v2 RPC!
+            try:
+                by_pool: dict[
+                    PoolName, tuple[list[str], list[torch.Tensor], PoolTransfer]
+                ] = {}
+                slices: list[list[tuple[PoolName, int, int]]] = []
+                for _task, transfers in group:
+                    task_slices: list[tuple[PoolName, int, int]] = []
+                    for xfer in transfers:
+                        if not xfer.keys or xfer.host_indices is None:
+                            continue
+                        if xfer.name not in by_pool:
+                            by_pool[xfer.name] = (
+                                list(xfer.keys),
+                                [xfer.host_indices],
+                                xfer,
+                            )
+                            task_slices.append((xfer.name, 0, len(xfer.keys)))
+                        else:
+                            keys, idxs, _ = by_pool[xfer.name]
+                            start = len(keys)
+                            keys.extend(xfer.keys)
+                            idxs.append(xfer.host_indices)
+                            task_slices.append((xfer.name, start, len(keys)))
+                    slices.append(task_slices)
+                merged = [
+                    PoolTransfer(
+                        name=name,
+                        keys=keys,
+                        host_indices=(
+                            idxs[0] if len(idxs) == 1 else torch.cat(idxs)
+                        ),
+                        hit_policy=proto.hit_policy,
+                    )
+                    for name, (keys, idxs, proto) in by_pool.items()
+                ]
+                session_id = group[0][0].session_id
+                extra_info = (
+                    HiCacheStorageExtraInfo(extra_info={"session_id": session_id})
+                    if session_id
+                    else None
+                )
+                t0 = time.perf_counter()
+                results = self.storage.batch_set_v2(merged, extra_info)
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                per_task_ms = elapsed_ms / len(group)
+                for (task, _transfers), task_slices in zip(group, slices):
+                    ok = True
+                    for pool_name, start, end in task_slices:
+                        pool_res = results.get(pool_name)
+                        if pool_res is None or not all(pool_res[start:end]):
+                            ok = False
+                            break
+                    if ok:
+                        self.stats["delta_offload"] += 1
+                        self.stats["delta_offload_tokens"] += task.tokens
+                        self.stats["delta_offload_ms"] += per_task_ms
+                    self.completed_delta_offloads.put((ok, task.release_payload))
+            except BaseException:
+                logger.exception("Mooncake coalesced delta offload failed")
+                for task, _transfers in group:
+                    self.completed_delta_offloads.put((False, task.release_payload))
         self._maybe_log_stats()
 
     def _maybe_log_stats(self, force: bool = False) -> None:

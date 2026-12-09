@@ -997,6 +997,24 @@ class ExportTable:
         entry.chunk_seq += 1
         return chunk
 
+    def _prompt_tail_hash_for(self, req: Req, total: int) -> Optional[str]:
+        """Return the Prefill-computed storage hash for page ``total // page_size - 1``
+        when it exactly matches ``total``'s full-page boundary, else ``None``."""
+        if self.page_size <= 0:
+            return None
+        prompt_pages = total // self.page_size
+        if prompt_pages <= 0:
+            return None
+        tail_hash = getattr(req, "decode_delta_prompt_tail_hash", None)
+        tail_pages = getattr(req, "decode_delta_prompt_tail_pages", None)
+        if (
+            isinstance(tail_hash, str)
+            and len(tail_hash) == 64
+            and tail_pages == prompt_pages
+        ):
+            return tail_hash
+        return None
+
     def finish_export(self, req: Req) -> FinalMeta:
         """Last chunk + first token: publish the remaining pages with is_last,
         write the aux slot and publish FINAL. The request is now EXPORTED."""
@@ -1026,6 +1044,7 @@ class ExportTable:
                 if self.owner_cache_epoch_getter is not None
                 else None
             ),
+            prompt_tail_hash=self._prompt_tail_hash_for(req, total),
         )
         self.owner_plane.publish_final(final)
         entry.exported_at = self.clock()

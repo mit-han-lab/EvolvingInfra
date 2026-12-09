@@ -65,6 +65,11 @@ class FinalMeta:
     # return echoes it so a flush, detach or restart invalidates old hints.
     # None preserves legacy owners and imports without a return directive.
     owner_cache_epoch: Optional[str] = None
+    # Storage hash of the last full page of the exported prompt (at
+    # total_tokens // page_size), forwarded by Prefill so Decode delta-only
+    # offload hashes O(delta_tokens) instead of re-hashing the full prompt.
+    # Additive and optional (None preserves legacy owners / unhashed prompts).
+    prompt_tail_hash: Optional[str] = None
 
 
 def validate_attempt_id(attempt_id: Optional[int]) -> None:

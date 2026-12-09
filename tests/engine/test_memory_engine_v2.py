@@ -2549,3 +2549,419 @@ def test_load_whole_batch_retries_once_on_lease_expired_after_refresh():
 
 
 
+
+
+def test_final_meta_prompt_tail_hash_wire_roundtrip_and_validation():
+    """Verify FinalMeta.prompt_tail_hash round-trips over pull protocol wire format
+    and cleanly drops absent or malformed values for backward compatibility."""
+    from decoupled_engine.srt.disaggregation.pull.api import FinalMeta
+    from decoupled_engine.srt.disaggregation.pull.protocol import (
+        decode,
+        encode,
+        make_final,
+    )
+
+    valid_hash = "a" * 64
+    meta = FinalMeta(
+        transfer_id=42,
+        total_tokens=1024,
+        aux_index=3,
+        state_indices={},
+        prompt_tail_hash=valid_hash,
+    )
+    msg = make_final(final=meta, attempt_id=1)
+    assert msg.payload.get("prompt_tail_hash") == valid_hash
+    decoded = decode(encode(msg)).final()
+    assert decoded.prompt_tail_hash == valid_hash
+
+    # Absent or malformed prompt_tail_hash must be omitted on encode and decode to None.
+    for bad in (None, "", "abc", "g" * 64, "a" * 63, "a" * 65):
+        m_bad = FinalMeta(
+            transfer_id=43,
+            total_tokens=1024,
+            aux_index=4,
+            state_indices={},
+            prompt_tail_hash=bad,
+        )
+        wire_msg = make_final(final=m_bad, attempt_id=1)
+        assert "prompt_tail_hash" not in wire_msg.payload
+        assert decode(encode(wire_msg)).final().prompt_tail_hash is None
+
+
+def test_decode_delta_prompt_tail_hash_exact_parity_and_no_prompt_rescan():
+    """Verify P->D prompt_tail_hash handoff yields bit-for-bit identical page hashes
+    to full-prompt hashing for both page-aligned and non-page-aligned prompts while
+    NEVER reading or copying origin_input_ids[:delta_start] on Decode."""
+    from decoupled_engine.srt.disaggregation.pull.api import FinalMeta
+    from decoupled_engine.srt.disaggregation.symmetric.export_table import ExportTable
+    from decoupled_engine.srt.managers.schedule_batch import ReqKvInfo
+    from decoupled_engine.srt.mem_cache.base_prefix_cache import ComponentType
+    from decoupled_engine.srt.mem_cache.hicache_storage import (
+        PoolHitPolicy,
+        PoolName,
+        PoolTransfer,
+    )
+    from decoupled_engine.srt.mem_cache.radix_cache import RadixKey
+    from decoupled_engine.srt.mem_cache.utils import get_storage_hash_str
+    from decoupled_engine.srt.mem_cache.unified_cache.unified_cache_linker import (
+        UnifiedCacheLinkerWrapper,
+    )
+
+    page = 4
+    # Test both exact page-aligned prompt (len=16 -> 4 pages) and unaligned prompt
+    # (len=18 -> 4 full pages + 2 partial prompt tokens merged with output into page 4!).
+    for prompt_len in (16, 18):
+        origin = list(range(100, 100 + prompt_len))
+        output = list(range(500, 500 + 10))
+        prompt_pages = prompt_len // page
+        delta_start = prompt_pages * page
+        full_ids = origin + output
+        delta_end = (len(full_ids) // page) * page
+
+        # Ground truth: full-chain storage hashes from token 0.
+        expected_all = get_storage_hash_str(
+            RadixKey(full_ids[:delta_end]), None, page_size=page
+        )
+        prompt_tail_hash = expected_all[prompt_pages - 1]
+        expected_delta = expected_all[prompt_pages:]
+
+        # ExportTable._prompt_tail_hash_for must validate page count match.
+        et = object.__new__(ExportTable)
+        et.page_size = page
+        req_p = types.SimpleNamespace(
+            decode_delta_prompt_tail_hash=prompt_tail_hash,
+            decode_delta_prompt_tail_pages=prompt_pages,
+        )
+        assert et._prompt_tail_hash_for(req_p, prompt_len) == prompt_tail_hash
+        # Mismatched page boundary returns None safely.
+        assert et._prompt_tail_hash_for(req_p, prompt_len + page) is None
+
+        # Custom sequence that explodes if Decode ever touches tokens before delta_start!
+        class _GuardedOrigin:
+            def __init__(self, data: list[int], forbidden_below: int):
+                self._data = data
+                self._forbidden_below = forbidden_below
+
+            def __len__(self) -> int:
+                return len(self._data)
+
+            def __getitem__(self, item):
+                if isinstance(item, slice):
+                    start = 0 if item.start is None else item.start
+                    stop = len(self._data) if item.stop is None else item.stop
+                    if stop > start and start < self._forbidden_below:
+                        raise AssertionError(
+                            f"Decode touched prompt prefix [{start}:{stop}) < {self._forbidden_below}!"
+                        )
+                    return self._data[item]
+                raise AssertionError("Unexpected scalar access")
+
+        captured = {}
+
+        class FakeLinker:
+            pools = {PoolName.KV: object()}
+            layer_done_counter = None
+
+            def offload_delta_pages(
+                self,
+                transfers,
+                *,
+                release_payload,
+                tokens,
+                session_id=None,
+                hash_resolver=None,
+            ):
+                captured["transfers"] = transfers
+                captured["hash_resolver"] = hash_resolver
+                return True
+
+        full_comp = types.SimpleNamespace(component_type=ComponentType.FULL)
+        row = torch.arange(1, 1 + delta_end, dtype=torch.int64).unsqueeze(0)
+        fake_cache = types.SimpleNamespace(
+            page_size=page,
+            decoder_swa_bounded_replay=False,
+            tree_components=(ComponentType.FULL,),
+            components={ComponentType.FULL: full_comp},
+            _components_tuple=(full_comp,),
+            tree_core=types.SimpleNamespace(
+                is_eagle=False, enable_external_cache_linker=False
+            ),
+            req_to_token_pool=types.SimpleNamespace(req_to_token=row),
+            token_to_kv_pool_allocator=types.SimpleNamespace(),
+        )
+        wrapper = UnifiedCacheLinkerWrapper(fake_cache, FakeLinker())
+        kv = ReqKvInfo(req_pool_idx=0, kv_allocated_len=delta_end, kv_committed_len=delta_end)
+        req_d = types.SimpleNamespace(
+            rid=f"dec-anchor-{prompt_len}",
+            origin_input_ids=_GuardedOrigin(origin, delta_start),
+            output_ids=output,
+            extra_key=None,
+            cache_salt=None,
+            kv=kv,
+            session_id="s-anchor",
+            decode_delta_prompt_tail_hash=prompt_tail_hash,
+            decode_delta_prompt_tail_pages=prompt_pages,
+        )
+        span = wrapper.offload_decode_delta(
+            req_d, prompt_len=prompt_len, owned_kv_len=delta_end
+        )
+        assert span == (delta_start, delta_end)
+        placeholder = [
+            PoolTransfer(
+                name=PoolName.KV,
+                host_indices=torch.arange(delta_start + 1, delta_end + 1, dtype=torch.int64),
+                keys=[f"__delta_{i}__" for i in range(len(expected_delta))],
+                hit_policy=PoolHitPolicy.ALL_PAGES,
+            )
+        ]
+        resolved = captured["hash_resolver"](placeholder)
+        assert resolved[0].keys == expected_delta
+
+
+def test_mooncake_delta_side_stream_staging_and_pinned_pool_reuse(monkeypatch):
+    """Verify _stage_delta_indices_async copies GPU delta indices on the dedicated
+    side stream, deduplicates shared GPU index tensors, hands pure CPU int64
+    tensors to batch_set_v2, and recycles pinned buffers."""
+    import contextlib
+    import threading
+    from decoupled_engine.srt.mem_cache.hicache_storage import (
+        PoolHitPolicy,
+        PoolName,
+        PoolTransfer,
+    )
+    from decoupled_engine.srt.mem_cache.storage.mooncake_store import (
+        mooncake_direct_linker as mdl,
+    )
+    from decoupled_engine.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
+        _DeltaOffloadTask,
+    )
+
+    events_recorded = []
+    waited_events = []
+    stream_entered = []
+
+    class _FakeEvent:
+        def __init__(self):
+            self.synced = False
+            self.stream = None
+
+        def record(self, stream=None):
+            self.stream = stream
+            events_recorded.append(stream)
+
+        def synchronize(self):
+            self.synced = True
+
+    class _FakeStream:
+        def __init__(self, name):
+            self.name = name
+
+        def wait_event(self, evt):
+            waited_events.append((self.name, evt))
+
+    @contextlib.contextmanager
+    def _fake_stream_ctx(s):
+        stream_entered.append(s.name)
+        yield
+
+    monkeypatch.setattr(
+        mdl,
+        "device_module",
+        types.SimpleNamespace(Event=_FakeEvent, stream=_fake_stream_ctx),
+    )
+
+    # Lightweight fake GPU tensor wrapper around a real CPU tensor so .is_cuda is True
+    # and pinned[:n].copy_(flat, non_blocking=True) succeeds on CPU-only test runners.
+    class _FakeGpuTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    copy_stream = _FakeStream("delta_copy")
+    fwd_stream = _FakeStream("forward")
+
+    linker = object.__new__(MooncakeDirectLinker)
+    linker._delta_copy_stream = copy_stream
+    linker._delta_pin_memory = False
+    linker._delta_pinned_pool = []
+    linker._delta_pool_lock = threading.Lock()
+    linker.forward_stream = fwd_stream
+
+    shared_gpu = torch.tensor([11, 12, 13, 14], dtype=torch.int32).as_subclass(
+        _FakeGpuTensor
+    )
+    t_c1 = PoolTransfer(
+        name=PoolName.DEEPSEEK_V4_C1,
+        keys=["k0"],
+        host_indices=shared_gpu,
+        hit_policy=PoolHitPolicy.ALL_PAGES,
+    )
+    t_c2 = PoolTransfer(
+        name=PoolName.DEEPSEEK_V4_C2,
+        keys=["k0"],
+        host_indices=shared_gpu,
+        hit_policy=PoolHitPolicy.ALL_PAGES,
+    )
+
+    ready_events, staged_copies, gpu_refs = linker._stage_delta_indices_async([t_c1, t_c2])
+    assert len(ready_events) == 1
+    assert stream_entered == ["delta_copy"]
+    assert len(waited_events) == 2  # cur_evt + forward_stream kv_evt
+    assert len(gpu_refs) == 1  # shared GPU tensor copied ONCE, not twice!
+    assert staged_copies[0][0] is staged_copies[1][0]  # single shared pinned buffer
+
+    task = _DeltaOffloadTask(
+        transfers=[t_c1, t_c2],
+        tokens=4,
+        ready_events=ready_events,
+        release_payload="rel",
+        staged_cpu_copies=staged_copies,
+        staged_gpu_refs=gpu_refs,
+    )
+    linker._materialize_delta_cpu_indices(task)
+    assert ready_events[0].synced is True
+    assert task.staged_gpu_refs is None
+    assert task.staged_cpu_copies is None
+    assert len(linker._delta_pinned_pool) == 1  # recycled cleanly!
+    # Both transfers now carry pure CPU int64 tensors sharing the same materialized tensor.
+    assert t_c1.host_indices is t_c2.host_indices
+    assert not t_c1.host_indices.is_cuda
+    assert t_c1.host_indices.dtype == torch.int64
+    assert t_c1.host_indices.tolist() == [11, 12, 13, 14]
+
+
+def test_mooncake_delta_offload_batch_coalescing_and_shutdown_sentinel():
+    """Verify offload_thread_func coalesces compatible queued _DeltaOffloadTasks into
+    one batch_set_v2 RPC, splits on session_id or duplicate keys, tracks per-task
+    pass/fail accurately, and never drops the None shutdown sentinel."""
+    import threading
+    from queue import Queue
+    from decoupled_engine.srt.mem_cache.hicache_storage import (
+        PoolHitPolicy,
+        PoolName,
+        PoolTransfer,
+    )
+    from decoupled_engine.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
+        _DeltaOffloadTask,
+    )
+
+    rpc_calls = []
+
+    class _FakeStorage:
+        def batch_set_v2(self, transfers, extra_info=None):
+            sess = extra_info.extra_info.get("session_id") if extra_info else None
+            rpc_calls.append(
+                (
+                    sess,
+                    [
+                        (t.name, list(t.keys), t.host_indices.tolist())
+                        for t in transfers
+                    ],
+                )
+            )
+            # Fail only key "k_bad" to verify per-task failure isolation inside a coalesced RPC!
+            return {
+                t.name: [k != "k_bad" for k in t.keys]
+                for t in transfers
+            }
+
+    linker = object.__new__(MooncakeDirectLinker)
+    linker.storage = _FakeStorage()
+    linker.offload_owner = True
+    linker.offload_queue = Queue()
+    linker.offload_results = Queue()
+    linker.completed_delta_offloads = Queue()
+    linker._delta_max_batch = 16
+    linker._delta_pinned_pool = []
+    linker._delta_pool_lock = threading.Lock()
+    linker.stats = {
+        "delta_offload": 0,
+        "delta_offload_tokens": 0,
+        "delta_offload_ms": 0.0,
+    }
+    linker._maybe_log_stats = lambda force=False: None
+
+    def _mk(keys, vals, payload, sess):
+        return _DeltaOffloadTask(
+            transfers=[
+                PoolTransfer(
+                    name=PoolName.DEEPSEEK_V4_C1,
+                    keys=keys,
+                    host_indices=torch.tensor(vals, dtype=torch.int64),
+                    hit_policy=PoolHitPolicy.ALL_PAGES,
+                )
+            ],
+            tokens=len(vals),
+            ready_events=[],
+            release_payload=payload,
+            session_id=sess,
+        )
+
+    # Enqueue 4 tasks + None shutdown sentinel BEFORE starting worker thread so the
+    # drain loop exercises coalescing, key-conflict split, session split, AND None deferral!
+    linker.offload_queue.put(_mk(["k1"], [1, 2], "p1", "sessA"))
+    linker.offload_queue.put(_mk(["k_bad"], [3, 4], "p2", "sessA"))  # coalesced with p1!
+    linker.offload_queue.put(_mk(["k1"], [5, 6], "p3", "sessA"))  # duplicate key -> split!
+    linker.offload_queue.put(_mk(["k2"], [7, 8], "p4", "sessB"))  # different session -> split!
+    linker.offload_queue.put(None)  # shutdown sentinel immediately after delta tasks!
+
+    t = threading.Thread(target=linker.offload_thread_func, daemon=True)
+    t.start()
+    t.join(timeout=5.0)
+    assert not t.is_alive(), "offload_thread_func hung — None shutdown sentinel was lost!"
+    linker.offload_queue.join()
+
+    # Expect exactly 3 RPCs: [p1+p2 merged], [p3 key-split], [p4 session-split].
+    assert len(rpc_calls) == 3
+    assert rpc_calls[0] == ("sessA", [(PoolName.DEEPSEEK_V4_C1, ["k1", "k_bad"], [1, 2, 3, 4])])
+    assert rpc_calls[1] == ("sessA", [(PoolName.DEEPSEEK_V4_C1, ["k1"], [5, 6])])
+    assert rpc_calls[2] == ("sessB", [(PoolName.DEEPSEEK_V4_C1, ["k2"], [7, 8])])
+
+    completed = []
+    while not linker.completed_delta_offloads.empty():
+        completed.append(linker.completed_delta_offloads.get_nowait())
+    assert completed == [
+        (True, "p1"),
+        (False, "p2"),
+        (True, "p3"),
+        (True, "p4"),
+    ]
+    assert linker.stats["delta_offload"] == 3
+    assert linker.stats["delta_offload_tokens"] == 6
+
+
+def test_check_hicache_events_single_tp_rank_fast_path():
+    """Verify UnifiedRadixCache.check_hicache_events skips tensor allocation and
+    collective all-reduce when attn_tp has no TP peers (DP-attention Decode)."""
+    from decoupled_engine.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+    events = []
+
+    class _FakeLinker:
+        def drain_completed_delta_offloads(self):
+            events.append("drain_delta")
+
+        def num_completed_offloads(self):
+            return 2
+
+        def take_completed_offloads(self, n):
+            events.append(("take", n))
+            return [True, False]
+
+        def commit_completed_offloads(self, statuses):
+            events.append(("commit", statuses))
+
+    cache = object.__new__(UnifiedRadixCache)
+    cache.linker = _FakeLinker()
+    cache._has_tp_peers = lambda: False
+
+    def _forbid_all_reduce(*_args, **_kwargs):
+        raise AssertionError("Must not invoke all-reduce when _has_tp_peers() is False!")
+
+    cache._all_reduce_attn_groups = _forbid_all_reduce
+    cache.check_hicache_events()
+    assert events == [
+        "drain_delta",
+        ("take", 2),
+        ("commit", [True, False]),
+    ]

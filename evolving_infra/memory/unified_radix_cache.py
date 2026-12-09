@@ -6911,6 +6911,15 @@ class UnifiedRadixCache(BasePrefixCache):
         """Called per scheduler step to poll async HiCache events."""
         if self.linker is not None:
             self.linker.drain_completed_delta_offloads()
+            if not self._has_tp_peers():
+                offload_count = self.linker.num_completed_offloads()
+                if offload_count > 0:
+                    local_successes = self.linker.take_completed_offloads(offload_count)
+                    if local_successes:
+                        self.linker.commit_completed_offloads(
+                            [bool(success) for success in local_successes]
+                        )
+                return
             finish_counts = torch.tensor(
                 [self.linker.num_completed_offloads()],
                 dtype=torch.int,

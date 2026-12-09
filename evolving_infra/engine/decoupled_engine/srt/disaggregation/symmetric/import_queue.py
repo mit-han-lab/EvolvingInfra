@@ -2288,6 +2288,15 @@ class ImportQueue:
             and not self.swa_window
         ):
             req.decode_delta_prompt_len = len(req.origin_input_ids)
+            final_tail_hash = getattr(final, "prompt_tail_hash", None)
+            if final_tail_hash and self.page_size > 0:
+                prompt_pages = len(req.origin_input_ids) // self.page_size
+                final_pages = (
+                    int(getattr(final, "total_tokens", 0) or 0) // self.page_size
+                )
+                if prompt_pages > 0 and prompt_pages == final_pages:
+                    req.decode_delta_prompt_tail_hash = final_tail_hash
+                    req.decode_delta_prompt_tail_pages = prompt_pages
             if getattr(self.tree_cache, "linker", None) is not None:
                 req.skip_radix_cache_insert = True
                 req.decode_delta_offload_enabled = True
