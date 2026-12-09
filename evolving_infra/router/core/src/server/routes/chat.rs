@@ -50,7 +50,7 @@ const CHARS_PER_TOKEN_ESTIMATE: usize = 4;
 /// `crate::server::app::build_router` as a route-level `DefaultBodyLimit`
 /// layer; axum's `Bytes` extractor enforces it and returns 413
 /// PAYLOAD_TOO_LARGE before this handler runs.
-pub const MAX_CHAT_BODY_BYTES: usize = 5 << 20;
+pub const MAX_CHAT_BODY_BYTES: usize = 64 << 20;
 
 /// Minimal probe over the request body — we only need the `stream` field
 /// and the `model` field to decide between buffered vs SSE forwarding and
@@ -163,8 +163,17 @@ pub async fn chat_completions(
         || policy.needs_request_tokens()
         || ctx.kv_hint.is_some()
         || ctx.symmetric_pd.is_some();
+    static INGRESS_TOK_SEM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
     let mut request_value: Option<serde_json::Value> = if want_tokens {
-        Some(serde_json::from_slice(&body).map_err(|_| {
+        let _permit = INGRESS_TOK_SEM
+            .acquire()
+            .await
+            .map_err(|e| ApiError::Internal(anyhow::anyhow!("tokenize semaphore: {e}")))?;
+        let body_clone = body.clone();
+        let parsed = tokio::task::spawn_blocking(move || serde_json::from_slice::<serde_json::Value>(&body_clone))
+            .await
+            .map_err(|e| ApiError::Internal(anyhow::anyhow!("json parse join: {e}")))?;
+        Some(parsed.map_err(|_| {
             ApiError::BadRequest("invalid request: body must be a JSON object".into())
         })?)
     } else {
@@ -196,9 +205,29 @@ pub async fn chat_completions(
     // forwarded as `input_ids` so it skips re-tokenizing the same prompt. The
     // ingress owns the tokenize via the shared registry, so the choice of
     // policy never changes whether we tokenize.
-    let mut request_tokens = match request_value.as_ref() {
-        Some(v) => chat_request_tokens(&ctx, &model_id, v, &workers).await,
-        None => None,
+    let mut request_tokens = if let Some(v) = request_value.take() {
+        if !ctx.config.proxy.chat_tools_tokenize || !request_has_tools(&v) || request_is_multimodal(&v) {
+            let _permit = INGRESS_TOK_SEM
+                .acquire()
+                .await
+                .map_err(|e| ApiError::Internal(anyhow::anyhow!("tokenize semaphore: {e}")))?;
+            let ctx_c = Arc::clone(&ctx);
+            let mid_c = model_id.clone();
+            let (v_back, toks) = tokio::task::spawn_blocking(move || {
+                let t = request_tokens_for(&ctx_c.tokenizers, &mid_c, &v);
+                (v, t)
+            })
+            .await
+            .map_err(|e| ApiError::Internal(anyhow::anyhow!("tokenize join: {e}")))?;
+            request_value = Some(v_back);
+            toks
+        } else {
+            let toks = chat_request_tokens(&ctx, &model_id, &v, &workers).await;
+            request_value = Some(v);
+            toks
+        }
+    } else {
+        None
     };
     let external_prefix = if let Some(index) = &ctx.dynamo_prefix {
         Some(
@@ -296,8 +325,10 @@ pub async fn chat_completions(
         // to forward, splice `input_ids` into `body` NOW so we can drop both
         // `request_value` and `request_tokens` before awaiting admission!
         if let (Some(t), Some(val)) = (request_tokens.as_ref(), request_value.as_mut()) {
-            if t.engine_equivalent && input_ids_safe_to_forward(val) {
-                if let Some(obj) = val.as_object_mut() {
+            if t.engine_equivalent && input_ids_safe_to_forward(val) && val.get("input_ids").is_none() {
+                if let Some(spliced) = splice_input_ids_into_json_bytes(&body, &t.ids) {
+                    body = spliced;
+                } else if let Some(obj) = val.as_object_mut() {
                     obj.insert("input_ids".to_string(), serde_json::json!(t.ids));
                     body = Bytes::from(
                         serde_json::to_vec(&*obj).map_err(|e| ApiError::Internal(e.into()))?,
@@ -1297,6 +1328,74 @@ pub(crate) async fn chat_request_tokens(
 /// matches the engine on tokenizers that auto-add them (the common case); a
 /// tokenizer that does not would diverge by a leading special, again undetectable
 /// from the request.
+
+fn chat_template_kwargs_matches_dsv41_high_thinking(ctk: &serde_json::Value) -> bool {
+    let Some(obj) = ctk.as_object() else {
+        return false;
+    };
+    let mut saw_thinking_true = false;
+    for (k, v) in obj {
+        match k.as_str() {
+            "thinking" | "enable_thinking" => {
+                if v.as_bool() != Some(true) {
+                    return false;
+                }
+                saw_thinking_true = true;
+            }
+            "reasoning_effort" => {
+                let ok = v.as_str() == Some("high") || v.as_i64() == Some(75);
+                if !ok {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    saw_thinking_true
+}
+
+fn splice_input_ids_into_json_bytes(body: &[u8], ids: &[u32]) -> Option<Bytes> {
+    let mut end = body.len();
+    while end > 0 && body[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    if end < 2 || body[end - 1] != b'}' {
+        return None;
+    }
+    let mut prefix_end = end - 1;
+    while prefix_end > 0 && body[prefix_end - 1].is_ascii_whitespace() {
+        prefix_end -= 1;
+    }
+    let is_empty_obj = prefix_end > 0 && body[prefix_end - 1] == b'{';
+    let mut out = Vec::with_capacity(end + 20 + ids.len() * 7);
+    out.extend_from_slice(&body[..end - 1]);
+    if !is_empty_obj {
+        out.push(b',');
+    }
+    out.extend_from_slice(b"\"input_ids\":[");
+    let mut buf = [0u8; 12];
+    for (idx, &id) in ids.iter().enumerate() {
+        if idx > 0 {
+            out.push(b',');
+        }
+        let mut n = id;
+        let mut pos = buf.len();
+        if n == 0 {
+            pos -= 1;
+            buf[pos] = b'0';
+        } else {
+            while n > 0 {
+                pos -= 1;
+                buf[pos] = b'0' + (n % 10) as u8;
+                n /= 10;
+            }
+        }
+        out.extend_from_slice(&buf[pos..]);
+    }
+    out.extend_from_slice(b"]}");
+    Some(Bytes::from(out))
+}
+
 pub(crate) fn input_ids_safe_to_forward(value: &serde_json::Value) -> bool {
     if request_has_tools(value) || request_is_multimodal(value) {
         return false;
@@ -1305,12 +1404,18 @@ pub(crate) fn input_ids_safe_to_forward(value: &serde_json::Value) -> bool {
     // router's encoder does not thread through.
     for key in [
         "chat_template",
-        "chat_template_kwargs",
         "reasoning",
         "reasoning_effort",
         "task",
     ] {
         if value.get(key).is_some_and(|v| !v.is_null()) {
+            return false;
+        }
+    }
+    if let Some(ctk) = value.get("chat_template_kwargs").filter(|v| !v.is_null()) {
+        if !crate::tokenizer::dsv4::dsv41_thinking_cache_enabled()
+            || !chat_template_kwargs_matches_dsv41_high_thinking(ctk)
+        {
             return false;
         }
     }

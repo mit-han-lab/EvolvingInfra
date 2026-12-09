@@ -333,9 +333,15 @@ async fn main() -> Result<()> {
     let app = sgl_router::server::app::build_router(ctx.clone());
 
     let bind = format!("{}:{}", cfg.server.host, cfg.server.port);
-    let listener = tokio::net::TcpListener::bind(&bind)
-        .await
-        .with_context(|| format!("bind {bind}"))?;
+    let addr: std::net::SocketAddr = bind.parse().with_context(|| format!("parse bind {bind}"))?;
+    let sock = if addr.is_ipv6() {
+        tokio::net::TcpSocket::new_v6().context("create IPv6 socket")?
+    } else {
+        tokio::net::TcpSocket::new_v4().context("create IPv4 socket")?
+    };
+    sock.set_reuseaddr(true).context("set SO_REUSEADDR")?;
+    sock.bind(addr).with_context(|| format!("bind {bind}"))?;
+    let listener = sock.listen(16384).with_context(|| format!("listen(16384) {bind}"))?;
     tracing::info!("listening on {bind}");
 
     let (sigterm, sigint) = install_signal_handlers()?;
