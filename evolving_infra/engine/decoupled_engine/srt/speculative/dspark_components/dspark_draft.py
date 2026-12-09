@@ -468,6 +468,13 @@ class DraftBlockProposer:
             if enable_num_token_non_padded()
             else None
         )
+        self._dp_sync_ring_depth = 8
+        self._dp_sync_ring_idx = 0
+        self._dp_sync_ntnp_host: Optional[torch.Tensor] = None
+        self._dp_sync_ntnp_dev: Optional[torch.Tensor] = None
+        self._dp_sync_gnt_host: Optional[torch.Tensor] = None
+        self._dp_sync_gnt_dev: Optional[torch.Tensor] = None
+        self._dp_sync_gnt_cap: int = 0
 
     @property
     def noise(self) -> DraftNoise:
@@ -707,8 +714,14 @@ class DraftBlockProposer:
             spec_algorithm=SpeculativeAlgorithm.DSPARK,
             spec_info=self._draft_block_spec_info,
             capture_hidden_mode=CaptureHiddenMode.NULL,
-            global_num_token_non_padded=_make_num_token_non_padded(
-                draft_num_tokens, device
+            global_num_token_non_padded=(
+                None
+                if (
+                    envs.SGLANG_OPT_DSV41_DSPARK_DRAFT_PINNED_RING.get()
+                    and self._dp_moe_sync
+                    and batch.global_num_tokens is not None
+                )
+                else self._make_num_token_non_padded_fast(draft_num_tokens, device)
             ),
             global_num_token_non_padded_cpu=draft_num_tokens,
         )
@@ -768,6 +781,39 @@ class DraftBlockProposer:
             can_run_graph=draft_out.can_run_graph,
         )
 
+    def _ensure_ntnp_ring(self, device: str | torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        host = getattr(self, "_dp_sync_ntnp_host", None)
+        dev = getattr(self, "_dp_sync_ntnp_dev", None)
+        depth = getattr(self, "_dp_sync_ring_depth", 8)
+        if host is None or dev is None or dev.device != torch.device(device):
+            pin = is_pin_memory_available(device)
+            host = torch.empty((depth, 1), dtype=torch.int32, pin_memory=pin)
+            dev = torch.empty((depth, 1), dtype=torch.int32, device=device)
+            self._dp_sync_ntnp_host = host
+            self._dp_sync_ntnp_dev = dev
+        return host, dev
+
+    def _stage_ntnp_from_ring(
+        self, num_tokens: int, device: str | torch.device, slot: int
+    ) -> torch.Tensor:
+        host, dev = self._ensure_ntnp_ring(device)
+        host[slot, 0] = int(num_tokens)
+        dev_slot = dev[slot]
+        dev_slot.copy_(host[slot], non_blocking=True)
+        return dev_slot
+
+    def _make_num_token_non_padded_fast(
+        self, num_tokens: int, device: str | torch.device
+    ) -> Optional[torch.Tensor]:
+        if not envs.SGLANG_OPT_DSV41_DSPARK_DRAFT_PINNED_RING.get():
+            return _make_num_token_non_padded(num_tokens, device)
+        if not enable_num_token_non_padded():
+            return None
+        depth = getattr(self, "_dp_sync_ring_depth", 8)
+        slot = getattr(self, "_dp_sync_ring_idx", 0) % depth
+        self._dp_sync_ring_idx = (slot + 1) % depth
+        return self._stage_ntnp_from_ring(num_tokens, device, slot)[0]
+
     def _fill_dp_moe_sync_metadata(
         self, forward_batch: ForwardBatch, batch: ScheduleBatch
     ) -> None:
@@ -780,9 +826,20 @@ class DraftBlockProposer:
         )
         device = self.draft_model_runner.device
         num_tokens = forward_batch.input_ids.numel()
+        use_ring = envs.SGLANG_OPT_DSV41_DSPARK_DRAFT_PINNED_RING.get()
+        slot = 0
+        if use_ring:
+            depth = getattr(self, "_dp_sync_ring_depth", 8)
+            slot = getattr(self, "_dp_sync_ring_idx", 0) % depth
+            self._dp_sync_ring_idx = (slot + 1) % depth
+        ntnp_vec: Optional[torch.Tensor] = None
         if self._num_token_non_padded is not None:
-            self._num_token_non_padded.fill_(num_tokens)
-            forward_batch.num_token_non_padded = self._num_token_non_padded
+            if use_ring:
+                ntnp_vec = self._stage_ntnp_from_ring(num_tokens, device, slot)
+                forward_batch.num_token_non_padded = ntnp_vec
+            else:
+                self._num_token_non_padded.fill_(num_tokens)
+                forward_batch.num_token_non_padded = self._num_token_non_padded
         forward_batch.num_token_non_padded_cpu = num_tokens
         if not self._dp_moe_sync or batch.global_num_tokens is None:
             return
@@ -801,6 +858,47 @@ class DraftBlockProposer:
             )
         forward_batch.original_global_num_tokens_cpu = batch.global_num_tokens
         num_tokens = forward_batch.input_ids.numel()
+        if use_ring:
+            if ntnp_vec is not None:
+                forward_batch.global_num_token_non_padded = ntnp_vec[0]
+            elif enable_num_token_non_padded():
+                forward_batch.global_num_token_non_padded = self._stage_ntnp_from_ring(
+                    num_tokens, device, slot
+                )[0]
+            forward_batch.global_num_token_non_padded_cpu = num_tokens
+            forward_batch.global_num_tokens_cpu = gnt
+            forward_batch.global_num_tokens_for_logprob_cpu = gnt_logprob
+            n_gnt = len(gnt)
+            n_lp = len(gnt_logprob)
+            need = n_gnt + n_lp
+            gnt_host = getattr(self, "_dp_sync_gnt_host", None)
+            gnt_dev = getattr(self, "_dp_sync_gnt_dev", None)
+            gnt_cap = getattr(self, "_dp_sync_gnt_cap", 0)
+            depth = getattr(self, "_dp_sync_ring_depth", 8)
+            if (
+                gnt_host is None
+                or gnt_dev is None
+                or gnt_cap < need
+                or gnt_dev.device != torch.device(device)
+            ):
+                cap = max(need, 64)
+                pin = is_pin_memory_available(device)
+                gnt_host = torch.empty((depth, cap), dtype=torch.int64, pin_memory=pin)
+                gnt_dev = torch.empty((depth, cap), dtype=torch.int64, device=device)
+                self._dp_sync_gnt_host = gnt_host
+                self._dp_sync_gnt_dev = gnt_dev
+                self._dp_sync_gnt_cap = cap
+            h_row = gnt_host[slot, :need]
+            h_np = h_row.numpy()
+            if n_gnt:
+                h_np[:n_gnt] = gnt
+            if n_lp:
+                h_np[n_gnt:need] = gnt_logprob
+            d_row = gnt_dev[slot, :need]
+            d_row.copy_(h_row, non_blocking=True)
+            forward_batch.global_num_tokens_gpu = d_row[:n_gnt]
+            forward_batch.global_num_tokens_for_logprob_gpu = d_row[n_gnt:need]
+            return
         num_token_non_padded = _make_num_token_non_padded(num_tokens, device)
         if num_token_non_padded is not None:
             forward_batch.global_num_token_non_padded = num_token_non_padded

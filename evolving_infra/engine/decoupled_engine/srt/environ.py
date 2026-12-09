@@ -3235,6 +3235,15 @@ class Envs:
     # DP-gathered global_num_reqs (zero extra DP collective, zero 2-step host confidence lag)
     # and schedules per-request verify lengths on GPU from current-step fresh confidence.
     SGLANG_OPT_DSV41_RP_TOPT_SPEC = EnvStr("")
+    # Opt-in: keep exact bs*width buckets on uniform-full rp_topt tiers (preserving
+    # uniform fast paths in layout staging, fused compressor, and indexer), snap
+    # compacted rp_topt tiers to 16-token granularity, and cap run_ragged graph_bs
+    # to max_fit_bs instead of capturing per-integer bs graphs. Default off.
+    SGLANG_OPT_DSV41_RP_TOPT_FINE_BUCKETS = EnvBool(False)
+    # Opt-in: reuse a 8-slot pre-allocated pinned host + device buffer ring in
+    # DraftBlockProposer for num_token_non_padded and DP global_num_tokens H2D
+    # copies, eliminating 4 per-step CachingHostAllocator allocations. Default off.
+    SGLANG_OPT_DSV41_DSPARK_DRAFT_PINNED_RING = EnvBool(False)
     # DSpark online confidence-adaptive variable-length verification (adapted from
     # DeepInfer csrc/engine/mtp_varlen.hpp@a679bb8). Default off; requires
     # SGLANG_RAGGED_VERIFY_MODE=compact. Uses startup-profiled verify CUDA graph

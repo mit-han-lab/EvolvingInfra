@@ -904,20 +904,28 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 self.max_bs * self.captured_req_width,
             )
             first_bp_bs = sched.breakpoints[0][0]
+            fine_buckets = envs.SGLANG_OPT_DSV41_RP_TOPT_FINE_BUCKETS.get()
+            snap_step = 16 if fine_buckets else 32
             buckets_set: set[int] = set()
             # Keep exact bs * width below first breakpoint so small batches stay zero-pad.
+            # Under SGLANG_OPT_DSV41_RP_TOPT_FINE_BUCKETS, also keep exact bs * width on
+            # any uniform-full tier (preserving zero-pad uniform fast paths in layout
+            # staging, fused compressor, and indexer) and snap compacted tiers to 16 tokens.
             for bs in self.capture_bs:
+                full_t = bs * self.captured_req_width
                 if bs <= first_bp_bs:
-                    t = bs * self.captured_req_width
-                    if t <= max_cap:
-                        buckets_set.add(t)
+                    if full_t <= max_cap:
+                        buckets_set.add(full_t)
                 else:
                     t = sched.target_tokens_for(
                         bs, verify_num_draft_tokens=self.captured_req_width
                     )
-                    # Snap intermediate buckets to multiples of 32 for compact graph count.
-                    t32 = min(max_cap, ((t + 31) // 32) * 32)
-                    buckets_set.add(max(bs, t32))
+                    if fine_buckets and t == full_t:
+                        if full_t <= max_cap:
+                            buckets_set.add(full_t)
+                    else:
+                        tsnap = min(max_cap, ((t + snap_step - 1) // snap_step) * snap_step)
+                        buckets_set.add(max(bs, tsnap))
             for m in sched.extra_capture_buckets():
                 if m <= max_cap:
                     buckets_set.add(m)

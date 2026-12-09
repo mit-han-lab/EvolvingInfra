@@ -464,7 +464,17 @@ class DsparkSamplingAcceptGraph:
             target_logits_buf.shape[0] < need_rows
             or target_hidden_buf.shape[0] < need_rows
         ):
+            max_fit_bs = (
+                min(int(target_logits_buf.shape[0]), int(target_hidden_buf.shape[0]))
+                // stride
+            )
             if (
+                envs.SGLANG_OPT_DSV41_RP_TOPT_FINE_BUCKETS.get()
+                and max_fit_bs >= bs
+            ):
+                graph_bs = min(graph_bs, max_fit_bs)
+                need_rows = graph_bs * stride
+            elif (
                 graph_bs > bs
                 and target_logits_buf.shape[0] >= bs * stride
                 and target_hidden_buf.shape[0] >= bs * stride
