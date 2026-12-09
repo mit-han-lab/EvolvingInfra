@@ -235,6 +235,12 @@ roles:
       # Reduce per-step decode update_running_batch CPU overhead (NumPy writes into pinned length buffers,
       # reusable pinned keep_indices buffer ring in filter_batch, and page-aligned SWA eviction gating).
       SGLANG_OPT_DECODE_FAST_BATCH_PREP: 1
+      # Track 4 SpecPilot lossless DSpark decode defaults (verified on GB300 at c=3k..7k):
+      # in-place Markov W2 draft sampling, 8-slot pinned host+device DP sync ring, and
+      # fine-bucket rp_topt verify alignment (eliminating ~180+ redundant sampling-accept captures).
+      SGLANG_OPT_DSV41_DSPARK_INPLACE_MARKOV_W2: 1
+      SGLANG_OPT_DSV41_DSPARK_DRAFT_PINNED_RING: 1
+      SGLANG_OPT_DSV41_RP_TOPT_FINE_BUCKETS: 1
 router_args:
   - --pd-late-decode=off                   # late decode choice needs single-engine workers (no DP attention)
   # P placement: the preset's cost function, one candidate per (worker, DP rank), each rank with its own

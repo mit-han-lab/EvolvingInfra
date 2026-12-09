@@ -70,6 +70,9 @@ roles:
       # Stop redundant full-prompt write-through on Decode; share ONLY newly generated FULL output
       # pages asynchronously into Mooncake Shared L2 (skipping 5.7 MB/page SWA bloat).
       SGLANG_DECODE_DELTA_ONLY_OFFLOAD: 1
+      # Side-stream pinned D2H index staging, zero-copy P->D prompt_tail_hash handoff,
+      # coalesced batch_set_v2 delta offload, and single-TP check_hicache_events fast path
+      # are active automatically under Mooncake Shared L2 delta-only offload.
       SGLANG_MOONCAKE_LINKER_WHOLE_BATCH_LOAD: 1
       SGLANG_MOONCAKE_LINKER_SKIP_SWA: 1
       SGLANG_SWA_DELTA_R_CHECKPOINT: 1
