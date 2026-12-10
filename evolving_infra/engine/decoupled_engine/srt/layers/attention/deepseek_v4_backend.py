@@ -71,6 +71,7 @@ from decoupled_engine.srt.layers.attention.dsv4.indexer import C4IndexerBackendM
 from decoupled_engine.srt.layers.attention.dsv4.metadata import (
     _LARGE_INDEXER_QUERY_THRESHOLD,
     PagedIndexerMetadata,
+    Ragged2DIndexerPlan,
     copy_metadata,
     expand_index_page_table,
     maybe_copy_inplace,
@@ -1185,14 +1186,23 @@ class DSV4RawVerifyMetadata:
         self.seq_lens.copy_(other.seq_lens)
         self.out_cache_loc.copy_(other.out_cache_loc)
 
-        self.extend_seq_lens = other.extend_seq_lens
+        if self.extend_seq_lens is not None and other.extend_seq_lens is not None:
+            self.extend_seq_lens.copy_(other.extend_seq_lens)
+        else:
+            self.extend_seq_lens = other.extend_seq_lens
         self.seq_lens_cpu = other.seq_lens_cpu
         self.c128_compress_metadata = _copy_or_replace(
             self.c128_compress_metadata, other.c128_compress_metadata
         )
 
-        self.extend_start_loc = other.extend_start_loc
-        self.verify_lens = other.verify_lens
+        if self.extend_start_loc is not None and other.extend_start_loc is not None:
+            self.extend_start_loc.copy_(other.extend_start_loc)
+        else:
+            self.extend_start_loc = other.extend_start_loc
+        if self.verify_lens is not None and other.verify_lens is not None:
+            self.verify_lens.copy_(other.verify_lens)
+        else:
+            self.verify_lens = other.verify_lens
         self.total_verify_tokens = other.total_verify_tokens
 
 
@@ -1425,12 +1435,22 @@ class DeepseekV4AttnBackend(
     def glue_target_verify_metadata(self) -> str:
         # The static target verify prep reads the runner's slots and own buffers only;
         # host lengths, online c128 MTP, trtllm, a request window and CP are unaudited.
+        from decoupled_engine.srt.speculative.ragged_verify import (
+            online_mtp_varlen_enabled,
+            rp_topt_zero_lag_enabled,
+        )
+
         for bad, why in (
             (self.is_draft_runner, "a draft runner"),
             (self.needs_cpu_seq_lens, "host sequence lengths"),
             (self.trtllm_attn, "trtllm-gen attention"),
             (self.online_c128_mtp.enabled(), "online c128 MTP"),
-            (read_ragged_verify_mode() is not RaggedVerifyMode.STATIC, "ragged verify"),
+            (
+                read_ragged_verify_mode() is not RaggedVerifyMode.STATIC
+                and not rp_topt_zero_lag_enabled()
+                and not online_mtp_varlen_enabled(),
+                "ragged verify",
+            ),
             (self.token_to_kv_pool.request_window is not None, "a request window"),
             (get_parallel().attn_cp_size != 1, "context parallelism"),
         ):
@@ -1491,6 +1511,12 @@ class DeepseekV4AttnBackend(
             )
         # Invariants are checked in RaggedVerifyLayout.__post_init__; a device-side
         # check here would D2H-sync the host-free verify prep path.
+        if (
+            layout.bs == bs
+            and layout.cap is None
+            and layout.total_verify_tokens == layout.graph_num_tokens
+        ):
+            return layout
         layout = layout.padded_to_bucket(padded_bs=bs)
         return layout
 
@@ -1542,9 +1568,12 @@ class DeepseekV4AttnBackend(
         compress_ratio: int = 4,
         use_prefill_cuda_graph: bool = False,
         rows_per_request: int = 1,
+        query_indices: Optional[torch.Tensor] = None,
+        ragged_2d_spec: Optional[Tuple[torch.Tensor, torch.Tensor, int]] = None,
     ):
         page_table = core_attn_metadata.page_table
         index_page_size = 0
+        ragged_2d_plan: Optional[Ragged2DIndexerPlan] = None
         if compress_ratio == 4:
             c_seq_lens = core_attn_metadata.c4_topk_lengths_raw
         elif compress_ratio in (1, 2):
@@ -1558,6 +1587,50 @@ class DeepseekV4AttnBackend(
             index_page_size = self.token_to_kv_pool.get_index_k_page_size(
                 compress_ratio
             )
+            if ragged_2d_spec is not None:
+                from decoupled_engine.kernels.ops.attention.dsv4.ragged_2d_indexer import (
+                    build_ragged_2d_maps,
+                )
+
+                extend_seq_lens_2d, extend_start_loc_2d, stride_2d = ragged_2d_spec
+                slots_2d = int(extend_seq_lens_2d.shape[0])
+                req_to_compact, compact_to_2d, lens_2d_mqa, lens_2d_mask = (
+                    build_ragged_2d_maps(
+                        extend_seq_lens=extend_seq_lens_2d,
+                        extend_start_loc=extend_start_loc_2d,
+                        compact_seq_lens=c_seq_lens,
+                        stride=stride_2d,
+                    )
+                )
+                num_tok = int(c_seq_lens.shape[0])
+                req_full_pt = page_table.index_select(
+                    0,
+                    extend_start_loc_2d.clamp(min=0, max=max(num_tok - 1, 0)).to(
+                        torch.int64
+                    ),
+                )
+                page_table_req = expand_index_page_table(
+                    req_full_pt,
+                    full_page_size=self.page_size,
+                    compress_ratio=compress_ratio,
+                    index_page_size=index_page_size,
+                )
+                page_table_flat = (
+                    page_table_req.unsqueeze(1)
+                    .expand(slots_2d, stride_2d, -1)
+                    .reshape(slots_2d * stride_2d, -1)
+                    .contiguous()
+                )
+                ragged_2d_plan = Ragged2DIndexerPlan(
+                    slots=slots_2d,
+                    stride=stride_2d,
+                    req_to_compact=req_to_compact,
+                    compact_to_2d=compact_to_2d,
+                    lens_2d_mqa=lens_2d_mqa,
+                    lens_2d_mask=lens_2d_mask,
+                    page_table_req=page_table_req,
+                    page_table_flat=page_table_flat,
+                )
             page_table = expand_index_page_table(
                 page_table,
                 full_page_size=self.page_size,
@@ -1566,12 +1639,28 @@ class DeepseekV4AttnBackend(
             )
         else:
             raise ValueError(f"Unsupported indexer {compress_ratio = }")
+        use_topk_v2 = self.dsa_topk_backend.should_use_topk_v2() and not _is_xpu
+        if (
+            use_topk_v2
+            and envs.SGLANG_OPT_DSV41_INDEXER_BF16_CLEANUP.get()
+            and self.is_dsv41
+            and self.enable_deepseek_v4_fp4_indexer
+            and compress_ratio in (1, 2)
+        ):
+            from decoupled_engine.kernels.ops.attention.dsv4.index_logits import (
+                index_logits_dtype,
+            )
+
+            # SM100 BF16 FP4 indexer routes through topk_transform_paged_bf16,
+            # which does not consume plan_topk_v2's topk_metadata.
+            if index_logits_dtype() == torch.bfloat16:
+                use_topk_v2 = False
         return PagedIndexerMetadata(
             page_size=self.page_size,
             compressed_page_size=index_page_size or self.page_size // compress_ratio,
             page_table=page_table,
             compressed_seq_lens=c_seq_lens,
-            use_topk_v2=self.dsa_topk_backend.should_use_topk_v2() and not _is_xpu,
+            use_topk_v2=use_topk_v2,
             # The SM120 FP4 kernel schedules split_kv=128, while the generic
             # JIT metadata planner encodes split_kv=256.
             force_deep_gemm_metadata=(
@@ -1580,6 +1669,8 @@ class DeepseekV4AttnBackend(
             use_prefill_cuda_graph=use_prefill_cuda_graph,
             compress_ratio=compress_ratio,
             rows_per_request=rows_per_request,
+            query_indices=query_indices,
+            ragged_2d_plan=ragged_2d_plan,
         )
 
     def init_forward_metadata_decode(
@@ -1604,7 +1695,7 @@ class DeepseekV4AttnBackend(
         max_seq_len: int,
         req_pool_indices: torch.Tensor,
         seq_lens: torch.Tensor,
-        seq_lens_cpu: List[int],
+        seq_lens_cpu: Optional[List[int]],
         out_cache_loc: torch.Tensor,
         num_tokens: int,
         extend_seq_lens: torch.Tensor,
@@ -2257,10 +2348,16 @@ class DeepseekV4AttnBackend(
         block_size: int,
         dspark_swa_buffers: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> DSV4Metadata:
-        if seq_lens_cpu is None:
-            seq_lens_cpu_list = seq_lens.tolist()
-        else:
+        # The CUDA metadata kernels read the device lengths; only the CPU reference
+        # path reads host lengths. Reading CUDA lengths back would block the host on
+        # the previous step's GPU work every decode step and abort the draft metadata
+        # glue-graph capture (DSpark publishes no host lengths).
+        if seq_lens_cpu is not None:
             seq_lens_cpu_list = [int(x) for x in seq_lens_cpu.tolist()]
+        elif seq_lens.is_cuda:
+            seq_lens_cpu_list = None
+        else:
+            seq_lens_cpu_list = seq_lens.tolist()
         lengths = compute_uniform_extend_lengths(
             seq_lens=seq_lens,
             seq_lens_cpu=seq_lens_cpu_list,
@@ -2300,20 +2397,30 @@ class DeepseekV4AttnBackend(
         assert extend_seq_lens is not None
 
         is_ragged = raw_metadata.verify_lens is not None
-        if is_ragged:
+        use_ragged_1d_indexer = bool(
+            is_ragged and envs.SGLANG_OPT_DSV41_INDEXER_RAGGED_1D.get()
+        )
+        req_slot_indices_repeated: Optional[torch.Tensor] = None
+        if is_ragged and (
+            use_ragged_1d_indexer
+            or raw_metadata.total_verify_tokens != bs * num_draft_tokens
+        ):
             seq_lens = seq_lens + extend_seq_lens
             num_q_tokens = raw_metadata.total_verify_tokens
             assert num_q_tokens > 0, "ragged verify raw metadata is stale/empty"
-            seq_lens_casual, req_pool_indices_repeated = (
-                self._expand_prefill_casually_vectorized(
-                    num_tokens=num_q_tokens,
-                    seq_lens=seq_lens,
-                    extend_seq_lens=extend_seq_lens,
-                    extend_start_loc=raw_metadata.extend_start_loc,
-                    req_pool_indices=req_pool_indices,
-                    padded_num_tokens=out_cache_loc.shape[0],
-                )
+            expand_result = ExpandPrefillCausally.execute(
+                req_pool_indices=req_pool_indices,
+                seq_lens=seq_lens,
+                extend_seq_lens=extend_seq_lens,
+                extend_start_loc=raw_metadata.extend_start_loc,
+                seq_lens_cpu=None,
+                extend_seq_lens_cpu=None,
+                num_tokens=num_q_tokens,
+                padded_num_tokens=out_cache_loc.shape[0],
             )
+            seq_lens_casual = expand_result.seq_lens_casual
+            req_pool_indices_repeated = expand_result.req_pool_indices_repeated
+            req_slot_indices_repeated = expand_result.req_slot_indices_repeated
         else:
             seq_lens = seq_lens + self.speculative_num_draft_tokens
             num_q_tokens = num_draft_tokens * bs
@@ -2359,7 +2466,35 @@ class DeepseekV4AttnBackend(
         if c128_compress_metadata is None and self.has_c128:
             c128_compress_metadata = create(compress_ratio=128)
         low = core_attn_metadata.low_ratios
-        rows_per_request = 1 if is_ragged else num_draft_tokens
+        # Compact uniform tiers (sum == bs * num_draft_tokens with each row <= num_draft_tokens)
+        # have every slot at exact width num_draft_tokens, preserving dense indexer grouping.
+        # Under SGLANG_OPT_DSV41_INDEXER_RAGGED_1D, every ragged verify tier keeps
+        # rows_per_request=1 and groups consecutive rows by req_slot_indices_repeated.
+        rows_per_request = (
+            1
+            if use_ragged_1d_indexer
+            else (
+                num_draft_tokens
+                if (not is_ragged or num_q_tokens == bs * num_draft_tokens)
+                else 1
+            )
+        )
+        indexer_query_indices = (
+            req_slot_indices_repeated if use_ragged_1d_indexer else None
+        )
+        use_ragged_2d_pad = bool(
+            is_ragged
+            and not use_ragged_1d_indexer
+            and envs.SGLANG_OPT_DSV41_INDEXER_RAGGED_2D_PAD.get()
+            and num_draft_tokens > 1
+            and num_q_tokens != bs * num_draft_tokens
+            and raw_metadata.extend_start_loc is not None
+        )
+        ragged_2d_spec = (
+            (extend_seq_lens, raw_metadata.extend_start_loc, num_draft_tokens)
+            if use_ragged_2d_pad
+            else None
+        )
         return DSV4Metadata(
             core_attn_metadata,
             indexer_metadata,
@@ -2369,6 +2504,8 @@ class DeepseekV4AttnBackend(
                     compress_ratio=1,
                     rows_per_request=rows_per_request,
                     use_prefill_cuda_graph=graph_backed,
+                    query_indices=indexer_query_indices,
+                    ragged_2d_spec=ragged_2d_spec,
                 )
                 if 1 in low
                 else None
@@ -2379,6 +2516,8 @@ class DeepseekV4AttnBackend(
                     compress_ratio=2,
                     rows_per_request=rows_per_request,
                     use_prefill_cuda_graph=graph_backed,
+                    query_indices=indexer_query_indices,
+                    ragged_2d_spec=ragged_2d_spec,
                 )
                 if 2 in low
                 else None
@@ -2588,12 +2727,18 @@ class DeepseekV4AttnBackend(
                     ).to(torch.int32)
                 )
 
-            # Refresh low-ratio source metadata from the live decode inputs.
-            if (
-                metadata.core_metadata.low_ratios
-                and forward_batch.forward_mode.is_decode()
+            # Refresh low-ratio source metadata from the live decode / compact-verify inputs.
+            if metadata.core_metadata.low_ratios and (
+                forward_batch.forward_mode.is_decode()
+                or (
+                    forward_batch.forward_mode.is_target_verify()
+                    and not self.is_dspark_draft
+                    and resolve_ragged_verify_layout(forward_batch) is not None
+                )
             ):
-                metadata.low_ratio_req_indices = token_req_indices(forward_batch)
+                metadata.low_ratio_req_indices = token_req_indices(
+                    forward_batch, num_tokens=forward_batch.positions.shape[0]
+                )
                 metadata.low_ratio_pos_i64 = forward_batch.positions.to(torch.int64)
 
             if (
@@ -3127,6 +3272,17 @@ class DeepseekV4AttnBackend(
             and not is_cp_active(forward_batch)
             and not self.mega_attn
         )
+        # SWA branch replay: a request reads no SWA below its swa_valid_start.
+        swa_floor = None
+        floors = getattr(forward_batch, "swa_valid_starts", None)
+        if floors is not None and request_layout is None:
+            # DP padding may add requests past the real ones; they get 0.
+            padding = [0] * (forward_batch.seq_lens.shape[0] - len(floors))
+            swa_floor = async_h2d(
+                list(floors) + padding,
+                dtype=torch.int32,
+                device=forward_batch.seq_lens.device,
+            )
         return SparsePrefillChunkCache.build(
             seq_lens=forward_batch.seq_lens.to(torch.int32),
             extend_seq_lens=extend_seq_lens.to(torch.int32),
@@ -3148,6 +3304,7 @@ class DeepseekV4AttnBackend(
             workspace_budget_rows=getattr(
                 self.sparse_prefill_kv_buffer, "budget_rows", 0
             ),
+            swa_floor=swa_floor,
         )
 
     @staticmethod
@@ -3163,6 +3320,18 @@ class DeepseekV4AttnBackend(
         if keep is None:
             return loc.clone() if own_buffer else loc
         return torch.zeros_like(loc).index_copy_(0, keep, loc[keep])
+
+    def _paged_swa_row_floor(
+        self, forward_batch: ForwardBatch
+    ) -> Optional[torch.Tensor]:
+        """An extend's per-row floor of the paged SWA window (SWA branch replay:
+        Req.swa_valid_start), padded with 0 to the extend's padded rows; None
+        without one. The request window reads the encoder replay fold's floor
+        in make_core_attn_metadata instead."""
+        floor = forward_batch.encoder_swa_row_floor
+        if floor is None or self.token_to_kv_pool.request_window is not None:
+            return None
+        return _pad_rows(floor, num_rows=forward_batch.out_cache_loc.shape[0])
 
     def _build_forward_metadata(
         self,
@@ -3277,6 +3446,7 @@ class DeepseekV4AttnBackend(
                 need_compress=True,
                 use_prefill_cuda_graph=use_prefill_cuda_graph,
                 forward_batch=forward_batch,
+                swa_replay_start=self._paged_swa_row_floor(forward_batch),
             )
             self._snapshot_low_ratio_k_slots(
                 forward_batch, metadata, publish_rows=not use_prefill_cuda_graph
@@ -3542,6 +3712,10 @@ class DeepseekV4AttnBackend(
         """Runs on every ratio 1/2 layer before its attention."""
         if forward_batch.forward_mode.is_idle():
             return
+        if run_compressor and hasattr(layer.indexer, "stash_head_weights"):
+            # Only this forward's compressor may hand the indexer head weights
+            # (_low_ratio_compress_fused); nothing from an earlier forward.
+            layer.indexer.stash_head_weights(None)
         if forward_batch.encoder_swa_replay:
             run_compressor = False
         if layer.layer_id == self.tail_source_kv_layer_id:
@@ -3687,6 +3861,36 @@ class DeepseekV4AttnBackend(
                 layer, x, req, pos, draft_len=self.speculative_num_draft_tokens
             )
         elif (
+            forward_batch.forward_mode.is_target_verify()
+            and not self.is_dspark_draft
+            and layer.compress_ratio in (1, 2)
+            and layer.compressor.use_fused_compress
+            and read_ragged_verify_mode() is RaggedVerifyMode.COMPACT
+            and resolve_ragged_verify_layout(forward_batch) is not None
+        ):
+            ragged_layout = resolve_ragged_verify_layout(forward_batch)
+            if (
+                self.speculative_num_draft_tokens is not None
+                and self.speculative_num_draft_tokens > 1
+                and x.shape[0]
+                == forward_batch.batch_size * self.speculative_num_draft_tokens
+            ):
+                self._low_ratio_compress_fused(
+                    layer, x, req, pos, draft_len=self.speculative_num_draft_tokens
+                )
+            else:
+                self._low_ratio_compress_fused(
+                    layer,
+                    x,
+                    req,
+                    pos,
+                    extend_offsets=(
+                        ragged_layout.qo_indptr_device[:-1],
+                        ragged_layout.verify_lens,
+                    ),
+                    allow_merged_weights=True,
+                )
+        elif (
             layer.compressor.use_fused_compress
             and forward_batch.forward_mode.is_extend_without_speculative()
             and forward_batch.extend_start_loc is not None
@@ -3778,7 +3982,16 @@ class DeepseekV4AttnBackend(
         )
 
     def _low_ratio_compress_fused(
-        self, layer, x, req, pos, *, draft_len=1, extend_offsets=None, projected=None
+        self,
+        layer,
+        x,
+        req,
+        pos,
+        *,
+        draft_len=1,
+        extend_offsets=None,
+        projected=None,
+        allow_merged_weights: bool = False,
     ) -> None:
         """Decode or target-verify; an extend batch passes ``extend_offsets``, the int32
         (first row, row count) of each request. ``projected`` is the compressor's
@@ -3796,6 +4009,17 @@ class DeepseekV4AttnBackend(
         core = self.forward_metadata.core_metadata
         compressor = layer.compressor
         layer_id = layer.layer_id
+        if (
+            projected is None
+            and (extend_offsets is None or allow_merged_weights)
+            and getattr(compressor, "merged_weight", None) is not None
+            and layer.indexer is not None
+        ):
+            # Decode / verify: one GEMM also makes the indexer's head weights, which its
+            # scoring on this stream takes next (merge_index_head_weights). The kernels
+            # below read the projection's columns in place.
+            projected, head_weights = compressor.project_with_index_head_weights(x)
+            layer.indexer.stash_head_weights(head_weights)
         # Contiguous complex64 freqs_cis gives a real/imag-interleaved view without copying.
         freqs_cis = torch.view_as_real(layer.freqs_cis).flatten(-2)
         kv_cache = pool.get_extra_key_buffer(layer_id)

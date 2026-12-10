@@ -23,8 +23,44 @@
 
 use std::fmt;
 
-use serde::de::{self, Deserializer, IgnoredAny, SeqAccess, Visitor};
+use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
+
+/// Logical KV cache storage tier carried on incoming KV events.
+///
+/// * [`KvTier::L1`] — hot GPU HBM on a specific DP rank (`0 ms` restore/pull).
+/// * [`KvTier::L2`] — shared host CPU pinned DRAM pool (fast direct-to-GPU pull).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KvTier {
+    L1,
+    L2,
+}
+
+impl KvTier {
+    /// Parse a tier or SGLang `medium` label case-insensitively.
+    pub fn parse_label(label: &str) -> Option<Self> {
+        if label.eq_ignore_ascii_case("l1")
+            || label.eq_ignore_ascii_case("gpu")
+            || label.eq_ignore_ascii_case("hbm")
+        {
+            Some(Self::L1)
+        } else if label.eq_ignore_ascii_case("l2")
+            || label.eq_ignore_ascii_case("cpu_pinned")
+            || label.eq_ignore_ascii_case("cpu")
+            || label.eq_ignore_ascii_case("dram")
+            || label.eq_ignore_ascii_case("host")
+        {
+            Some(Self::L2)
+        } else {
+            None
+        }
+    }
+
+    /// True when this block is resident in hot GPU L1 (HBM).
+    pub fn is_gpu_l1(self) -> bool {
+        matches!(self, Self::L1)
+    }
+}
 
 /// Top-level batch payload published by SGLang.
 ///
@@ -76,6 +112,20 @@ pub struct BlockStored {
     /// Optional in the Python schema (`= None` default), so it may be
     /// omitted entirely under `omit_defaults`.
     pub medium: Option<String>,
+    /// Optional explicit L1/L2 tier parsed from trailing event metadata
+    /// (`{"tier": "l1"|"l2"}` / `{"is_gpu_l1": bool}` / string / bool).
+    /// Absent on legacy wire frames; use [`Self::resolved_tier`] to fall
+    /// back to `medium`.
+    pub tier: Option<KvTier>,
+}
+
+impl BlockStored {
+    /// Effective L1/L2 tier, preferring explicit `tier` metadata and
+    /// falling back to `medium` (`"GPU"` -> L1, `"CPU_PINNED"` -> L2).
+    pub fn resolved_tier(&self) -> Option<KvTier> {
+        self.tier
+            .or_else(|| self.medium.as_deref().and_then(KvTier::parse_label))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -83,6 +133,17 @@ pub struct BlockRemoved {
     pub block_hashes: Vec<i64>,
     /// Same semantics as [`BlockStored::medium`].
     pub medium: Option<String>,
+    /// Optional explicit L1/L2 tier metadata (see [`BlockStored::tier`]).
+    pub tier: Option<KvTier>,
+}
+
+impl BlockRemoved {
+    /// Effective L1/L2 tier, preferring explicit `tier` metadata and
+    /// falling back to `medium`.
+    pub fn resolved_tier(&self) -> Option<KvTier> {
+        self.tier
+            .or_else(|| self.medium.as_deref().and_then(KvTier::parse_label))
+    }
 }
 
 /// Maximum number of block hashes a single decoded `BlockStored` /
@@ -335,6 +396,78 @@ impl<'de> Deserialize<'de> for BoundedU32Vec {
 // compatibility.
 // ---------------------------------------------------------------------------
 
+/// Optional trailing event field that may carry L1/L2 tier metadata without
+/// breaking forward compatibility with unknown trailing fields (such as
+/// `component_types` arrays or salt-only maps).
+struct TierMetadataSlot(Option<KvTier>);
+
+impl<'de> Deserialize<'de> for TierMetadataSlot {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = TierMetadataSlot;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("an optional tier metadata value (map, string, bool, or ignored)")
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(TierMetadataSlot(None))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(TierMetadataSlot(None))
+            }
+            fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(TierMetadataSlot(Some(if v {
+                    KvTier::L1
+                } else {
+                    KvTier::L2
+                })))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(TierMetadataSlot(KvTier::parse_label(v)))
+            }
+            fn visit_i64<E: de::Error>(self, _v: i64) -> Result<Self::Value, E> {
+                Ok(TierMetadataSlot(None))
+            }
+            fn visit_u64<E: de::Error>(self, _v: u64) -> Result<Self::Value, E> {
+                Ok(TierMetadataSlot(None))
+            }
+            fn visit_f64<E: de::Error>(self, _v: f64) -> Result<Self::Value, E> {
+                Ok(TierMetadataSlot(None))
+            }
+            fn visit_bytes<E: de::Error>(self, _v: &[u8]) -> Result<Self::Value, E> {
+                Ok(TierMetadataSlot(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(TierMetadataSlot(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut found: Option<KvTier> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "tier" {
+                        let slot: TierMetadataSlot = map.next_value()?;
+                        if slot.0.is_some() {
+                            found = slot.0;
+                        }
+                    } else if key == "is_gpu_l1" {
+                        let slot: TierMetadataSlot = map.next_value()?;
+                        if found.is_none() && slot.0.is_some() {
+                            found = slot.0;
+                        }
+                    } else {
+                        let _: IgnoredAny = map.next_value()?;
+                    }
+                }
+                Ok(TierMetadataSlot(found))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
 impl<'de> Deserialize<'de> for KvEventBatch {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -416,7 +549,15 @@ impl<'de> Deserialize<'de> for KvCacheEvent {
                         let lora_id: Option<i64> = seq.next_element()?.unwrap_or(None);
                         // `medium` defaults to None and may be omitted.
                         let medium: Option<String> = seq.next_element()?.unwrap_or(None);
-                        while seq.next_element::<IgnoredAny>()?.is_some() {}
+                        // Optional trailing metadata slots may carry explicit
+                        // L1/L2 tier info (`{"tier": "l1"|"l2"}`, `{"is_gpu_l1": bool}`,
+                        // string, or bool) alongside other forward-compat fields.
+                        let mut tier: Option<KvTier> = None;
+                        while let Some(slot) = seq.next_element::<TierMetadataSlot>()? {
+                            if tier.is_none() {
+                                tier = slot.0;
+                            }
+                        }
                         Ok(KvCacheEvent::BlockStored(BlockStored {
                             block_hashes: block_hashes.0,
                             parent_block_hash,
@@ -424,6 +565,7 @@ impl<'de> Deserialize<'de> for KvCacheEvent {
                             block_size,
                             lora_id,
                             medium,
+                            tier,
                         }))
                     }
                     "BlockRemoved" => {
@@ -431,10 +573,16 @@ impl<'de> Deserialize<'de> for KvCacheEvent {
                             .next_element()?
                             .ok_or_else(|| de::Error::missing_field("block_hashes"))?;
                         let medium: Option<String> = seq.next_element()?.unwrap_or(None);
-                        while seq.next_element::<IgnoredAny>()?.is_some() {}
+                        let mut tier: Option<KvTier> = None;
+                        while let Some(slot) = seq.next_element::<TierMetadataSlot>()? {
+                            if tier.is_none() {
+                                tier = slot.0;
+                            }
+                        }
                         Ok(KvCacheEvent::BlockRemoved(BlockRemoved {
                             block_hashes: block_hashes.0,
                             medium,
+                            tier,
                         }))
                     }
                     "AllBlocksCleared" => {
@@ -1028,6 +1176,68 @@ mod tests {
                 assert_eq!(cap, MAX_HASHES_PER_EVENT);
             }
             other => panic!("expected PayloadTooLarge, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decodes_optional_l1_l2_tier_metadata_and_medium_fallback() {
+        // 1. Explicit trailing map {"tier": "l1", "cache_salt": "s1"} overrides absent medium.
+        let mut ev_l1 = Vec::new();
+        write_event_array(&mut ev_l1, "BlockStored", 8);
+        write_i64_array(&mut ev_l1, &[101]);
+        mp::write_nil(&mut ev_l1).unwrap();
+        write_u32_array(&mut ev_l1, &[1, 2]);
+        mp::write_uint(&mut ev_l1, 64).unwrap();
+        mp::write_nil(&mut ev_l1).unwrap();
+        mp::write_nil(&mut ev_l1).unwrap(); // medium = None
+        mp::write_map_len(&mut ev_l1, 2).unwrap();
+        mp::write_str(&mut ev_l1, "cache_salt").unwrap();
+        mp::write_str(&mut ev_l1, "s1").unwrap();
+        mp::write_str(&mut ev_l1, "tier").unwrap();
+        mp::write_str(&mut ev_l1, "l1").unwrap();
+
+        // 2. Explicit trailing map {"is_gpu_l1": false} -> L2.
+        let mut ev_l2 = Vec::new();
+        write_event_array(&mut ev_l2, "BlockRemoved", 4);
+        write_i64_array(&mut ev_l2, &[101]);
+        mp::write_nil(&mut ev_l2).unwrap();
+        mp::write_map_len(&mut ev_l2, 1).unwrap();
+        mp::write_str(&mut ev_l2, "is_gpu_l1").unwrap();
+        mp::write_bool(&mut ev_l2, false).unwrap();
+
+        // 3. Legacy event with only medium = "CPU_PINNED" -> resolved_tier() == Some(L2).
+        let mut ev_legacy_cpu = Vec::new();
+        write_event_array(&mut ev_legacy_cpu, "BlockStored", 7);
+        write_i64_array(&mut ev_legacy_cpu, &[202]);
+        mp::write_nil(&mut ev_legacy_cpu).unwrap();
+        write_u32_array(&mut ev_legacy_cpu, &[3, 4]);
+        mp::write_uint(&mut ev_legacy_cpu, 64).unwrap();
+        mp::write_nil(&mut ev_legacy_cpu).unwrap();
+        mp::write_str(&mut ev_legacy_cpu, "CPU_PINNED").unwrap();
+
+        let bytes = build_batch_bytes(1.0, &[ev_l1, ev_l2, ev_legacy_cpu], Some(0), true);
+        let batch = decode_event_batch(&bytes).expect("decode L1/L2 events");
+        assert_eq!(batch.events.len(), 3);
+        match &batch.events[0] {
+            KvCacheEvent::BlockStored(b) => {
+                assert_eq!(b.tier, Some(KvTier::L1));
+                assert_eq!(b.resolved_tier(), Some(KvTier::L1));
+            }
+            other => panic!("expected BlockStored, got {other:?}"),
+        }
+        match &batch.events[1] {
+            KvCacheEvent::BlockRemoved(b) => {
+                assert_eq!(b.tier, Some(KvTier::L2));
+                assert_eq!(b.resolved_tier(), Some(KvTier::L2));
+            }
+            other => panic!("expected BlockRemoved, got {other:?}"),
+        }
+        match &batch.events[2] {
+            KvCacheEvent::BlockStored(b) => {
+                assert_eq!(b.tier, None);
+                assert_eq!(b.resolved_tier(), Some(KvTier::L2));
+            }
+            other => panic!("expected BlockStored, got {other:?}"),
         }
     }
 }

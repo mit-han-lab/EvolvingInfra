@@ -28,7 +28,6 @@ from transformers import PretrainedConfig
 from transformers.utils import cached_file
 
 from decoupled_engine.srt.arg_groups.overrides import resolving_view
-from decoupled_engine.srt.configs.bailing_hybrid import is_bailing_multi_gate_enabled
 from decoupled_engine.srt.configs.embedding_model_spec import resolve_embedding_model_spec
 from decoupled_engine.srt.configs.linear_attn_model_registry import get_linear_attn_config
 from decoupled_engine.srt.environ import envs
@@ -106,12 +105,9 @@ def _quant_config_to_dict(quant_config):
 def requires_mm_token_modalities(
     model_architectures: Optional[List[str]], hf_text_config: PretrainedConfig
 ) -> bool:
-    """Whether a Bailing multimodal wrapper uses modality-specific routers."""
-    return bool(
-        model_architectures
-        and any(arch in BAILING_MULTI_GATE_MM_ARCHS for arch in model_architectures)
-        and is_bailing_multi_gate_enabled(hf_text_config)
-    )
+    """Whether a multimodal wrapper uses modality-specific routers."""
+    del model_architectures, hf_text_config
+    return False
 
 
 def unwrap_modelopt_quantization_config(quant_config: dict) -> dict:
@@ -1029,25 +1025,6 @@ class ModelConfig:
             self.hf_config = self.hf_text_config
             self.hf_config.architectures = ["GlmMoeDsaForCausalLM"]
 
-        from decoupled_engine.srt.configs.dots3 import Dots3Config
-
-        if is_draft_model and isinstance(self.hf_text_config, Dots3Config):
-            self.hf_config.architectures[0] = (
-                self.hf_text_config.configure_draft_model()
-            )
-
-        if (
-            is_draft_model
-            and self.speculative_algorithm == "DSPARK"
-            and self.hf_config.architectures[0] == "DSparkMiniMaxDraftModel"
-        ):
-            from decoupled_engine.srt.configs.minimax_vl import configure_minimax_m3_dspark
-
-            self.hf_config = configure_minimax_m3_dspark(self.hf_config)
-            self.hf_text_config = self.hf_config
-            if self.is_draft_quantization_explicit and self.quantization is None:
-                self.hf_config.quantization_config = None
-
         if is_draft_model and self.hf_config.architectures[0] in [
             "DeepseekV3ForCausalLM",
             "DeepseekV32ForCausalLM",
@@ -1348,8 +1325,6 @@ class ModelConfig:
         self.hf_config.context_len = self.context_len
 
     def _derive_model_shapes(self):
-        from decoupled_engine.srt.configs.dots3 import Dots3Config
-
         # Pure SSM models have no attention heads; use head_dim == 0 so the
         # KV-cell size is 0 rather than a division on a missing head count.
         is_pure_ssm = any(
@@ -1419,12 +1394,8 @@ class ModelConfig:
             self.qk_nope_head_dim = self.hf_text_config.qk_nope_head_dim
             self.qk_rope_head_dim = self.hf_text_config.qk_rope_head_dim
             self.v_head_dim = self.hf_text_config.v_head_dim
-            if isinstance(self.hf_text_config, Dots3Config):
-                self.swa_kv_lora_rank = self.hf_text_config.swa_kv_lora_rank
-                self.swa_qk_rope_head_dim = self.hf_text_config.swa_qk_rope_head_dim
-            else:
-                self.swa_kv_lora_rank = self.kv_lora_rank
-                self.swa_qk_rope_head_dim = self.qk_rope_head_dim
+            self.swa_kv_lora_rank = self.kv_lora_rank
+            self.swa_qk_rope_head_dim = self.qk_rope_head_dim
             self.index_head_dim = (
                 get_dsa_index_head_dim(self.hf_text_config)
                 if is_deepseek_dsa(self.hf_text_config)

@@ -174,11 +174,26 @@ class Schedule(msgspec.Struct):
                 "Each tail is one sliding window plus one page. Default: 4 x "
                 "max_running_requests per attention-DP rank, multiplied by "
                 "num_layers // draft_layers under encoder SWA bounded replay with "
-                "DSpark (only draft layers are paged there); 0 when the radix "
-                "cache is disabled."
+                "DSpark (only draft layers are paged there), or the "
+                "--swa-prefix-tails-from-pool rule; 0 when the radix cache is "
+                "disabled."
             ),
         ),
     ] = None
+    swa_prefix_tails_from_pool: A[
+        bool,
+        Arg(
+            help=(
+                "Without --swa-prefix-tails, keep room for one SWA prefix tail per "
+                "chunked_prefill_size tokens of the full KV pool, at least the "
+                "default count. The tails' bytes come out of the full pool, and "
+                "both sizes are solved together. For workers that serve prefill "
+                "legs: a cached prefix is reusable only while its tail holds SWA, "
+                "and the request-cap default keeps tails for a small part of what "
+                "the full pool holds."
+            ),
+        ),
+    ] = False
     disable_hybrid_swa_memory: A[
         bool, Arg(help="Disable the hybrid SWA memory pool.", resolvable=True)
     ] = False

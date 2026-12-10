@@ -31,14 +31,15 @@
 //! the queue (drop guard). Trace: `queue` on each reserve event, `queue_drop`,
 //! `queue_lead_sample` and the one-second `queue_stats`.
 
+use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use serde_json::{json, Value};
-use tokio::sync::{oneshot, Notify};
+use tokio::sync::oneshot;
 
 use super::{restrict_to_pool, CostFunction, HINT_LOG_POLICY};
 use crate::config::GlobalQueueConfig;
@@ -51,6 +52,16 @@ use crate::workers::Worker;
 
 /// The pass period while nothing is held.
 const IDLE_TICK: Duration = Duration::from_secs(1);
+
+/// Maximum releases committed under one lock acquisition per batch iteration
+/// (saturates all 24 DP ranks in ONE pass while keeping mutex critical sections
+/// short so Tokio HTTP workers never experience lock-convoy jitter).
+const BATCH_RELEASE_MAX: usize = 32;
+
+/// Queues at or below this length sweep closed oneshot receivers on every pass;
+/// larger queues sweep on `TICK`/`STARVATION` while `Guard::drop` removes
+/// disconnected clients immediately in `O(1)`.
+const TAKE_CLOSED_SMALL_QUEUE: usize = 256;
 
 /// Release triggers (bits), named as the cost function queue names them.
 const ARRIVAL: u8 = 1;
@@ -87,12 +98,13 @@ pub(super) fn chunk_of(worker: &Worker) -> (u64, &'static str) {
         .map_or((CHUNK_TOKENS, "default"), |c| (c, "server_info"))
 }
 
-/// The class of one request: (bound, h1, h2, C, C source, owner URL). The
-/// owner is the P with the largest local hit (the first one of the pool on a
-/// tie); its chunk decides. A request without a hit is free.
+/// The class of one request: (bound, h1, h2, C, C source, owner slot). The
+/// owner is the slot with the largest local hit (the first one of the pool on a
+/// tie); its chunk decides (`chunks`: each slot's chunk, [`CostFunction::slot_chunks`]).
+/// A request without a hit is free.
 pub(super) fn classify(
     candidates: &[Candidate],
-    pool: &[Arc<Worker>],
+    chunks: &[(String, (u64, &'static str))],
     tokens: u64,
 ) -> (bool, u64, u64, u64, &'static str, Option<String>) {
     let hits: Vec<u64> = candidates.iter().map(|c| c.local_hit.min(tokens)).collect();
@@ -103,9 +115,9 @@ pub(super) fn classify(
         .map(|c| c.worker_url.clone());
     let (chunk, source) = owner
         .as_deref()
-        .and_then(|url| pool.iter().find(|w| w.url == url))
-        .or_else(|| pool.first())
-        .map_or((CHUNK_TOKENS, "default"), |w| chunk_of(w));
+        .and_then(|key| chunks.iter().find(|(slot, _)| slot == key))
+        .or_else(|| chunks.first())
+        .map_or((CHUNK_TOKENS, "default"), |(_, chunk)| *chunk);
     (
         crate::global_queue::bound_to_owner(&hits, chunk),
         h1,
@@ -114,6 +126,16 @@ pub(super) fn classify(
         source,
         owner,
     )
+}
+
+/// Coalesced wakeup state shared between producers and the dedicated OS
+/// dispatcher thread. Held behind an `Arc` so the dispatcher can drop its
+/// `Arc<CostFunction>` before parking on the condvar (preventing any reference
+/// cycle and guaranteeing instant thread shutdown when `GlobalQueue` drops).
+#[derive(Default)]
+struct WakeState {
+    pending: u8,
+    shutdown: bool,
 }
 
 /// The queue state of one cost function.
@@ -128,8 +150,8 @@ pub(super) struct GlobalQueue {
     /// T_react of a P before its first sample: poll period + 500 ms.
     pub(super) fallback_react_s: f64,
     state: Mutex<QueueState>,
-    notify: Notify,
-    pending: AtomicU8,
+    wake: Arc<(Mutex<WakeState>, Condvar)>,
+    dispatcher_started: AtomicBool,
     passes: AtomicU64,
     /// The healthy P-role pool at each step (set by the runtime at start).
     pool: std::sync::OnceLock<Box<dyn Fn() -> Vec<Arc<Worker>> + Send + Sync>>,
@@ -148,6 +170,13 @@ pub(super) struct GlobalQueue {
     next_pool: Mutex<Option<Vec<Arc<Worker>>>>,
 }
 
+impl Drop for GlobalQueue {
+    fn drop(&mut self) {
+        self.wake.0.lock().shutdown = true;
+        self.wake.1.notify_one();
+    }
+}
+
 impl std::fmt::Debug for GlobalQueue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GlobalQueue")
@@ -159,16 +188,133 @@ impl std::fmt::Debug for GlobalQueue {
 
 #[derive(Default)]
 struct QueueState {
-    /// The held requests in arrival order.
+    /// Held requests (unordered under `swap_remove`; arrival tie-break uses
+    /// monotonic `Held::id`).
     entries: Vec<Held>,
+    /// Compact 40-byte per-entry scoring metadata kept in exact 1-to-1
+    /// lockstep with `entries` (so `Q = 8,000+` scans stay L2-cache resident
+    /// with zero `Vec<QueueHeld>` allocation).
+    meta: Vec<crate::prefill_work::QueueScoreMeta>,
+    /// `O(1)` lookup from `Held::id` to its current index in `entries`.
+    id_to_idx: HashMap<u64, usize>,
+    /// `O(1)` RID deduplication set for currently held requests.
+    rids: HashSet<String>,
+    /// Running sum of `entry.tokens` across `entries` (`O(1)` stats).
+    held_input_tokens: u128,
+    /// Running sum of `entry.min_uncached` across `entries` (`O(1)` stats).
+    held_uncached_tokens: u128,
+    /// Earliest `arrived` instant among currently held entries (`O(1)` read).
+    oldest_arrived: Option<Instant>,
     next_id: u64,
+    /// Monotonic watermark: any entry with `id >= seen_through_id` has not yet
+    /// been evaluated by a release pass (`arrival_pass = id >= seen_through_id`,
+    /// updated in `O(1)` at pass completion).
+    seen_through_id: u64,
     counters: Counters,
-    /// The uncached tokens of the held requests on their plain cost-function choice
-    /// at the last step.
+    /// The uncached tokens of the held requests at the last step.
     last_queue_tokens: u128,
     /// The step pool of the last pass (URLs): a P that is not in it joined
     /// the pool (role switch, drain end, breaker close).
     pool_urls: Vec<String>,
+    /// Compute-time deficit credit (seconds) for oldest-first FIFO fair-share
+    /// draining under Router v2 SPTF / explicit-quota policies.
+    fifo_credit_s: f64,
+}
+
+impl QueueState {
+    fn push_held(&mut self, entry: Held) {
+        let idx = self.entries.len();
+        self.id_to_idx.insert(entry.id, idx);
+        if let Some(rid) = &entry.rid {
+            self.rids.insert(rid.clone());
+        }
+        self.held_input_tokens += u128::from(entry.tokens);
+        self.held_uncached_tokens += u128::from(entry.min_uncached);
+        self.oldest_arrived = Some(match self.oldest_arrived {
+            Some(old) => old.min(entry.arrived),
+            None => entry.arrived,
+        });
+        self.meta.push(crate::prefill_work::QueueScoreMeta {
+            arrival_id: entry.id,
+            arrived: entry.arrived,
+            input_tokens: entry.tokens,
+            max_expected_hit: entry.max_expected_hit,
+        });
+        self.entries.push(entry);
+    }
+
+    /// `O(1)` swap-remove returning `(removed, was_oldest)`. Caller must invoke
+    /// `recompute_oldest_arrived` once after removing a batch if any returned
+    /// `was_oldest == true`.
+    fn swap_remove_held_defer_oldest(&mut self, idx: usize) -> (Held, bool) {
+        let removed = self.entries.swap_remove(idx);
+        self.meta.swap_remove(idx);
+        self.id_to_idx.remove(&removed.id);
+        if idx < self.entries.len() {
+            let moved_id = self.entries[idx].id;
+            self.id_to_idx.insert(moved_id, idx);
+        }
+        if let Some(rid) = &removed.rid {
+            self.rids.remove(rid);
+        }
+        self.held_input_tokens = self
+            .held_input_tokens
+            .saturating_sub(u128::from(removed.tokens));
+        self.held_uncached_tokens = self
+            .held_uncached_tokens
+            .saturating_sub(u128::from(removed.min_uncached));
+        let was_oldest = self.oldest_arrived == Some(removed.arrived);
+        if self.entries.is_empty() {
+            self.oldest_arrived = None;
+            self.fifo_credit_s = 0.0;
+        }
+        (removed, was_oldest)
+    }
+
+    fn recompute_oldest_arrived(&mut self) {
+        self.oldest_arrived = self.meta.iter().map(|m| m.arrived).min();
+    }
+
+    fn swap_remove_held(&mut self, idx: usize) -> Held {
+        let (removed, was_oldest) = self.swap_remove_held_defer_oldest(idx);
+        if was_oldest && !self.entries.is_empty() {
+            self.recompute_oldest_arrived();
+        }
+        removed
+    }
+
+    fn drain_all_held(&mut self) -> Vec<Held> {
+        self.meta.clear();
+        self.id_to_idx.clear();
+        self.rids.clear();
+        self.held_input_tokens = 0;
+        self.held_uncached_tokens = 0;
+        self.oldest_arrived = None;
+        self.last_queue_tokens = 0;
+        self.fifo_credit_s = 0.0;
+        std::mem::take(&mut self.entries)
+    }
+
+    /// Remove all held entries whose receiver has dropped, in `O(Q)` via
+    /// `swap_remove`.
+    fn take_closed(&mut self) -> Vec<Held> {
+        let mut gone = Vec::new();
+        let mut oldest_dirty = false;
+        let mut i = 0;
+        while i < self.entries.len() {
+            if self.entries[i].tx.is_closed() {
+                let (removed, was_oldest) = self.swap_remove_held_defer_oldest(i);
+                oldest_dirty |= was_oldest;
+                gone.push(removed);
+            } else {
+                i += 1;
+            }
+        }
+        if oldest_dirty && !self.entries.is_empty() {
+            self.recompute_oldest_arrived();
+        }
+        gone
+    }
 }
 
 /// What a release hands to the waiting admission.
@@ -180,6 +326,11 @@ struct Held {
     arrived: Instant,
     arrived_unix_ms: u64,
     tokens: u64,
+    /// Max `expected_hit.min(tokens)` across arrival candidates (`O(1)` SPTF
+    /// priority scoring without scanning candidates per pass).
+    max_expected_hit: u64,
+    /// `tokens - max_expected_hit` (`O(1)` running queue-token accounting).
+    min_uncached: u64,
     rid: Option<String>,
     /// The session identity and its key ([`crate::scheduler::placement_cost::placement_session_hash`]).
     session: Option<String>,
@@ -187,9 +338,8 @@ struct Held {
     /// Its cost-function candidates over the pool of its arrival; a P that joined
     /// later is priced cold by the step.
     candidates: Vec<Candidate>,
-    /// The plain cost-function choice at the first step that saw it.
+    /// The plain cost-function choice (computed lazily on release).
     p_arrival: Option<String>,
-    arrival_pass: u64,
     tx: oneshot::Sender<Released>,
 }
 
@@ -208,6 +358,7 @@ struct Counters {
     released_forecast: u64,
     released_stale_view: u64,
     released_starved: u64,
+    released_work_steal: u64,
     late_bound: u64,
     /// Releases to a P without queued work (a T_react sample at the first
     /// sighting).
@@ -248,6 +399,7 @@ impl Counters {
             "released_forecast": self.released_forecast,
             "released_stale_view": self.released_stale_view,
             "released_starved": self.released_starved,
+            "released_work_steal": self.released_work_steal,
             "late_bound": self.late_bound,
             "lead_sample_releases": self.lead_sample_releases,
             "dropped_client_gone": self.dropped_client_gone,
@@ -276,8 +428,8 @@ impl GlobalQueue {
             tick: Duration::from_millis(load_poll_ms.clamp(10, 1000)),
             fallback_react_s: load_poll_ms.saturating_add(AUTO_DISPATCH_DELAY_MS) as f64 / 1000.0,
             state: Mutex::new(QueueState::default()),
-            notify: Notify::new(),
-            pending: AtomicU8::new(0),
+            wake: Arc::new((Mutex::new(WakeState::default()), Condvar::new())),
+            dispatcher_started: AtomicBool::new(false),
             passes: AtomicU64::new(0),
             pool: std::sync::OnceLock::new(),
             last_pool: Mutex::new(Vec::new()),
@@ -329,8 +481,11 @@ impl GlobalQueue {
     }
 
     fn wake(&self, bits: u8) {
-        self.pending.fetch_or(bits, Ordering::AcqRel);
-        self.notify.notify_one();
+        {
+            let mut w = self.wake.0.lock();
+            w.pending |= bits;
+        }
+        self.wake.1.notify_one();
     }
 }
 
@@ -364,6 +519,18 @@ impl CostFunction {
     /// `--global-queue` is on.
     pub fn queue_enabled(&self) -> bool {
         self.queue.is_some()
+    }
+
+    /// Each prefill slot of `pool` ([`CostFunction::slots`]) with its engine
+    /// chunk ([`super::Slot::chunk`]).
+    pub(super) fn slot_chunks(&self, pool: &[Arc<Worker>]) -> Vec<(String, (u64, &'static str))> {
+        self.slots(pool)
+            .into_iter()
+            .map(|slot| {
+                let chunk = slot.chunk();
+                (slot.key, chunk)
+            })
+            .collect()
     }
 
     /// A release pass is due (an applied progress poll, a terminal status).
@@ -421,6 +588,37 @@ impl CostFunction {
     /// guard releases it to its cost argmin P); a client that leaves takes
     /// it out of the queue. A missing or reused rid, an empty pool or a
     /// failed trace gives [`SymmetricPdError::CostFunction`].
+    /// Ensure the single coalesced OS dispatcher thread is running for this
+    /// queue. Idempotent and lock-free after the first call.
+    pub(super) fn ensure_queue_dispatcher(self: &Arc<Self>) {
+        let Some(queue) = self.queue.as_ref() else {
+            return;
+        };
+        if queue.dispatcher_started.load(Ordering::Acquire) {
+            return;
+        }
+        if queue
+            .dispatcher_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        let wake = Arc::clone(&queue.wake);
+        if let Err(error) = std::thread::Builder::new()
+            .name("global-queue-dispatcher".into())
+            .spawn(move || dispatcher_thread(weak, wake))
+        {
+            queue.dispatcher_started.store(false, Ordering::Release);
+            tracing::error!(
+                target: "symmetric_pd",
+                %error,
+                "symmetric_pd global queue: failed to spawn dedicated dispatcher OS thread"
+            );
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn reserve_queue(
         self: &Arc<Self>,
@@ -433,8 +631,12 @@ impl CostFunction {
         donors: &[Arc<Worker>],
     ) -> Result<(Candidate, Reservation, Value, bool), SymmetricPdError> {
         let queue = self.queue.as_ref().expect("--global-queue on");
-        *queue.last_pool.lock() = pool.to_vec();
-        if self.cfg.pull_from_any_holder {
+        // Avoid locking `last_pool`/`last_donors` on hot arrivals once the
+        // runtime's pool/donors providers are installed.
+        if queue.pool.get().is_none() {
+            *queue.last_pool.lock() = pool.to_vec();
+        }
+        if self.cfg.pull_from_any_holder && queue.donors.get().is_none() {
             *queue.last_donors.lock() = donors.to_vec();
         }
         let full = reply.map(|r| ix.answer_from_reply(r, indexer_ms));
@@ -444,24 +646,38 @@ impl CostFunction {
         } else {
             self.candidates(ix, answer.as_ref(), tokens, pool)
         };
-        let (bound, h1, h2, chunk, chunk_source, owner) = classify(&candidates, pool, tokens);
-        queue.state.lock().counters.arrivals += 1;
-        // A rid that the queue holds has no reservation yet: refused here for
-        // both classes (the book refuses a used or missing rid itself).
-        let refusal = self.book.rid_refusal(input.rid.as_deref()).or_else(|| {
-            let st = queue.state.lock();
-            input
-                .rid
-                .as_deref()
-                .is_some_and(|r| st.entries.iter().any(|e| e.rid.as_deref() == Some(r)))
-                .then_some("uncached balance cannot reuse a rid; the global waiting queue holds it")
-        });
-        if let Some(error) = refusal {
-            queue.state.lock().counters.refused_rid += 1;
-            return Err(SymmetricPdError::CostFunction(error.to_string()));
-        }
-        if bound {
-            queue.state.lock().counters.bound += 1;
+        // Drop full indexer answer before any `.await` so queued futures stay minimal.
+        drop(full);
+        let bound_info = if queue.cfg.hold_all {
+            None
+        } else {
+            let (raw_bound, h1, h2, chunk, chunk_source, owner) =
+                classify(&candidates, &self.slot_chunks(pool), tokens);
+            raw_bound.then_some((h1, h2, chunk, chunk_source, owner))
+        };
+        // Check work-book RID refusal outside `queue.state.lock()` so lock
+        // ordering stays strictly `queue.state -> book.state` elsewhere.
+        let book_refusal = self.book.rid_refusal(input.rid.as_deref());
+        if let Some((h1, h2, chunk, chunk_source, owner)) = bound_info {
+            let bound_credit_info = {
+                let mut st = queue.state.lock();
+                st.counters.arrivals += 1;
+                let refusal = book_refusal.or_else(|| {
+                    input
+                        .rid
+                        .as_deref()
+                        .is_some_and(|r| st.rids.contains(r))
+                        .then_some(
+                            "uncached balance cannot reuse a rid; the global waiting queue holds it",
+                        )
+                });
+                if let Some(error) = refusal {
+                    st.counters.refused_rid += 1;
+                    return Err(SymmetricPdError::CostFunction(error.to_string()));
+                }
+                st.counters.bound += 1;
+                (!st.entries.is_empty()).then_some((st.oldest_arrived, st.held_uncached_tokens))
+            };
             let note = json!({
                 "rule": "auto",
                 "class": "bound",
@@ -476,31 +692,98 @@ impl CostFunction {
             // its gate under `--prefill-wait forecast`).
             let (selected, reservation, decision) =
                 self.reserve_candidates(input, tokens, candidates, Some(note))?;
+            // Credit FIFO lane for direct fast-path admissions whenever held
+            // requests are waiting AND the cold-wave FIFO fair-share lane is active.
+            if let Some((Some(oldest_arrived), held_uncached)) = bound_credit_info {
+                let walk_opts = queue.cfg.walk_options();
+                let bypass_room = queue.cfg.policy == crate::global_queue::GlobalQueuePolicy::Hrrn
+                    && queue.cfg.max_inflight_tokens.is_none()
+                    && queue.cfg.max_inflight_prefill_ms.is_none();
+                if !bypass_room && walk_opts.use_cold_wave_fifo() {
+                    let oldest_wait_s = Instant::now()
+                        .saturating_duration_since(oldest_arrived)
+                        .as_secs_f64();
+                    let share = crate::global_queue::fifo_compute_share(
+                        oldest_wait_s,
+                        held_uncached,
+                        0,
+                        queue.cfg.aging_tau_ms as f64 / 1000.0,
+                        queue.max_wait.as_secs_f64(),
+                    );
+                    if share > 0.0 {
+                        let cached = selected.expected_hit.min(tokens);
+                        let uncached = tokens - cached;
+                        let rate = self.cfg.cost_params.prefill_rate_tokens_per_s;
+                        let raw_svc = self
+                            .cfg
+                            .cost_params
+                            .prefill_time_model
+                            .prefill_time_s(uncached, cached, rate);
+                        let svc = if share >= 0.50 {
+                            raw_svc.max(crate::global_queue::MIN_NON_FIFO_CREDIT_S)
+                        } else {
+                            raw_svc.max(1.0 / rate)
+                        };
+                        let mut st = queue.state.lock();
+                        if !st.entries.is_empty() {
+                            st.fifo_credit_s = (st.fifo_credit_s
+                                + svc * (share / (1.0 - share)))
+                            .min(crate::global_queue::FIFO_CREDIT_MAX_S);
+                        }
+                    }
+                }
+            }
             self.log_decision(ix, answer.as_ref(), input, &selected, &decision);
             super::log_pull_source(&self.cfg, input, &selected, &decision, pool);
             return Ok((selected, reservation, decision, false));
         }
-        let pass_id = queue.passes.fetch_add(1, Ordering::Relaxed) + 1;
+
+        // Precompute arrival metadata OUTSIDE `queue.state.lock()` so the
+        // Tokio worker holds the mutex for `< 2 µs` (O(1) insert + O(1) dedup)
+        // and NEVER runs `queue_pass` synchronously on an HTTP arrival thread!
+        let max_expected_hit = candidates
+            .iter()
+            .map(|c| c.expected_hit.min(tokens))
+            .max()
+            .unwrap_or(0);
+        let min_uncached = tokens.saturating_sub(max_expected_hit);
+        let arrived_unix_ms = crate::prefill_work::unix_ms();
+        let session_key = input
+            .placement_session
+            .as_deref()
+            .map(crate::scheduler::placement_cost::placement_session_hash);
         let (tx, rx) = oneshot::channel();
         let id = {
             let mut st = queue.state.lock();
+            st.counters.arrivals += 1;
+            let refusal = book_refusal.or_else(|| {
+                input
+                    .rid
+                    .as_deref()
+                    .is_some_and(|r| st.rids.contains(r))
+                    .then_some(
+                        "uncached balance cannot reuse a rid; the global waiting queue holds it",
+                    )
+            });
+            if let Some(error) = refusal {
+                st.counters.refused_rid += 1;
+                return Err(SymmetricPdError::CostFunction(error.to_string()));
+            }
             let id = st.next_id;
             st.next_id += 1;
             st.counters.free += 1;
-            st.entries.push(Held {
+            st.push_held(Held {
                 id,
                 arrived: Instant::now(),
-                arrived_unix_ms: crate::prefill_work::unix_ms(),
+                arrived_unix_ms,
                 tokens,
+                max_expected_hit,
+                min_uncached,
                 rid: input.rid.clone(),
                 session: input.placement_session.clone(),
-                session_key: input
-                    .placement_session
-                    .as_deref()
-                    .map(crate::scheduler::placement_cost::placement_session_hash),
+                session_key,
                 candidates,
                 p_arrival: None,
-                arrival_pass: pass_id,
                 tx,
             });
             id
@@ -510,13 +793,27 @@ impl CostFunction {
             id,
             armed: true,
         };
-        if self.queue_pass(ARRIVAL, pass_id).held > 0 {
-            // Requests wait: the dispatcher re-reads the oldest deadline.
-            queue.wake(ARRIVAL);
-        }
-        // The guard releases every request after the max wait; this bound
-        // only trips when even that is impossible (no pool).
-        let budget = queue.max_wait * 2 + Duration::from_secs(10);
+        // Signal the dedicated OS dispatcher thread — never block Tokio workers!
+        self.ensure_queue_dispatcher();
+        queue.wake(ARRIVAL);
+        // Hard safety drop timeout: in legacy HRRN (without hold_all / explicit
+        // quotas / SPTF), `max_wait` bypasses `room()` so `max_wait * 2 + 10s`
+        // only trips when no pool exists. Under Router v2, starvation never
+        // bypasses `room()` — raise the hard safety cap to 3600s (or explicit
+        // `--global-queue-drop-budget-s`) so actively-draining cold waves never
+        // fail live requests with HTTP 503 `dropped_wait_budget` at 610s!
+        let legacy_budget = queue.max_wait * 2 + Duration::from_secs(10);
+        let budget = match queue.cfg.drop_budget_s {
+            Some(secs) => Duration::from_secs(secs.max(1)),
+            None if queue.cfg.hold_all
+                || queue.cfg.max_inflight_tokens.is_some()
+                || queue.cfg.max_inflight_prefill_ms.is_some()
+                || queue.cfg.policy != crate::global_queue::GlobalQueuePolicy::Hrrn =>
+            {
+                legacy_budget.max(Duration::from_secs(3_600))
+            }
+            None => legacy_budget,
+        };
         let result = tokio::time::timeout(budget, rx).await;
         guard.armed = false;
         match result {
@@ -538,12 +835,12 @@ impl CostFunction {
         }
     }
 
-    /// One release pass: decision steps ([`crate::prefill_work::PrefillWorkBook::queue_step`]
-    /// under the queue lock and the work-book lock) until a step releases
-    /// nothing. Each released request is handed to its admission outside
-    /// the locks. Requests whose client left are dropped first. `pass_id`
-    /// tells the requests whose own arrival started this pass (`held =
-    /// false`).
+    /// One release pass: batch decision steps
+    /// ([`crate::prefill_work::PrefillWorkBook::queue_step_batch`] under the
+    /// queue lock and the work-book lock). When no rank has room and no held
+    /// request is starved, exits in `O(P)` without scanning held entries. When
+    /// room exists, batch-releases across all under-quota P ranks in one pass
+    /// and delivers reservations outside the locks.
     pub(crate) fn queue_pass(&self, bits: u8, pass_id: u64) -> PassOutcome {
         let mut outcome = PassOutcome::default();
         let Some(queue) = self.queue.as_ref() else {
@@ -557,9 +854,16 @@ impl CostFunction {
             wait: PrefillWait::Tokens,
             ..self.cfg.cost_params
         };
+        // Skip forecast probing completely whenever explicit quota controls
+        // room (`max_inflight_prefill_ms` or `max_inflight_tokens`).
+        let explicit_quota = queue.cfg.max_inflight_tokens.is_some()
+            || queue.cfg.max_inflight_prefill_ms.is_some();
         let mut first = true;
         loop {
             let pool = queue.step_pool();
+            // The walk steps over prefill slots: a worker placed per rank
+            // offers each DP rank with its share of the worker's chunk.
+            let slot_chunks = self.slot_chunks(&pool);
             // `--symmetric-pd-pull-from-any-holder`: a held request keeps a pull
             // hint whose source is still a registered worker of any role
             // (breaker allowing when the breaker is on).
@@ -569,20 +873,20 @@ impl CostFunction {
                 Vec::new()
             };
             // Room `forecast`: the forecast inputs of a cold one-chunk probe per P,
-            // before the locks (fits, snapshots, pushed states); only while
-            // requests are held.
-            let drain_wanted = queue.cfg.room == GlobalQueueRoom::Forecast && !pool.is_empty() && {
-                let held = !queue.state.lock().entries.is_empty();
-                held
-            };
+            // before the locks (fits, snapshots, pushed states); skipped whenever
+            // explicit quota is configured or nothing is held.
+            let drain_wanted = !explicit_quota
+                && queue.cfg.room == GlobalQueueRoom::Forecast
+                && !pool.is_empty()
+                && !queue.state.lock().entries.is_empty();
             let forecast = self
                 .forecast
                 .as_ref()
                 .filter(|_| drain_wanted)
                 .map(|forecast| {
-                    let probes: Vec<Candidate> = pool
+                    let probes: Vec<Candidate> = slot_chunks
                         .iter()
-                        .map(|w| crate::prefill_work::queue_probe_candidate(&w.url))
+                        .map(|(slot, _)| crate::prefill_work::queue_probe_candidate(slot))
                         .collect();
                     forecast.context(
                         &self.book,
@@ -592,6 +896,11 @@ impl CostFunction {
                         None,
                     )
                 });
+            let effective_cap = if forecast.is_some() {
+                1
+            } else {
+                BATCH_RELEASE_MAX
+            };
             let mut st = queue.state.lock();
             if first {
                 st.counters.passes += 1;
@@ -600,7 +909,7 @@ impl CostFunction {
             // A P that joined the step pool (again) restarts its T_react:
             // after a role switch back to prefill its earlier samples are
             // from another load (lock order: queue, then work book).
-            let now_urls: Vec<String> = pool.iter().map(|w| w.url.clone()).collect();
+            let now_urls: Vec<String> = slot_chunks.iter().map(|(slot, _)| slot.clone()).collect();
             if now_urls != st.pool_urls {
                 let joined: Vec<String> = now_urls
                     .iter()
@@ -616,28 +925,43 @@ impl CostFunction {
                 }
                 st.pool_urls = now_urls;
             }
-            let gone = take_closed(&mut st.entries);
-            st.counters.dropped_client_gone += gone.len() as u64;
+            let gone = if (bits & (TICK | STARVATION)) != 0
+                || st.entries.len() <= TAKE_CLOSED_SMALL_QUEUE
+            {
+                let gone = st.take_closed();
+                st.counters.dropped_client_gone += gone.len() as u64;
+                gone
+            } else {
+                Vec::new()
+            };
             if st.entries.is_empty() || pool.is_empty() {
                 if st.entries.is_empty() {
                     st.last_queue_tokens = 0;
                 } else {
                     st.counters.passes_pool_empty += 1;
                 }
+                st.seen_through_id = st.next_id;
                 outcome.held = st.entries.len();
                 drop(st);
                 self.queue_trace_drops(&gone, "client_gone", None);
                 return outcome;
             }
-            let urls: Vec<String> = pool.iter().map(|w| w.url.clone()).collect();
-            let chunks: Vec<(u64, &'static str)> = pool.iter().map(|w| chunk_of(w)).collect();
+            let urls: Vec<String> = slot_chunks.iter().map(|(slot, _)| slot.clone()).collect();
+            let chunks: Vec<(u64, &'static str)> =
+                slot_chunks.iter().map(|(_, chunk)| *chunk).collect();
             let depth = vec![0u64; urls.len()];
             let now = Instant::now();
-            let step = {
-                let held: Vec<QueueHeld<'_>> = st
-                    .entries
-                    .iter()
-                    .map(|e| QueueHeld {
+            let seen_through_id = st.seen_through_id;
+            let oldest_arrived = st.oldest_arrived.unwrap_or(now);
+            let held_uncached = st.held_uncached_tokens;
+            let mut fifo_credit_s = st.fifo_credit_s;
+            let step = self.book.queue_step_batch(
+                walk_params,
+                &st.meta,
+                oldest_arrived,
+                |idx| {
+                    let e = &st.entries[idx];
+                    QueueHeld {
                         input_tokens: e.tokens,
                         rid: e.rid.as_deref(),
                         candidates: e.candidates.as_slice(),
@@ -646,40 +970,48 @@ impl CostFunction {
                         session: e.session_key,
                         session_label: e.session.as_deref(),
                         p_arrival: e.p_arrival.as_deref(),
-                        arrival_pass: e.arrival_pass == pass_id,
-                    })
-                    .collect();
-                self.book.queue_step(
-                    walk_params,
-                    &held,
-                    &QueueStepArgs {
-                        urls: &urls,
-                        depth: &depth,
-                        stale_after: queue.stale_after,
-                        max_wait: queue.max_wait,
-                        // Unused with `auto`: the running pass of each P is
-                        // its own chunk (`chunks`, from /server_info).
-                        pass_tokens: CHUNK_TOKENS,
-                        auto: Some(QueueAutoStep { chunks: &chunks }),
-                        now,
-                        pass_id,
-                        trigger,
-                        triggers: &triggers,
-                        forecast: forecast.as_ref(),
-                        // Unused: with `auto` each P's lead is C / R + T_react.
-                        lead_s: 0.0,
-                        sources: &sources,
-                    },
-                )
-            };
-            let step = match step {
-                Ok(step) => step,
+                        arrival_pass: e.id >= seen_through_id,
+                        arrival_id: e.id,
+                        max_expected_hit: e.max_expected_hit,
+                    }
+                },
+                &QueueStepArgs {
+                    urls: &urls,
+                    depth: &depth,
+                    stale_after: queue.stale_after,
+                    max_wait: queue.max_wait,
+                    // Unused with `auto`: the running pass of each P is
+                    // its own chunk (`chunks`, from /server_info).
+                    pass_tokens: CHUNK_TOKENS,
+                    auto: Some(QueueAutoStep { chunks: &chunks }),
+                    now,
+                    pass_id,
+                    trigger,
+                    triggers: &triggers,
+                    forecast: forecast.as_ref(),
+                    // Unused: with `auto` each P's lead is C / R + T_react.
+                    lead_s: 0.0,
+                    sources: &sources,
+                    walk_options: queue.cfg.walk_options(),
+                    max_inflight_tokens: queue.cfg.max_inflight_tokens,
+                    max_inflight_prefill_s: queue
+                        .cfg
+                        .max_inflight_prefill_ms
+                        .map(|ms| ms as f64 / 1000.0),
+                },
+                held_uncached,
+                effective_cap,
+                &mut fifo_credit_s,
+            );
+            st.fifo_credit_s = fifo_credit_s;
+            let releases = match step {
+                Ok(releases) => releases,
                 Err(error) => {
                     // Admission is stopped (placement trace failure): every held
                     // request fails, as every new arrival does.
-                    let failed: Vec<Held> = st.entries.drain(..).collect();
+                    let failed = st.drain_all_held();
                     st.counters.dropped_admission_stopped += failed.len() as u64;
-                    st.last_queue_tokens = 0;
+                    st.seen_through_id = st.next_id;
                     drop(st);
                     tracing::error!(target: "symmetric_pd", %error, held = failed.len(),
                         "symmetric_pd global queue: cost reservation failed; the queue fails its held requests");
@@ -688,114 +1020,156 @@ impl CostFunction {
                     return outcome;
                 }
             };
-            for (entry, p) in st.entries.iter_mut().zip(&step.plain) {
-                if entry.p_arrival.is_none() {
-                    entry.p_arrival = urls.get(*p).cloned();
-                }
-            }
-            st.last_queue_tokens = step.queue_tokens;
-            let Some((index, result)) = step.release else {
+            if releases.is_empty() {
+                st.last_queue_tokens = st.held_uncached_tokens;
+                st.seen_through_id = st.next_id;
                 outcome.held = st.entries.len();
                 drop(st);
                 self.queue_trace_drops(&gone, "client_gone", None);
                 return outcome;
-            };
-            let entry = st.entries.remove(index);
-            let released = match result {
-                Ok(released) => {
-                    let counters = &mut st.counters;
-                    if entry.arrival_pass == pass_id {
-                        counters.released_at_arrival += 1;
-                    } else {
-                        counters.released_after_hold += 1;
-                    }
-                    match released.release {
-                        QueueRelease::Room => counters.released_room += 1,
-                        QueueRelease::Forecast => counters.released_forecast += 1,
-                        QueueRelease::StaleView => counters.released_stale_view += 1,
-                        QueueRelease::Starved => counters.released_starved += 1,
-                    }
-                    counters.late_bound += u64::from(released.late_bound);
-                    let record = &released.record;
-                    counters.lead_sample_releases +=
-                        u64::from(record["lead_sample"].as_bool() == Some(true));
-                    counters.walk_mismatch += u64::from(
-                        record["p_release"].as_str()
-                            != Some(released.candidate.worker_url.as_str()),
-                    );
-                    let tie = &record["tie"];
-                    counters.tie_breaks += u64::from(tie["tied"].as_u64().unwrap_or(0) >= 2);
-                    counters.tie_rotations += u64::from(tie["decided_by"] == "rotation");
-                    released
-                }
-                Err(error) => {
-                    st.counters.dropped_reserve_error += 1;
-                    drop(st);
-                    tracing::error!(target: "symmetric_pd", %error,
-                        rid = entry.rid.as_deref().unwrap_or(""),
-                        "symmetric_pd global queue: cost reservation failed for a held request");
-                    self.queue_trace_drops(&gone, "client_gone", None);
-                    self.queue_trace_drops(
-                        std::slice::from_ref(&entry),
-                        "reserve_error",
-                        Some(error.as_str()),
-                    );
-                    continue;
-                }
-            };
-            drop(st);
-            self.queue_trace_drops(&gone, "client_gone", None);
-            let crate::prefill_work::QueueReleased {
-                candidate,
-                reservation,
-                decision,
-                record,
-                release,
-                starved,
-                late_bound,
-            } = released;
-            let hold_ms = now.saturating_duration_since(entry.arrived).as_millis() as u64;
-            tracing::info!(target: "symmetric_pd",
-                rid = entry.rid.as_deref().unwrap_or(""),
-                worker = %candidate.worker_url,
-                held = entry.arrival_pass != pass_id,
-                hold_ms,
-                release = release.as_str(),
-                starved,
-                late_bound,
-                p_arrival = record["p_arrival"].as_str().unwrap_or(""),
-                key = record["key"].as_f64().unwrap_or(0.0),
-                rank = record["rank"].as_u64().unwrap_or(0),
-                queue_len = record["queue_len"].as_u64().unwrap_or(0),
-                queued_tokens = record["queued_tokens"].as_str().unwrap_or(""),
-                wait_s = record["wait_s"].as_f64().unwrap_or(0.0),
-                lead_s = record["lead_s"].as_f64().unwrap_or(0.0),
-                react_s = record["react_s"].as_f64().unwrap_or(0.0),
-                react_source = record["react_source"].as_str().unwrap_or(""),
-                depth_tokens = record["depth_tokens"].as_u64().unwrap_or(0),
-                lead_sample = record["lead_sample"].as_bool().unwrap_or(false),
-                trigger,
-                triggers = triggers.as_str(),
-                "symmetric_pd global queue release");
-            outcome.released += 1;
-            if entry.tx.send((candidate, reservation, decision)).is_err() {
-                // The admission left after the step: the unsent reservation
-                // rolls back when the value drops here.
-                queue.state.lock().counters.send_failed += 1;
             }
+            let hit_batch_cap = releases.len() >= effective_cap;
+            // Remove picked entries in strictly descending index order using
+            // O(1) `swap_remove`, preserving all smaller indices untouched!
+            let mut indexed: Vec<(usize, usize, Result<crate::prefill_work::QueueReleased, String>)> =
+                releases
+                    .into_iter()
+                    .enumerate()
+                    .map(|(order, (idx, res))| (order, idx, res))
+                    .collect();
+            indexed.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+            let mut oldest_dirty = false;
+            let mut extracted: Vec<(usize, Held, Result<crate::prefill_work::QueueReleased, String>)> =
+                Vec::with_capacity(indexed.len());
+            for (order, idx, res) in indexed {
+                let (entry, was_oldest) = st.swap_remove_held_defer_oldest(idx);
+                oldest_dirty |= was_oldest;
+                extracted.push((order, entry, res));
+            }
+            if oldest_dirty && !st.entries.is_empty() {
+                st.recompute_oldest_arrived();
+            }
+            extracted.sort_unstable_by_key(|(order, _, _)| *order);
+
+            let mut to_deliver = Vec::with_capacity(extracted.len());
+            let mut reserve_errors: Vec<(Held, String)> = Vec::new();
+            for (_, entry, result) in extracted {
+                match result {
+                    Ok(released) => {
+                        let was_arrival_pass = entry.id >= seen_through_id;
+                        let counters = &mut st.counters;
+                        if was_arrival_pass {
+                            counters.released_at_arrival += 1;
+                        } else {
+                            counters.released_after_hold += 1;
+                        }
+                        match released.release {
+                            QueueRelease::Room => counters.released_room += 1,
+                            QueueRelease::Forecast => counters.released_forecast += 1,
+                            QueueRelease::StaleView => counters.released_stale_view += 1,
+                            QueueRelease::Starved => counters.released_starved += 1,
+                            QueueRelease::WorkSteal => counters.released_work_steal += 1,
+                        }
+                        counters.late_bound += u64::from(released.late_bound);
+                        let record = &released.record;
+                        counters.lead_sample_releases +=
+                            u64::from(record["lead_sample"].as_bool() == Some(true));
+                        counters.walk_mismatch += u64::from(
+                            record["p_release"].as_str()
+                                != Some(released.candidate.worker_url.as_str()),
+                        );
+                        let tie = &record["tie"];
+                        counters.tie_breaks += u64::from(tie["tied"].as_u64().unwrap_or(0) >= 2);
+                        counters.tie_rotations += u64::from(tie["decided_by"] == "rotation");
+                        to_deliver.push((entry, was_arrival_pass, released));
+                    }
+                    Err(error) => {
+                        st.counters.dropped_reserve_error += 1;
+                        reserve_errors.push((entry, error));
+                    }
+                }
+            }
+            st.last_queue_tokens = st.held_uncached_tokens;
+            if !hit_batch_cap || st.entries.is_empty() {
+                st.seen_through_id = st.next_id;
+            }
+            outcome.held = st.entries.len();
+            drop(st);
+
+            self.queue_trace_drops(&gone, "client_gone", None);
+            for (entry, error) in &reserve_errors {
+                tracing::error!(target: "symmetric_pd", %error,
+                    rid = entry.rid.as_deref().unwrap_or(""),
+                    "symmetric_pd global queue: cost reservation failed for a held request");
+                self.queue_trace_drops(
+                    std::slice::from_ref(entry),
+                    "reserve_error",
+                    Some(error.as_str()),
+                );
+            }
+            let mut send_failed = 0u64;
+            for (entry, was_arrival_pass, released) in to_deliver {
+                let crate::prefill_work::QueueReleased {
+                    candidate,
+                    reservation,
+                    decision,
+                    record,
+                    release,
+                    starved,
+                    late_bound,
+                } = released;
+                let hold_ms = now.saturating_duration_since(entry.arrived).as_millis() as u64;
+                tracing::info!(target: "symmetric_pd",
+                    rid = entry.rid.as_deref().unwrap_or(""),
+                    worker = %candidate.worker_url,
+                    held = !was_arrival_pass,
+                    hold_ms,
+                    release = release.as_str(),
+                    starved,
+                    late_bound,
+                    p_arrival = record["p_arrival"].as_str().unwrap_or(""),
+                    key = record["key"].as_f64().unwrap_or(0.0),
+                    rank = record["rank"].as_u64().unwrap_or(0),
+                    queue_len = record["queue_len"].as_u64().unwrap_or(0),
+                    queued_tokens = record["queued_tokens"].as_str().unwrap_or(""),
+                    wait_s = record["wait_s"].as_f64().unwrap_or(0.0),
+                    lead_s = record["lead_s"].as_f64().unwrap_or(0.0),
+                    react_s = record["react_s"].as_f64().unwrap_or(0.0),
+                    react_source = record["react_source"].as_str().unwrap_or(""),
+                    depth_tokens = record["depth_tokens"].as_u64().unwrap_or(0),
+                    lead_sample = record["lead_sample"].as_bool().unwrap_or(false),
+                    trigger,
+                    triggers = triggers.as_str(),
+                    "symmetric_pd global queue release");
+                outcome.released += 1;
+                if entry.tx.send((candidate, reservation, decision)).is_err() {
+                    // The admission left after the step: the unsent reservation
+                    // rolls back when the value drops here.
+                    send_failed += 1;
+                }
+            }
+            if send_failed > 0 {
+                queue.state.lock().counters.send_failed += send_failed;
+            }
+            if !hit_batch_cap && reserve_errors.is_empty() {
+                return outcome;
+            }
+            // Yield between continuation batches so concurrent HTTP arrivals
+            // never experience parking_lot mutex barging under sustained bursts.
+            std::thread::yield_now();
         }
     }
 
-    /// Take held request `id` out of the queue (its client left, or its
-    /// wait budget ran out) and record the drop. Nothing happens when it has
-    /// already left the queue.
+    /// Take held request `id` out of the queue in `O(1)` (its client left, or
+    /// its wait budget ran out) and record the drop. Nothing happens when it
+    /// has already left the queue.
     fn queue_drop(&self, id: u64, reason: &'static str) {
         let Some(queue) = self.queue.as_ref() else {
             return;
         };
         let entry = {
             let mut st = queue.state.lock();
-            let Some(index) = st.entries.iter().position(|e| e.id == id) else {
+            let Some(&index) = st.id_to_idx.get(&id) else {
                 return;
             };
             if reason == "wait_budget" {
@@ -803,7 +1177,7 @@ impl CostFunction {
             } else {
                 st.counters.dropped_client_gone += 1;
             }
-            st.entries.remove(index)
+            st.swap_remove_held(index)
         };
         self.queue_trace_drops(std::slice::from_ref(&entry), reason, None);
     }
@@ -837,37 +1211,33 @@ impl CostFunction {
             return;
         };
         let now = Instant::now();
-        let pool = queue.current_pool();
-        let urls: Vec<String> = pool.iter().map(|w| w.url.clone()).collect();
+        let slot_chunks = self.slot_chunks(&queue.current_pool());
+        let urls: Vec<String> = slot_chunks.iter().map(|(slot, _)| slot.clone()).collect();
         let (queue_len, held_input_tokens, held_uncached_tokens, oldest_hold_s, counters) = {
             let st = queue.state.lock();
             (
                 st.entries.len(),
-                st.entries
-                    .iter()
-                    .map(|e| u128::from(e.tokens))
-                    .sum::<u128>(),
+                st.held_input_tokens,
                 st.last_queue_tokens,
-                st.entries
-                    .first()
-                    .map(|e| now.saturating_duration_since(e.arrived).as_secs_f64()),
+                st.oldest_arrived
+                    .map(|arrived| now.saturating_duration_since(arrived).as_secs_f64()),
                 st.counters,
             )
         };
-        let workers: Vec<Value> = pool
+        let workers: Vec<Value> = slot_chunks
             .iter()
-            .map(|w| {
-                let (chunk, chunk_source) = chunk_of(w);
+            .map(|(slot, (chunk, chunk_source))| {
+                let (chunk, chunk_source) = (*chunk, *chunk_source);
                 let row = self
                     .book
-                    .queue_rows(std::slice::from_ref(&w.url), now, chunk)
+                    .queue_rows(std::slice::from_ref(slot), now, chunk)
                     .pop()
                     .expect("one row per URL");
                 let fresh = row
                     .view_age_ms
                     .is_some_and(|ms| Duration::from_millis(ms) <= queue.stale_after);
                 json!({
-                    "worker_url": w.url,
+                    "worker_url": slot,
                     "chunk_tokens": chunk,
                     "chunk_source": chunk_source,
                     "queued_tokens": row.queued.to_string(),
@@ -928,6 +1298,51 @@ impl CostFunction {
         }
     }
 
+    /// Tests: size in bytes of one `Held` entry on the heap queue vec.
+    #[cfg(test)]
+    pub(crate) fn held_struct_bytes() -> usize {
+        size_of::<Held>()
+    }
+
+    /// Tests: enqueue a held entry directly without starting the background
+    /// dispatcher thread, for deterministic `queue_pass` microbenchmarks.
+    #[cfg(test)]
+    pub(crate) fn queue_push_for_test(
+        &self,
+        rid: String,
+        tokens: u64,
+        candidates: Vec<Candidate>,
+    ) -> oneshot::Receiver<Released> {
+        let queue = self.queue.as_ref().expect("--global-queue on");
+        let max_expected_hit = candidates
+            .iter()
+            .map(|c| c.expected_hit.min(tokens))
+            .max()
+            .unwrap_or(0);
+        let min_uncached = tokens.saturating_sub(max_expected_hit);
+        let (tx, rx) = oneshot::channel();
+        let mut st = queue.state.lock();
+        let id = st.next_id;
+        st.next_id += 1;
+        st.counters.arrivals += 1;
+        st.counters.free += 1;
+        st.push_held(Held {
+            id,
+            arrived: Instant::now(),
+            arrived_unix_ms: crate::prefill_work::unix_ms(),
+            tokens,
+            max_expected_hit,
+            min_uncached,
+            rid: Some(rid),
+            session: None,
+            session_key: None,
+            candidates,
+            p_arrival: None,
+            tx,
+        });
+        rx
+    }
+
     /// The decision line of one reservation (target `symmetric_pd`) and the
     /// injector's hint line, as [`CostFunction::reserve`] logs them.
     fn log_decision(
@@ -948,55 +1363,65 @@ impl CostFunction {
     }
 }
 
-/// Remove the held requests whose admission has left (the receiver is gone).
-fn take_closed(entries: &mut Vec<Held>) -> Vec<Held> {
-    let mut gone = Vec::new();
-    let mut i = 0;
-    while i < entries.len() {
-        if entries[i].tx.is_closed() {
-            gone.push(entries.remove(i));
-        } else {
-            i += 1;
-        }
-    }
-    gone
-}
-
-/// The release passes outside the arrivals: woken by applied progress polls
-/// and terminal work-book statuses, by the tick while requests are held,
-/// and exactly at the oldest held request's max-wait deadline.
-pub(super) async fn dispatcher_loop(weak: Weak<CostFunction>) {
+/// Dedicated OS thread running all coalesced release passes so blocking queue
+/// and work-book mutexes NEVER starve Tokio async worker threads.
+fn dispatcher_thread(weak: Weak<CostFunction>, wake: Arc<(Mutex<WakeState>, Condvar)>) {
     loop {
+        let mut bits = {
+            let mut w = wake.0.lock();
+            if w.shutdown {
+                return;
+            }
+            std::mem::replace(&mut w.pending, 0)
+        };
+        if bits == 0 {
+            let Some(cf) = weak.upgrade() else { return };
+            let Some(queue) = cf.queue.as_ref() else {
+                return;
+            };
+            let (oldest, held) = {
+                let st = queue.state.lock();
+                (st.oldest_arrived, st.entries.len())
+            };
+            let max_wait = queue.max_wait;
+            let tick = queue.tick;
+            // Drop strong `Arc<CostFunction>` BEFORE waiting on the condvar so
+            // `Drop for GlobalQueue` fires immediately when the owner drops.
+            drop(cf);
+            let now = Instant::now();
+            let deadline =
+                oldest.map(|arrived| (arrived + max_wait).saturating_duration_since(now));
+            let (sleep_for, timer_is_deadline) = match deadline {
+                // A deadline within one tick: wake exactly then. A deadline in
+                // the past means the last pass could not release (no pool).
+                Some(until) if !until.is_zero() && until <= tick => (until, true),
+                _ if held > 0 => (tick, false),
+                _ => (IDLE_TICK, false),
+            };
+            let mut w = wake.0.lock();
+            if w.shutdown {
+                return;
+            }
+            if w.pending == 0 {
+                let res = wake.1.wait_for(&mut w, sleep_for);
+                if w.shutdown {
+                    return;
+                }
+                bits = std::mem::replace(&mut w.pending, 0);
+                if res.timed_out() {
+                    bits |= if timer_is_deadline { STARVATION } else { TICK };
+                }
+            } else {
+                bits = std::mem::replace(&mut w.pending, 0);
+            }
+            if bits == 0 {
+                continue;
+            }
+        }
         let Some(cf) = weak.upgrade() else { return };
         let Some(queue) = cf.queue.as_ref() else {
             return;
         };
-        let (oldest, held) = {
-            let st = queue.state.lock();
-            (st.entries.first().map(|e| e.arrived), st.entries.len())
-        };
-        let now = Instant::now();
-        let deadline =
-            oldest.map(|arrived| (arrived + queue.max_wait).saturating_duration_since(now));
-        let (sleep_for, timer_is_deadline) = match deadline {
-            // A deadline within one tick: wake exactly then. A deadline in
-            // the past means the last pass could not release (no pool).
-            Some(until) if !until.is_zero() && until <= queue.tick => (until, true),
-            _ if held > 0 => (queue.tick, false),
-            _ => (IDLE_TICK, false),
-        };
-        let notified = queue.notify.notified();
-        let timer_fired = tokio::select! {
-            _ = notified => false,
-            _ = tokio::time::sleep(sleep_for) => true,
-        };
-        let mut bits = queue.pending.swap(0, Ordering::AcqRel);
-        if timer_fired {
-            bits |= if timer_is_deadline { STARVATION } else { TICK };
-        }
-        if bits == 0 {
-            bits = TICK;
-        }
         let pass_id = queue.passes.fetch_add(1, Ordering::Relaxed) + 1;
         if std::panic::catch_unwind(AssertUnwindSafe(|| cf.queue_pass(bits, pass_id))).is_err() {
             tracing::error!(target: "symmetric_pd", "symmetric_pd global queue pass panicked; the dispatcher continues");
@@ -1005,7 +1430,17 @@ pub(super) async fn dispatcher_loop(weak: Weak<CostFunction>) {
     }
 }
 
+/// Starts the dedicated OS dispatcher thread (kept as an async entry point for
+/// existing tests spawning `queue::dispatcher_loop`).
+#[cfg(test)]
+pub(super) async fn dispatcher_loop(weak: Weak<CostFunction>) {
+    if let Some(cf) = weak.upgrade() {
+        cf.ensure_queue_dispatcher();
+    }
+}
+
 /// The `queue_stats` trace event every second; the log line every 10 s.
+/// Offloaded to `spawn_blocking` so emitting stats never stalls Tokio workers.
 pub(super) async fn stats_loop(weak: Weak<CostFunction>) {
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1013,8 +1448,8 @@ pub(super) async fn stats_loop(weak: Weak<CostFunction>) {
     loop {
         interval.tick().await;
         let Some(cf) = weak.upgrade() else { return };
-        cf.queue_emit_stats(ticks.is_multiple_of(10));
+        let log = ticks.is_multiple_of(10);
         ticks += 1;
-        drop(cf);
+        let _ = tokio::task::spawn_blocking(move || cf.queue_emit_stats(log)).await;
     }
 }

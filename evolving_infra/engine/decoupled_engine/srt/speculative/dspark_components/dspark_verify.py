@@ -15,6 +15,7 @@ from decoupled_engine.kernels.ops.speculative.dflash import (
 from decoupled_engine.kernels.ops.speculative.dspark.blockwise_rejection import (
     BlockwiseRejection,
     RejectionNoise,
+    top_k_thresholds,
 )
 from decoupled_engine.kernels.ops.speculative.dspark.dspark_accept import (
     AcceptGreedy,
@@ -53,6 +54,7 @@ from decoupled_engine.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from decoupled_engine.srt.speculative.dflash_utils import apply_dflash_verify_logits_adjustments
 from decoupled_engine.srt.speculative.dspark_components.dspark_deferred_commit import (
     DeferredContextCommit,
+    OverlappedCommitKvProj,
 )
 from decoupled_engine.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
 from decoupled_engine.srt.speculative.dspark_components.dspark_kv_inject import (
@@ -162,6 +164,7 @@ class TargetVerifyExecutor:
         simulated_correct_len: Optional[torch.Tensor] = None,
         block_verification: bool = False,
         rejection_noise: Optional[RejectionNoise] = None,
+        overlap_commit_kv: Optional[OverlappedCommitKvProj] = None,
     ) -> None:
         self.target_worker = target_worker
         # candidate_max_seq_len_upper_bound only feeds the V4.1 candidate graphs.
@@ -179,6 +182,72 @@ class TargetVerifyExecutor:
         # Block-wise rejection draws (blockwise_rejection.py); None keeps the classic kernel.
         self._rejection_noise = rejection_noise
         self._simulated_correct_len = simulated_correct_len
+        self._overlap_commit_kv = overlap_commit_kv
+        self._strided_logits_buf: Optional[torch.Tensor] = None
+        self._strided_hidden_buf: Optional[torch.Tensor] = None
+        self._last_compact_logits_buf: Optional[torch.Tensor] = None
+        self._last_compact_hidden_buf: Optional[torch.Tensor] = None
+        self._last_compact_positions: Optional[torch.Tensor] = None
+        self._last_compact_cache_loc: Optional[torch.Tensor] = None
+        self._last_compact_window_index: Optional[torch.Tensor] = None
+        self._last_verify_was_compact: bool = False
+
+    def _reset_compact_state(self) -> None:
+        self._last_compact_logits_buf = None
+        self._last_compact_hidden_buf = None
+        self._last_compact_positions = None
+        self._last_compact_cache_loc = None
+        self._last_compact_window_index = None
+        self._last_verify_was_compact = False
+
+    def _scatter_compact_into_scratch(
+        self,
+        *,
+        compact: torch.Tensor,
+        layout: RaggedVerifyLayout,
+        stride: int,
+        kind: str,
+    ) -> torch.Tensor:
+        bs = layout.verify_lens.shape[0]
+        n_rows = bs * stride
+        dim = compact.shape[1]
+        if not compact.is_cuda:
+            return ScatterCompactToStrided.execute(
+                compact=compact,
+                layout=layout,
+                fill_value=0.0,
+                verify_num_draft_tokens=stride,
+            )
+        attr = "_strided_logits_buf" if kind == "logits" else "_strided_hidden_buf"
+        buf = getattr(self, attr)
+        if (
+            buf is None
+            or buf.shape[0] < n_rows
+            or buf.shape[1] != dim
+            or buf.dtype != compact.dtype
+            or buf.device != compact.device
+        ):
+            cap_bs = max(
+                bs,
+                getattr(
+                    getattr(self.model_runner, "decode_cuda_graph_runner", None),
+                    "max_bs",
+                    bs,
+                ),
+            )
+            buf = torch.zeros(
+                (cap_bs * stride, dim), dtype=compact.dtype, device=compact.device
+            )
+            setattr(self, attr, buf)
+        out = buf[:n_rows]
+        return scatter_compact_to_strided_into(
+            compact=compact,
+            verify_lens=layout.verify_lens.to(device=compact.device),
+            out=out,
+            stride=stride,
+            fill_value=0.0,
+            extend_start_loc=layout.extend_start_loc.to(device=compact.device),
+        )
 
     def accept_and_finalize(
         self,
@@ -289,6 +358,7 @@ class TargetVerifyExecutor:
     ) -> None:
         """Run a dummy target-verify forward so an idle DP rank joins the
         token-keyed collective ops of the busy ranks' verify step."""
+        self._reset_compact_state()
         device = self.model_runner.device
         if self.verify_epilogue is not None:
             self.verify_epilogue.begin_step(None, armed=False)
@@ -341,6 +411,7 @@ class TargetVerifyExecutor:
         verify_window: VerifyWindow,
         sampling_info,
     ) -> TargetVerifyResult:
+        self._reset_compact_state()
         verify_w = self.verify_num_draft_tokens
         positions_2d = verify_window.positions_2d
         verify_cache_loc = verify_window.verify_cache_loc
@@ -421,21 +492,8 @@ class TargetVerifyExecutor:
         commit_lens: torch.Tensor,
         bs: int,
         run_compact: bool,
+        can_run_cuda_graph: bool = False,
     ) -> None:
-        if run_compact:
-            self.kv_injector.inject_ragged(
-                batch=batch,
-                layout=layout,
-                hidden_strided=hidden_strided,
-                commit_lens=commit_lens,
-                bs=bs,
-                kv_loc_plan=verify_window.kv_loc_plan,
-            )
-            return
-        hidden = logits_output.hidden_states
-        if hidden is None:
-            raise RuntimeError("DSpark verify requires target hidden states, got None.")
-        hidden = hidden.view(bs, self.verify_num_draft_tokens, -1)
         state_slot = None
         if self.kv_injector.swa_ring_size is not None:
             # A SWA ring needs the per-token draft req slot to address it
@@ -446,7 +504,34 @@ class TargetVerifyExecutor:
             state_slot = (
                 batch.req_pool_indices[:bs].view(-1, 1).expand(bs, vlen).reshape(-1)
             )
+        if self._overlap_commit_kv is not None:
+            preprojected_kvs = self._overlap_commit_kv.consume()
+            if preprojected_kvs is not None:
+                cache_loc = self.kv_injector.ids_for(verify_window.kv_loc_plan)
+                self.kv_injector.store_preprojected_target_hidden(
+                    kvs=preprojected_kvs,
+                    cache_loc=cache_loc,
+                    cache_loc_2d=cache_loc.view(verify_window.verify_cache_loc_2d.shape),
+                    positions=verify_window.positions_2d.reshape(-1),
+                    commit_lens=commit_lens,
+                    state_slot=state_slot,
+                )
+                return
+        if run_compact:
+            self.kv_injector.inject_ragged(
+                batch=batch,
+                layout=layout,
+                hidden_strided=hidden_strided,
+                commit_lens=commit_lens,
+                bs=bs,
+                kv_loc_plan=verify_window.kv_loc_plan,
+            )
+            return
         cache_loc = self.kv_injector.ids_for(verify_window.kv_loc_plan)
+        hidden = logits_output.hidden_states
+        if hidden is None:
+            raise RuntimeError("DSpark verify requires target hidden states, got None.")
+        hidden = hidden.view(bs, self.verify_num_draft_tokens, -1)
         self.kv_injector.inject_target_hidden(
             target_hidden=hidden.reshape(-1, hidden.shape[-1]),
             cache_loc=cache_loc,
@@ -465,6 +550,7 @@ class TargetVerifyExecutor:
         sampling_info,
         kv_loc_plan,
     ) -> TargetVerifyResult:
+        fast_prep = envs.SGLANG_OPT_DSV41_FAST_RAGGED_VERIFY_PREP.get()
         verify_input = DFlashVerifyInput(
             draft_token=ragged_window.verify_ids,
             positions=ragged_window.positions,
@@ -476,11 +562,14 @@ class TargetVerifyExecutor:
             # The packed rows are a selection of the planned verify window.
             kv_loc_plan=kv_loc_plan,
             kv_loc_cols=ragged_window.window_index,
+            precomputed_write_ids=(
+                ragged_window.verify_cache_loc if fast_prep else None
+            ),
         )
         batch.out_cache_loc = ragged_window.verify_cache_loc
         seq_lens_cpu_backup = batch.seq_lens_cpu
         seq_lens_sum_backup = batch.seq_lens_sum
-        if seq_lens_cpu_backup is not None:
+        if not self._verify_backend_self_adds_seq_lens() and seq_lens_cpu_backup is not None:
             verify_lens_cpu = (
                 layout.verify_lens_cpu
                 if layout.verify_lens_cpu is not None
@@ -510,30 +599,87 @@ class TargetVerifyExecutor:
         sampling_info,
         verify_window: VerifyWindow,
         inject_gate: bool = False,
+        verify_ids_2d: Optional[torch.Tensor] = None,
+        verify_start_evt=None,
+        verify_end_evt=None,
+        allow_compact_accept: bool = False,
     ) -> tuple[TargetVerifyResult, torch.Tensor]:
-        ragged_window = BuildRaggedVerifyWindow.execute(
-            batch=batch,
-            layout=layout,
-            draft_block_ids=draft_block_ids,
-            draft_tokens=draft_tokens,
-            bs=bs,
-            device=device,
-            verify_num_draft_tokens=self.verify_num_draft_tokens,
-            model_runner=self.model_runner,
-        )
-        if self.verify_epilogue is not None:
-            self.verify_epilogue.begin_step(layout.verify_lens, armed=inject_gate)
-        target_verify = self._run_ragged(
-            batch=batch,
-            layout=layout,
-            ragged_window=ragged_window,
-            sampling_info=sampling_info,
-            kv_loc_plan=verify_window.kv_loc_plan,
-        )
+        stride = self.verify_num_draft_tokens
+        fast_prep = envs.SGLANG_OPT_DSV41_FAST_RAGGED_VERIFY_PREP.get()
+        ragged_window: Optional[RaggedVerifyWindow] = None
+        if layout.is_uniform_full and verify_ids_2d is not None:
+            if self.verify_epilogue is not None and not (
+                fast_prep and self.verify_epilogue.capture_io_only
+            ):
+                self.verify_epilogue.begin_step(layout.verify_lens, armed=inject_gate)
+            verify_input = DFlashVerifyInput(
+                draft_token=verify_ids_2d.reshape(-1),
+                positions=verify_window.positions_2d.reshape(-1),
+                draft_token_num=stride,
+                custom_mask=None,
+                capture_hidden_mode=CaptureHiddenMode.FULL,
+                ragged_verify_layout=layout,
+                live_seq_lens_cpu=batch.seq_lens_cpu,
+                kv_loc_plan=verify_window.kv_loc_plan,
+            )
+            batch.out_cache_loc = verify_window.verify_cache_loc
+            seq_lens_cpu_backup = batch.seq_lens_cpu
+            seq_lens_sum_backup = batch.seq_lens_sum
+            if (
+                not self._verify_backend_self_adds_seq_lens()
+                and seq_lens_cpu_backup is not None
+            ):
+                batch.seq_lens_cpu = seq_lens_cpu_backup + stride
+                batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
+            if verify_start_evt is not None:
+                verify_start_evt.record()
+            target_verify = self._forward_prepared_verify(
+                batch=batch,
+                verify_input=verify_input,
+                seq_lens_cpu_backup=seq_lens_cpu_backup,
+                seq_lens_sum_backup=seq_lens_sum_backup,
+            )
+            if verify_end_evt is not None:
+                verify_end_evt.record()
+        else:
+            ragged_window = BuildRaggedVerifyWindow.execute(
+                batch=batch,
+                layout=layout,
+                draft_block_ids=draft_block_ids,
+                draft_tokens=draft_tokens,
+                bs=bs,
+                device=device,
+                verify_num_draft_tokens=stride,
+                model_runner=self.model_runner,
+                verify_cache_loc_2d=(
+                    verify_window.verify_cache_loc_2d
+                    if envs.SGLANG_OPT_DSV41_MTP_VARLEN_GLUE_ALL_TIERS.get()
+                    else None
+                ),
+            )
+            if self.verify_epilogue is not None and not (
+                fast_prep and self.verify_epilogue.capture_io_only
+            ):
+                self.verify_epilogue.begin_step(layout.verify_lens, armed=inject_gate)
+            if verify_start_evt is not None:
+                verify_start_evt.record()
+            target_verify = self._run_ragged(
+                batch=batch,
+                layout=layout,
+                ragged_window=ragged_window,
+                sampling_info=sampling_info,
+                kv_loc_plan=verify_window.kv_loc_plan,
+            )
+            if verify_end_evt is not None:
+                verify_end_evt.record()
         logits_output = target_verify.logits_output
 
-        stride = self.verify_num_draft_tokens
-        if self.verify_epilogue is not None and target_verify.can_run_cuda_graph:
+        self._reset_compact_state()
+        if (
+            self.verify_epilogue is not None
+            and not self.verify_epilogue.capture_io_only
+            and target_verify.can_run_cuda_graph
+        ):
             strided_logits = self.verify_epilogue.strided_logits
             hidden_strided = self.verify_epilogue.strided_hidden
             assert strided_logits is not None and hidden_strided is not None, (
@@ -542,25 +688,77 @@ class TargetVerifyExecutor:
             )
             strided_logits = strided_logits[: bs * stride]
             hidden_strided = hidden_strided[: bs * stride]
-        else:
-            compact_logits = logits_output.next_token_logits
-            strided_logits = ScatterCompactToStrided.execute(
-                compact=compact_logits,
-                layout=layout,
-                fill_value=0.0,
-                verify_num_draft_tokens=stride,
-            )
+        elif layout.is_uniform_full:
+            strided_logits = logits_output.next_token_logits[: bs * stride]
             compact_hidden = logits_output.hidden_states
             if compact_hidden is None:
                 raise RuntimeError(
                     "DSpark verify requires target hidden states, got None."
                 )
-            hidden_strided = ScatterCompactToStrided.execute(
+            hidden_strided = compact_hidden[: bs * stride]
+            if (
+                self.verify_epilogue is not None
+                and self.verify_epilogue.capture_io_only
+                and target_verify.can_run_cuda_graph
+            ):
+                cap_pair = self.verify_epilogue.find_ragged_io(
+                    layout.graph_num_tokens, strided_logits, hidden_strided
+                )
+                if cap_pair is not None:
+                    self._last_compact_logits_buf = cap_pair[0]
+                    self._last_compact_hidden_buf = cap_pair[1]
+        else:
+            compact_logits = logits_output.next_token_logits
+            compact_hidden = logits_output.hidden_states
+            if compact_hidden is None:
+                raise RuntimeError(
+                    "DSpark verify requires target hidden states, got None."
+                )
+            cap_pair = (
+                self.verify_epilogue.find_ragged_io(
+                    layout.graph_num_tokens, compact_logits, compact_hidden
+                )
+                if (
+                    allow_compact_accept
+                    and self.verify_epilogue is not None
+                    and self.verify_epilogue.capture_io_only
+                    and self.verify_epilogue.deferred_commit is None
+                    and target_verify.can_run_cuda_graph
+                    and ragged_window is not None
+                    and verify_logits_adjustments_are_noop(sampling_info)
+                )
+                else None
+            )
+            if (
+                cap_pair is not None
+                and cap_pair[0].shape[0] == layout.graph_num_tokens
+                and cap_pair[1].shape[0] == layout.graph_num_tokens
+            ):
+                # Zero-scatter compact path: keep [M, V] logits and [M, H] hidden in place
+                # for DsparkSamplingAcceptGraph.run_ragged_compact.
+                self._last_compact_logits_buf = cap_pair[0]
+                self._last_compact_hidden_buf = cap_pair[1]
+                self._last_compact_positions = ragged_window.positions
+                self._last_compact_cache_loc = ragged_window.verify_cache_loc
+                self._last_compact_window_index = ragged_window.window_index
+                self._last_verify_was_compact = True
+                logits_output.next_token_logits = compact_logits
+                logits_output.hidden_states = compact_hidden
+                return target_verify, compact_hidden
+            strided_logits = self._scatter_compact_into_scratch(
+                compact=compact_logits,
+                layout=layout,
+                stride=stride,
+                kind="logits",
+            )
+            hidden_strided = self._scatter_compact_into_scratch(
                 compact=compact_hidden,
                 layout=layout,
-                fill_value=0.0,
-                verify_num_draft_tokens=stride,
+                stride=stride,
+                kind="hidden",
             )
+            self._last_compact_logits_buf = self._strided_logits_buf
+            self._last_compact_hidden_buf = self._strided_hidden_buf
         apply_logits_adjustments_strided(
             next_token_logits=strided_logits,
             sampling_info=sampling_info,
@@ -569,6 +767,38 @@ class TargetVerifyExecutor:
         logits_output.next_token_logits = strided_logits
         logits_output.hidden_states = hidden_strided
         return target_verify, hidden_strided
+
+    def materialize_strided_from_compact(
+        self,
+        *,
+        layout: RaggedVerifyLayout,
+        logits_output,
+        sampling_info,
+    ) -> torch.Tensor:
+        """Lazy fallback if zero-scatter compact accept declines to run: scatter the
+        compact [M, V] / [M, H] outputs into the strided scratch buffers."""
+        stride = self.verify_num_draft_tokens
+        strided_logits = self._scatter_compact_into_scratch(
+            compact=logits_output.next_token_logits,
+            layout=layout,
+            stride=stride,
+            kind="logits",
+        )
+        hidden_strided = self._scatter_compact_into_scratch(
+            compact=logits_output.hidden_states,
+            layout=layout,
+            stride=stride,
+            kind="hidden",
+        )
+        apply_logits_adjustments_strided(
+            next_token_logits=strided_logits,
+            sampling_info=sampling_info,
+            verify_num_draft_tokens=stride,
+        )
+        logits_output.next_token_logits = strided_logits
+        logits_output.hidden_states = hidden_strided
+        self._last_verify_was_compact = False
+        return hidden_strided
 
     def _verify_backend_self_adds_seq_lens(self) -> bool:
         if self._verify_backend_self_adds_seq_lens_cache is None:
@@ -609,6 +839,12 @@ class StaticVerifyIO(msgspec.Struct, frozen=True):
     req_pool_indices: torch.Tensor
     out_cache_loc: torch.Tensor
     positions: torch.Tensor
+    # Optional compact ragged-verify row maps ([bs] int32, [M] int32, [M] int32).
+    # When set, logits/hidden/out_cache_loc/positions hold M packed rows instead
+    # of bs * stride strided rows.
+    compact_extend_start_loc: Optional[torch.Tensor] = None
+    compact_row_to_req: Optional[torch.Tensor] = None
+    compact_row_within: Optional[torch.Tensor] = None
 
 
 class DsparkVerifyEpilogue:
@@ -628,8 +864,13 @@ class DsparkVerifyEpilogue:
         accept_tail_max_bs: int = 0,
         deferred_commit: Optional[DeferredContextCommit] = None,
         post_fold: bool = False,
+        capture_io_only: bool = False,
     ) -> None:
         self.max_bs = int(max_bs)
+        # When True (SGLANG_OPT_DSV41_DP_SAMPLING_ACCEPT_GRAPH), the target
+        # verify graph only records static_io without running unused greedy
+        # accept kernels; DsparkSamplingAcceptGraph runs the full sampled tail.
+        self.capture_io_only = bool(capture_io_only)
         # SGLANG_OPT_DSV41_DSPARK_POST_FOLD: static graphs also scatter new seq lens
         # and the bonus into the FutureMap's slots; built at the first warmup.
         self._post_fold = bool(post_fold)
@@ -695,6 +936,7 @@ class DsparkVerifyEpilogue:
         self.block_accept_lens_buf = (
             torch.zeros((self.max_bs,), dtype=torch.int32, device=device)
             if envs.SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH.get()
+            or self.capture_io_only
             else None
         )
         # SGLANG_SIMULATE_ACC_LEN: the step's correct length, filled per step.
@@ -706,6 +948,35 @@ class DsparkVerifyEpilogue:
         self.folds_engram_commit = False
         # Per captured static batch size; the sampling-accept region's replays read them.
         self.static_io: dict[int, StaticVerifyIO] = {}
+        # Per captured ragged num_tokens tier (when capture_io_only=True): (logits, hidden).
+        # Multiple attention variants (e.g., ``candidate_unfiltered`` for seq_len<=16K and
+        # full sparse attention for >16K) capture distinct output buffers at the same
+        # ``num_tokens``, so keep a pointer-keyed index alongside the latest-per-tier map.
+        self.ragged_io: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._ragged_io_by_ptr: dict[
+            tuple[int, int, int], tuple[torch.Tensor, torch.Tensor]
+        ] = {}
+
+    def find_ragged_io(
+        self,
+        num_tokens: int,
+        logits: torch.Tensor,
+        hidden: torch.Tensor,
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+        nt = int(num_tokens)
+        l_ptr = logits.data_ptr()
+        h_ptr = hidden.data_ptr()
+        pair = self._ragged_io_by_ptr.get((nt, l_ptr, h_ptr))
+        if pair is not None:
+            return pair
+        fallback = self.ragged_io.get(nt)
+        if (
+            fallback is not None
+            and fallback[0].data_ptr() == l_ptr
+            and fallback[1].data_ptr() == h_ptr
+        ):
+            return fallback
+        return None
 
     def capture_hook(self, runner, out, forward_batch, num_tokens) -> None:
         if (
@@ -721,6 +992,18 @@ class DsparkVerifyEpilogue:
             return
         if not runner.ragged_verify_mode:
             self._static_epilogue(out, forward_batch)
+            return
+        if self.capture_io_only:
+            capturing = (
+                torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+            )
+            if capturing:
+                nt = int(num_tokens)
+                pair = (out.next_token_logits, out.hidden_states)
+                self.ragged_io[nt] = pair
+                self._ragged_io_by_ptr[
+                    (nt, out.next_token_logits.data_ptr(), out.hidden_states.data_ptr())
+                ] = pair
             return
         self(
             compact_logits=out.next_token_logits,
@@ -778,6 +1061,8 @@ class DsparkVerifyEpilogue:
         )
         if capturing:
             self.static_io[bs] = io
+        if self.capture_io_only:
+            return
         committed_engram = self.run_static(
             io, accept=self._accept_static_greedy, gate=self.inject_gate_buf
         )
@@ -785,13 +1070,39 @@ class DsparkVerifyEpilogue:
             self.folds_engram_commit = True
 
     def run_static(
-        self, io: StaticVerifyIO, *, accept, gate: torch.Tensor, kv_projected=False
+        self,
+        io: StaticVerifyIO,
+        *,
+        accept,
+        gate: torch.Tensor,
+        kv_projected=False,
+        overlap_proj_stream: Optional[torch.cuda.Stream] = None,
+        overlap_proj_event: Optional[torch.cuda.Event] = None,
+        cache_loc_override: Optional[torch.Tensor] = None,
     ) -> bool:
         """Run ``accept`` into the accept buffers, then the commits gated by ``gate``;
         returns whether the engram history was committed."""
         bs = io.candidates.shape[0]
         verify_lens = self.verify_lens_buf[:bs]
         folds = self.folds_commit
+        commit = self.deferred_commit
+        preprojected_kvs = None
+        if (
+            folds
+            and commit is None
+            and overlap_proj_stream is not None
+            and overlap_proj_event is not None
+            and io.hidden is not None
+            and io.hidden.is_cuda
+        ):
+            pool = self.commit_ctx.resolve_pool()
+            cur_stream = torch.cuda.current_stream()
+            overlap_proj_stream.wait_stream(cur_stream)
+            with torch.cuda.stream(overlap_proj_stream), torch.inference_mode():
+                preprojected_kvs = self.commit_ctx.draft_model.project_commit_kv(
+                    main_hidden=io.hidden, pool=pool
+                )
+                overlap_proj_event.record(overlap_proj_stream)
         gated_commit_lens = accept(io, verify_lens=verify_lens, gate=gate, gated=folds)
         # Both accept branches leave the ungated commit lengths in commit_lens_buf.
         committed_engram = self._commit_engram_history(
@@ -804,14 +1115,30 @@ class DsparkVerifyEpilogue:
         if self._post_fold:
             self._scatter_future_relay(io.req_pool_indices, bs)
         if not folds:
+            if preprojected_kvs is not None:
+                torch.cuda.current_stream().wait_event(overlap_proj_event)
             return committed_engram
-        cache_loc = io.out_cache_loc
+        cache_loc = io.out_cache_loc if cache_loc_override is None else cache_loc_override
+        is_compact_io = io.compact_row_to_req is not None
         state_slot = None
-        if self.commit_ctx.kv_injector.swa_ring_size is not None:
+        if not is_compact_io and self.commit_ctx.kv_injector.swa_ring_size is not None:
             state_slot = (
                 io.req_pool_indices.view(-1, 1).expand(bs, self.stride).reshape(-1)
             )
-        commit = self.deferred_commit
+        if preprojected_kvs is not None:
+            torch.cuda.current_stream().wait_event(overlap_proj_event)
+            self.commit_ctx.kv_injector.store_preprojected_target_hidden(
+                kvs=preprojected_kvs,
+                cache_loc=cache_loc,
+                cache_loc_2d=None if is_compact_io else cache_loc.view(bs, self.stride),
+                positions=io.positions,
+                commit_lens=gated_commit_lens,
+                state_slot=state_slot,
+                compact_row_to_req=io.compact_row_to_req,
+                compact_row_within=io.compact_row_within,
+                compact_req_pool_indices=io.req_pool_indices if is_compact_io else None,
+            )
+            return committed_engram
         if commit is not None and (kv_projected or commit.join_projection()):
             commit.stage(
                 cache_loc=cache_loc,
@@ -823,10 +1150,13 @@ class DsparkVerifyEpilogue:
         self.commit_ctx.kv_injector.inject_target_hidden(
             target_hidden=io.hidden,
             cache_loc=cache_loc,
-            cache_loc_2d=cache_loc.view(bs, self.stride),
+            cache_loc_2d=None if is_compact_io else cache_loc.view(bs, self.stride),
             positions=io.positions,
             commit_lens=gated_commit_lens,
             state_slot=state_slot,
+            compact_row_to_req=io.compact_row_to_req,
+            compact_row_within=io.compact_row_within,
+            compact_req_pool_indices=io.req_pool_indices if is_compact_io else None,
         )
         return committed_engram
 
@@ -1248,18 +1578,26 @@ def _note_blockwise_rejection() -> None:
         logger.info("DSpark: sampled verify accepts use block-wise rejection")
 
 
-def _blockwise_rejection_applies(
+# Widest top-k the block-wise accept truncates the target to: its threshold selection reads this many
+# logits per row. Steps with a wider k (or a request without top-k next to one with it) keep the
+# classic accept.
+BLOCKWISE_TOP_K_MAX = 4096
+
+
+def blockwise_rejection_applies(
     *,
     sampling_info,
+    draft_input,
     rejection_noise: Optional[RejectionNoise],
     block_verification: bool,
 ) -> bool:
-    return (
-        rejection_noise is not None
-        and not block_verification
-        and not sampling_info.need_top_k_sampling
-        and not sampling_info.need_top_p_sampling
-    )
+    """Whether a sampled accept draws with block-wise rejection: no top-p, and a top-k (if any)
+    every request has, no wider than BLOCKWISE_TOP_K_MAX (``draft_input.max_top_k``)."""
+    if rejection_noise is None or block_verification or sampling_info.need_top_p_sampling:
+        return False
+    if not sampling_info.need_top_k_sampling:
+        return True
+    return draft_input is not None and int(draft_input.max_top_k) <= BLOCKWISE_TOP_K_MAX
 
 
 def _draft_probs(draft_block: DraftBlockResult, vocab: int, device) -> torch.Tensor:
@@ -1271,12 +1609,22 @@ def _draft_probs(draft_block: DraftBlockResult, vocab: int, device) -> torch.Ten
         )
         draft_probs.scatter_(-1, draft_tokens.unsqueeze(-1), 1.0)
         return draft_probs
-    bs, gamma_rows, vocab = draft_block.corrected_logits.shape
-    draft_probs = SoftmaxTemp.execute(
-        logits=draft_block.corrected_logits.reshape(bs * gamma_rows, vocab),
+    bs, gamma_rows, d_vocab = draft_block.corrected_logits.shape
+    sub_probs = SoftmaxTemp.execute(
+        logits=draft_block.corrected_logits.reshape(bs * gamma_rows, d_vocab),
         temperatures=draft_block.temperatures,
         rows_per_request=gamma_rows,
-    ).view(bs, gamma_rows, vocab)
+    ).view(bs, gamma_rows, d_vocab)
+    if draft_block.draft_vocab_sub_to_orig is not None:
+        draft_probs = torch.zeros(
+            (bs, gamma_rows, vocab), dtype=sub_probs.dtype, device=device
+        )
+        idx = draft_block.draft_vocab_sub_to_orig.view(1, 1, -1).expand(
+            bs, gamma_rows, d_vocab
+        )
+        draft_probs.scatter_(-1, idx, sub_probs)
+    else:
+        draft_probs = sub_probs
     expect(_VERIFY_DRAFT_PROBS, draft_probs)
     return draft_probs
 
@@ -1383,13 +1731,18 @@ def accept_draft_tokens(
     gamma: int,
     verify_num_draft_tokens: int,
     cutoff_layout: Optional[RaggedVerifyLayout] = None,
+    cutoff_verify_lens: Optional[torch.Tensor] = None,
     fused_argmax: bool = False,
     block_verification: bool = False,
     rejection_noise: Optional[RejectionNoise] = None,
     oracle_markers: Optional[SyntheticOracleMarkers] = None,
+    compact_extend_start_loc: Optional[torch.Tensor] = None,
+    compact_row_to_req: Optional[torch.Tensor] = None,
+    compact_row_within: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     greedy_mask = draft_block.greedy_mask
-    cutoff_verify_lens = None if cutoff_layout is None else cutoff_layout.verify_lens
+    if cutoff_verify_lens is None and cutoff_layout is not None:
+        cutoff_verify_lens = cutoff_layout.verify_lens
     all_greedy = sampling_info is None or sampling_info.is_all_greedy
     if all_greedy:
         accepted = AcceptGreedy.execute(
@@ -1408,12 +1761,23 @@ def accept_draft_tokens(
             cutoff_verify_lens=cutoff_verify_lens,
             oracle_markers=oracle_markers,
         )
-    if _blockwise_rejection_applies(
+    if blockwise_rejection_applies(
         sampling_info=sampling_info,
+        draft_input=draft_input,
         rejection_noise=rejection_noise,
         block_verification=block_verification,
     ):
         _note_blockwise_rejection()
+        thresholds = None
+        if sampling_info.need_top_k_sampling:
+            thresholds = top_k_thresholds(
+                target_logits,
+                sampling_info.top_ks,
+                stride=verify_num_draft_tokens,
+                width=draft_input.max_top_k,
+                uniform_top_k=draft_input.uniform_top_k_value,
+                row_to_req=compact_row_to_req,
+            )
         sampled = BlockwiseRejection.execute(
             candidates=candidates,
             target_logits=target_logits,
@@ -1424,6 +1788,18 @@ def accept_draft_tokens(
             draft_temperatures=draft_block.temperatures,
             noise=rejection_noise,
             cutoff_verify_lens=cutoff_verify_lens,
+            target_thresholds=thresholds,
+            draft_lse=(
+                None if draft_block.greedy_draft else draft_block.corrected_lse
+            ),
+            draft_vocab_orig_to_sub=(
+                None
+                if draft_block.greedy_draft
+                else draft_block.draft_vocab_orig_to_sub
+            ),
+            extend_start_loc=compact_extend_start_loc,
+            row_to_req=compact_row_to_req,
+            row_within=compact_row_within,
         )
     else:
         sampled = AcceptSampling.execute(

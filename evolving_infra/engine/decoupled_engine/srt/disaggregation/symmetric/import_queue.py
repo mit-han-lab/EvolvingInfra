@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
 import time
 import zlib
 from array import array
@@ -48,6 +49,7 @@ from decoupled_engine.srt.disaggregation.symmetric.export_table import (
     POOL_STATE,
     dst_pages_for_range,
     page_floor,
+    state_indices_for,
     swa_tail_start,
 )
 from decoupled_engine.srt.environ import envs
@@ -218,6 +220,9 @@ class ImportEntry(msgspec.Struct, kw_only=True):
     req: Any  # Req
     transfer_id: int
     added_at: float
+    # ImportQueue.pass_index at add(): how many passes the import has waited
+    # (SGLANG_POST_LAUNCH_BUDGET_MS).
+    added_pass: int = 0
     admitted_at: Optional[float] = None
     # Prefix tokens admission started loading back from the host tier.
     host_loaded_tokens: int = 0
@@ -280,6 +285,10 @@ class ImportQueue:
         swa_tail_import: Optional[bool] = None,
         local_reserve: Optional[Callable[[], int]] = None,
         budget_fraction: Optional[float] = None,
+        headroom_tokens: Optional[int] = None,
+        headroom_swa_tokens: Optional[int] = None,
+        headroom_budget_ms: Optional[float] = None,
+        admits_per_pass: Optional[int] = None,
     ) -> None:
         self.reader_plane = reader_plane
         # Admission liveness (cross-worker import wedge), both off by default:
@@ -305,6 +314,57 @@ class ImportQueue:
         self.stats_budget_held = 0
         self.stats_reserve_held = 0
         self._held_logged_at: Optional[float] = None
+        # Import headroom (top_up_headroom; SGLANG_SYMMETRIC_IMPORT_HEADROOM_*):
+        # free FULL / SWA tokens kept ahead of the next import, topped up in
+        # passes without import work, at most budget_ms of eviction a pass.
+        self.headroom_tokens = max(
+            0,
+            int(
+                envs.SGLANG_SYMMETRIC_IMPORT_HEADROOM_TOKENS.get()
+                if headroom_tokens is None
+                else headroom_tokens
+            ),
+        )
+        self.headroom_swa_tokens = max(
+            0,
+            int(
+                envs.SGLANG_SYMMETRIC_IMPORT_HEADROOM_SWA_TOKENS.get()
+                if headroom_swa_tokens is None
+                else headroom_swa_tokens
+            ),
+        )
+        self.headroom_budget_s = (
+            float(
+                envs.SGLANG_SYMMETRIC_IMPORT_HEADROOM_BUDGET_MS.get()
+                if headroom_budget_ms is None
+                else headroom_budget_ms
+            )
+            / 1e3
+        )
+        # _prealloc calls in this pass (end_pass resets it): top_up_headroom
+        # skips a pass with any, admit_pending stops at admits_per_pass.
+        self._admission_work = 0
+        self.admits_per_pass = max(
+            0,
+            int(
+                envs.SGLANG_SYMMETRIC_IMPORT_ADMITS_PER_PASS.get()
+                if admits_per_pass is None
+                else admits_per_pass
+            ),
+        )
+        self.stats_admits_deferred = 0
+        # Passes ended so far (end_pass); ImportEntry.added_pass reads it.
+        self.pass_index = 0
+        # SGLANG_POST_LAUNCH_BUDGET_MS: admissions past the per-pass cap, and
+        # walks the budget limited that stopped at a recent import.
+        self.stats_admits_past_cap = 0
+        self.stats_admits_held_for_slack = 0
+        self._admits_logged_at: Optional[float] = None
+        self.stats_headroom_passes = 0
+        self.stats_headroom_skipped = 0
+        self.stats_headroom_tokens = 0
+        self.stats_headroom_swa_tokens = 0
+        self._headroom_logged_at: Optional[float] = None
         # Reader-side prefix reuse (upstream PD `decode_prefix_len`): the
         # D-leg prompt is matched against this engine's radix tree, the
         # matched pages are locked and reused, and only the missing suffix is
@@ -363,6 +423,10 @@ class ImportQueue:
         self.pending: List[ImportEntry] = []
         # Allocated and begin_import()ed; waiting for READY.
         self.active: Dict[int, ImportEntry] = {}
+        # Dedicated non-blocking CUDA side stream for reader dst_pages D2H
+        # (SGLANG_OPT_DECODE_ASYNC_DST_PAGES), avoiding legacy Stream 0.
+        self._dst_pages_stream: Any = None
+        self._dst_pages_stream_lock = threading.Lock()
         # D-role SWA-tail import (closes a capacity gap): traditional
         # decode keeps SWA only for the live window (--swa-full-tokens-ratio
         # 0.1 -> 6.2x more full-attention tokens than a uniform-lifecycle
@@ -694,7 +758,10 @@ class ImportQueue:
             return
         req.bootstrap_room = mark.transfer_id
         entry = ImportEntry(
-            req=req, transfer_id=mark.transfer_id, added_at=self.clock()
+            req=req,
+            transfer_id=mark.transfer_id,
+            added_at=self.clock(),
+            added_pass=self.pass_index,
         )
         self.pending.append(entry)
         if self.late_d is not None:
@@ -712,13 +779,36 @@ class ImportQueue:
         self.admit_pending()
 
     @timed_phase("sym.import.admit")
-    def admit_pending(self) -> int:
+    def admit_pending(
+        self,
+        more: Optional[Callable[[], bool]] = None,
+        hold_passes: Optional[int] = None,
+    ) -> int:
         """Allocate pages for waiting imports while the prealloc budget allows.
-        Returns the number admitted this call."""
+        Returns the number admitted this call.
+
+        SGLANG_POST_LAUNCH_BUDGET_MS (the walk after a launch, without late D):
+        ``more`` lets the walk go past the per-pass cap while it returns True;
+        with ``hold_passes`` the walk admits only imports that have waited more
+        than that many passes (the queue is FIFO, so it stops at the first
+        recent one)."""
         if self.late_d is not None:
             return self._admit_pending_late()
         admitted = 0
         while self.pending:
+            if (
+                hold_passes is not None
+                and self.pass_index - self.pending[0].added_pass <= hold_passes
+            ):
+                self.stats_admits_held_for_slack += 1
+                break
+            if 0 < self.admits_per_pass <= self._admission_work:
+                if more is None or not more():
+                    # SGLANG_SYMMETRIC_IMPORT_ADMITS_PER_PASS: the rest of the
+                    # queue waits for the next pass (end_pass).
+                    self.stats_admits_deferred += 1
+                    break
+                self.stats_admits_past_cap += 1
             entry = self.pending[0]
             if not self._can_admit(entry.req):
                 break
@@ -1068,6 +1158,159 @@ class ImportQueue:
             self.stats_reserve_held,
         )
 
+    # -- per-pass admission work --------------------------------------------
+    def end_pass(self) -> None:
+        """Called once per scheduler pass after its import admission
+        (symmetric_pre_schedule): the next pass's admissions, at request
+        arrival or in its pre-schedule, count afresh.
+
+        SGLANG_SYMMETRIC_IMPORT_ADMITS_PER_PASS bounds the _prealloc calls of a
+        pass. Why: on a DP-attention decode worker the rank whose pass runs
+        longest delays every rank's next step at the Mega MoE, and imports
+        arrive in bursts (at c=3072, a quarter of the passes that admit on a
+        rank admit two or more). A burst then waits a pass per import at the
+        head of the queue (FIFO kept) instead of stacking their admissions
+        into one pass. Without late D only (its walk is a lockstep of its
+        own)."""
+        self._admission_work = 0
+        self.pass_index += 1
+        if self.admits_per_pass > 0 and self.stats_admits_deferred:
+            now = self.clock()
+            if self._admits_logged_at is None or now - self._admits_logged_at >= 60.0:
+                self._admits_logged_at = now
+                logger.info(
+                    "symmetric-pd import admissions capped at %d per pass: %d admission "
+                    "walks stopped at the cap so far; pending=%d; past the cap within "
+                    "the post-launch budget=%d; budget-held walks stopped at a recent "
+                    "import=%d",
+                    self.admits_per_pass,
+                    self.stats_admits_deferred,
+                    len(self.pending),
+                    self.stats_admits_past_cap,
+                    self.stats_admits_held_for_slack,
+                )
+
+    # -- headroom -------------------------------------------------------
+    def headroom_on(self) -> bool:
+        return self.headroom_tokens > 0 or (
+            self.swa_tail_import and self.headroom_swa_tokens > 0
+        )
+
+    def _headroom_off(self, why: str) -> None:
+        logger.warning(
+            "symmetric-pd import headroom (SGLANG_SYMMETRIC_IMPORT_HEADROOM_*) off: %s", why
+        )
+        self.headroom_tokens = 0
+        self.headroom_swa_tokens = 0
+
+    def _headroom_shortfall(self) -> Tuple[int, int]:
+        """(FULL, SWA) tokens below the headroom targets. Free pages only (no
+        evictable pages: they are what a top-up turns into free pages); CPU
+        counters, no device read. The SWA target applies to the SWA-tail
+        import's pool shape only, as _prealloc's SWA eviction does."""
+        alloc = self.token_to_kv_pool_allocator
+        if self.swa_tail_import:
+            full_free = int(alloc.full_available_size())
+            swa_short = max(0, self.headroom_swa_tokens - int(alloc.swa_available_size()))
+        else:
+            full_free = int(alloc.available_size())
+            swa_short = 0
+        return max(0, self.headroom_tokens - full_free), swa_short
+
+    @timed_phase("sym.import.headroom")
+    def top_up_headroom(self, *, busy: bool = False) -> int:
+        """Evict radix-cache leaves toward the import headroom; once per pass,
+        after this pass's import admission. Returns the FULL tokens evicted.
+
+        Why. On a DP-attention decode worker every rank's GPU waits at the
+        step's first Mega MoE for the last rank to launch, and the last rank is
+        the one admitting an import (symmetric P/D reader). An import whose
+        pages the pool does not have free evicts in its own _prealloc: LRU
+        leaves, their KV events and their page frees, 1.2 ms of the 3.4 ms an
+        import's pass costs on average at c=3072 and 3 ms when it evicts
+        (phase timers on base-b4), the most variable part. The H2D load-back
+        of a host hit (init_load_back) evicts the same way for its pages.
+
+        What. The rank keeps headroom_tokens FULL tokens (headroom_swa_tokens
+        SWA tokens with the SWA-tail import) free. A pass in which this rank
+        ran no _prealloc and merged no import (``busy``) evicts toward those
+        targets through the tree's own walk (evict_for_alloc, LRU leaves),
+        stopping when they are met or, once it freed something, after
+        headroom_budget_s (checked after each victim: at least one leaf a
+        pass, and one leaf may overrun the budget). An import that fits the free
+        pages then evicts nothing in _prealloc; a larger one still evicts the
+        rest there, as before.
+
+        Semantics. The same eviction the admission would run, earlier and
+        rank-local: the victims are unlocked LRU leaves (no running request or
+        import holds their pages), their KV events and HiCache demotion are
+        the walk's, and admission still counts free plus evictable pages, so
+        no request is admitted or refused differently. At most the targets'
+        worth of cache is evicted ahead of need. Off (both targets 0), or with
+        M4's clean-page bookkeeping (_q4_evict_for_import sizes its own
+        eviction): nothing happens. A tree whose walk cannot stop at a
+        predicate (only UnifiedRadixCache can) turns it off with a warning."""
+        if not self.headroom_on():
+            return 0
+        if self._admission_work or busy:
+            self.stats_headroom_skipped += 1
+            return 0
+        if self._q4_rows() is not None:
+            return 0
+        short_full, short_swa = self._headroom_shortfall()
+        if short_full <= 0 and short_swa <= 0:
+            return 0
+        tree = self.tree_cache
+        if tree is None or getattr(tree, "disable", False):
+            self._headroom_off("no radix cache to evict from")
+            return 0
+        from decoupled_engine.srt.mem_cache.base_prefix_cache import EvictParams
+
+        start = (short_full, short_swa)
+        deadline = time.perf_counter() + self.headroom_budget_s
+
+        def satisfied() -> bool:
+            # The walk asks before its first victim and after each one: stop
+            # at the targets, or past the budget once something was freed.
+            now = self._headroom_shortfall()
+            if now[0] <= 0 and now[1] <= 0:
+                return True
+            return now != start and time.perf_counter() >= deadline
+
+        try:
+            result = tree.evict_for_alloc(
+                EvictParams(num_tokens=short_full, swa_num_tokens=short_swa),
+                allocation_reclaim_satisfied=satisfied,
+            )
+        except NotImplementedError:
+            # Only a cache whose walk can stop at the predicate bounds a pass.
+            self._headroom_off(f"{type(tree).__name__} has no bounded eviction")
+            return 0
+        evicted = int(getattr(result, "num_tokens_evicted", 0) or 0)
+        self.stats_headroom_passes += 1
+        self.stats_headroom_tokens += evicted
+        self.stats_headroom_swa_tokens += int(
+            getattr(result, "swa_num_tokens_evicted", 0) or 0
+        )
+        now = self.clock()
+        if self._headroom_logged_at is None or now - self._headroom_logged_at >= 60.0:
+            self._headroom_logged_at = now
+            full_short, swa_short = self._headroom_shortfall()
+            logger.info(
+                "symmetric-pd import headroom: target full=%d swa=%d, short now full=%d "
+                "swa=%d; top-up passes=%d evicted full=%d swa=%d tokens; skipped "
+                "(import work in the pass)=%d",
+                self.headroom_tokens,
+                self.headroom_swa_tokens if self.swa_tail_import else 0,
+                full_short,
+                swa_short,
+                self.stats_headroom_passes,
+                self.stats_headroom_tokens,
+                self.stats_headroom_swa_tokens,
+                self.stats_headroom_skipped,
+            )
+        return evicted
+
     def _required_swa_tokens(self, req: Req) -> int:
         return (
             ceil_align(self._swa_tail_len(len(req.origin_input_ids)), self.page_size)
@@ -1210,6 +1453,9 @@ class ImportQueue:
 
         from decoupled_engine.srt.disaggregation.decode import alloc_for_decode_prealloc
 
+        # This pass's import work: top_up_headroom skips the pass, and
+        # admit_pending counts it against admits_per_pass.
+        self._admission_work += 1
         observe_prefix = envs.SGLANG_DECODE_PREFIX_OBSERVATION.get()
         if observe_prefix:
             # Allocation retries must not inherit a previous match or success.
@@ -1718,20 +1964,35 @@ class ImportQueue:
     def _local_state_indices(self, req: Req, total_tokens: int) -> Dict[str, List[int]]:
         """Reader-local per-state-type slots FINAL's `state_indices` are READ
         into, keyed like `ExportTable.finish_export` keys them (POOL_STATE for
-        the DSv4 request-scoped C128 rows; empty for models without state)."""
-        pools = dst_pages_for_range(
-            req_to_token_pool=self.req_to_token_pool,
+        the DSv4 request-scoped C128 rows; empty for models without state).
+
+        The rows follow from the request slot and the prompt length alone. The
+        prompt's KV page lists are not needed here: reading them copies the
+        whole req_to_token row to the host, which waits for the forward in
+        flight on the scheduler thread (the plane's IO thread reads the chunk
+        pages itself, after `row_ready`)."""
+        return state_indices_for(
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
             req=req,
-            token_start=0,
-            token_end=total_tokens,
-            page_size=self.page_size,
-            include_state=True,
             total_tokens=total_tokens,
-            swa_skip_before=int(getattr(req, "import_swa_skip_before", 0) or 0),
         )
-        rows = pools.get(POOL_STATE)
-        return {POOL_STATE: [int(r) for r in rows]} if rows else {}
+
+    def _get_dst_pages_stream(self, device: Any) -> Any:
+        stream = getattr(self, "_dst_pages_stream", None)
+        if stream is not None:
+            return stream
+        lock = getattr(self, "_dst_pages_stream_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._dst_pages_stream_lock = lock
+        with lock:
+            stream = getattr(self, "_dst_pages_stream", None)
+            if stream is None:
+                import torch
+
+                stream = torch.cuda.Stream(device=device)
+                self._dst_pages_stream = stream
+        return stream
 
     def _dst_pages_fn(
         self, req: Req
@@ -1759,25 +2020,40 @@ class ImportQueue:
         # SWA-tail import: SWA pages below this token are not allocated here
         # (export_table.pool_pages_for_range reports them -1).
         swa_skip_before = int(getattr(req, "import_swa_skip_before", 0) or 0)
+        fast_dst_pages = bool(envs.SGLANG_OPT_DECODE_ASYNC_DST_PAGES.get())
+        io_stream = (
+            self._get_dst_pages_stream(device)
+            if fast_dst_pages and device.type == "cuda"
+            else None
+        )
 
         def dst_pages(chunk: ChunkReady) -> Dict[str, Sequence[int]]:
             with torch.cuda.device(device) if device.type == "cuda" else _nullcontext():
-                if row_ready is not None:
-                    torch.cuda.current_stream(device).wait_event(row_ready)
-                pages = dst_pages_for_range(
-                    req_to_token_pool=self.req_to_token_pool,
-                    token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
-                    req=req,
-                    token_start=chunk.token_start,
-                    token_end=chunk.token_end,
-                    page_size=self.page_size,
-                    swa_skip_before=swa_skip_before,
-                    # Mirrors ExportTable._make_chunk, which attaches POOL_STATE
-                    # rows to the is_last CHUNK_READY as well as to
-                    # FINAL.state_indices.
-                    include_state=chunk.is_last,
-                    total_tokens=len(req.origin_input_ids) if chunk.is_last else None,
+                stream_ctx = (
+                    torch.cuda.stream(io_stream)
+                    if io_stream is not None
+                    else _nullcontext()
                 )
+                with stream_ctx:
+                    if row_ready is not None:
+                        torch.cuda.current_stream(device).wait_event(row_ready)
+                    pages = dst_pages_for_range(
+                        req_to_token_pool=self.req_to_token_pool,
+                        token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
+                        req=req,
+                        token_start=chunk.token_start,
+                        token_end=chunk.token_end,
+                        page_size=self.page_size,
+                        swa_skip_before=swa_skip_before,
+                        # Mirrors ExportTable._make_chunk, which attaches POOL_STATE
+                        # rows to the is_last CHUNK_READY as well as to
+                        # FINAL.state_indices.
+                        include_state=chunk.is_last,
+                        total_tokens=(
+                            len(req.origin_input_ids) if chunk.is_last else None
+                        ),
+                        fast_reader_d2h=fast_dst_pages,
+                    )
             return mark_reused_pages(
                 pages, chunk.token_start, chunk.token_end, skip_before
             )
@@ -1786,6 +2062,17 @@ class ImportQueue:
 
     # -- progress -------------------------------------------------------
     @timed_phase("sym_pop_ready")
+    def ready_count(self) -> int:
+        """Active imports whose transfer has landed: what the next pop_ready
+        may merge (SGLANG_DP_SYNC_AHEAD sizes a rank's next batch with it). Polls
+        only; commits nothing."""
+        return sum(
+            1
+            for transfer_id, entry in self.active.items()
+            if self.reader_plane.poll(transfer_id) == TransferState.READY
+            and not self._host_load_pending(entry)
+        )
+
     def pop_ready(
         self, *, max_ready: Optional[int] = None
     ) -> Tuple[List[Req], List[Tuple[Req, str]]]:
@@ -1990,6 +2277,31 @@ class ImportQueue:
                     **metrics.labels, **{"from": requested}
                 ).inc()
         apply_import_cache_policy(req, policy)
+        # Decode delta-only output sharing (SGLANG_DECODE_DELTA_ONLY_OFFLOAD):
+        # do NOT re-write the imported prompt (Prefill already stored it in
+        # Shared L2); instead offload ONLY newly generated output pages
+        # (+ trailing SWA) asynchronously on finish so Prefill hits Decode's
+        # generated tokens on the next turn.
+        if (
+            envs.SGLANG_DECODE_DELTA_ONLY_OFFLOAD.get()
+            and policy != "drop"
+            and not self.swa_window
+        ):
+            req.decode_delta_prompt_len = len(req.origin_input_ids)
+            final_tail_hash = getattr(final, "prompt_tail_hash", None)
+            if final_tail_hash and self.page_size > 0:
+                prompt_pages = len(req.origin_input_ids) // self.page_size
+                final_pages = (
+                    int(getattr(final, "total_tokens", 0) or 0) // self.page_size
+                )
+                if prompt_pages > 0 and prompt_pages == final_pages:
+                    req.decode_delta_prompt_tail_hash = final_tail_hash
+                    req.decode_delta_prompt_tail_pages = prompt_pages
+            if getattr(self.tree_cache, "linker", None) is not None:
+                req.skip_radix_cache_insert = True
+                req.decode_delta_offload_enabled = True
+            else:
+                req.hicache_skip_write_through = True
         # Window residency: where the backfill reads the SWA below the tail
         # (None: owner without a servicer, or predating the field).
         req.swa_backfill_source = getattr(final, "owner_peer_kv_addr", None)
@@ -2075,6 +2387,8 @@ class ImportQueue:
         req.decode_radix_cache_frozen_prompt_len = None
         req.decode_radix_cache_frozen_swa_floor = None
         req.decode_radix_cache_skip_unfinished_insert = False
+        req.decode_delta_prompt_len = None
+        req.decode_delta_offload_enabled = False
         # Window reader (_prealloc): also undo the FULL-only lock components.
         # The cache-policy flags and the backfill source need no reset:
         # _apply_ready sets them only on imports every rank agreed READY,

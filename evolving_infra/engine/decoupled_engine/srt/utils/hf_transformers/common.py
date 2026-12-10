@@ -22,82 +22,12 @@ import torch
 from huggingface_hub import snapshot_download
 
 from decoupled_engine.srt.configs import (
-    AfmoeConfig,
-    BailingHybridConfig,
-    BailingMM2Config,
-    BailingMoeV3VLConfig,
-    BeamConfig,
-    ChatGLMConfig,
-    Cosmos3Config,
-    Cosmos3EdgeConfig,
-    Cosmos3EdgeProjectorConfig,
-    Cosmos3EdgeTextConfig,
-    Cosmos3EdgeVisionConfig,
-    DbrxConfig,
-    DeepseekVL2Config,
-    Dots3Config,
-    DotsOCRConfig,
-    DotsVLMConfig,
-    ExaoneConfig,
-    FalconH1Config,
-    FalconMambaConfig,
-    GigaChat35Config,
     Glm5NextConfig,
     Glm5NextTextConfig,
-    GraniteMoeHybridConfig,
-    HYV4Config,
-    InklingAudioConfig,
-    InklingMMConfig,
-    InklingModelConfig,
-    InklingVisionConfig,
-    InternS2MobiusConfig,
-    InternS2MobiusTextConfig,
-    InternS2PreviewConfig,
-    IQuestQ1Config,
-    IQuestQ1MTPConfig,
-    JetNemotronConfig,
-    JetVLMConfig,
-    K2HorizonConfig,
-    KimiK3Config,
     KimiK25Config,
-    KimiLinearConfig,
-    KimiVLConfig,
     LagunaConfig,
-    LocateAnythingConfig,
-    LongcatFlashConfig,
-    Mamba2Config,
-    MambaConfig,
-    MiniCPMHybridConfig,
-    MiniCPMV4_6Config,
-    MiniCPMV4_6VisionConfig,
-    MiniCPMV4_7Config,
-    MiniMaxM3VLConfig,
-    MultiModalityConfig,
-    MuseGlimmerAssistantConfig,
-    MuseGlimmerConfig,
-    NanbeigeConfig,
-    NemotronH_Nano_Omni_Reasoning_V3_Config,
-    NemotronH_Nano_VL_V2_Config,
-    NemotronH_Omni_Reasoning_V3_Config,
-    NemotronHConfig,
-    NemotronHPuzzleConfig,
-    Olmo3Config,
-    Qwen3_5Config,
-    Qwen3_5MoeConfig,
-    Qwen3_5MoeTextConfig,
-    Qwen3_5TextConfig,
-    Qwen3NextConfig,
-    Qwen4ExpConfig,
-    Qwen4ExpTextConfig,
-    Spark2_5Config,
-    Step3p5Config,
-    Step3p7Config,
-    Step3VLConfig,
-    XllmConfig,
 )
-from decoupled_engine.srt.configs.deepseek_ocr import DeepseekVLV2Config
 from decoupled_engine.srt.configs.deepseek_v41 import DEEPSEEK_V41_CONFIG_CLASSES
-from decoupled_engine.srt.configs.internvl import InternVLChatConfig
 from decoupled_engine.srt.utils import get_bool_env_var, logger, lru_cache_frozenset
 from decoupled_engine.srt.utils.runai_utils import ObjectStorageModel, is_runai_obj_uri
 
@@ -117,75 +47,10 @@ from transformers import PretrainedConfig
 _CONFIG_REGISTRY: Dict[str, Type[PretrainedConfig]] = {
     cls.model_type: cls
     for cls in [
-        AfmoeConfig,
-        BailingHybridConfig,
-        BailingMM2Config,
-        BailingMoeV3VLConfig,
-        BeamConfig,
-        ChatGLMConfig,
-        DbrxConfig,
-        ExaoneConfig,
-        DeepseekVL2Config,
-        MultiModalityConfig,
-        KimiVLConfig,
-        K2HorizonConfig,
-        LocateAnythingConfig,
-        InternVLChatConfig,
-        LagunaConfig,
-        Spark2_5Config,
-        Step3VLConfig,
-        LongcatFlashConfig,
-        Olmo3Config,
-        MuseGlimmerConfig,
-        MuseGlimmerAssistantConfig,
-        KimiK3Config,
         Glm5NextConfig,
         Glm5NextTextConfig,
-        KimiLinearConfig,
-        Qwen3NextConfig,
-        Qwen4ExpConfig,
-        Qwen4ExpTextConfig,
-        FalconH1Config,
-        FalconMambaConfig,
-        Mamba2Config,
-        MambaConfig,
-        GigaChat35Config,
-        GraniteMoeHybridConfig,
-        HYV4Config,
-        DotsVLMConfig,
-        DotsOCRConfig,
-        Dots3Config,
-        NemotronH_Nano_VL_V2_Config,
-        NemotronH_Nano_Omni_Reasoning_V3_Config,
-        NemotronH_Omni_Reasoning_V3_Config,
-        NemotronHConfig,
-        NemotronHPuzzleConfig,
-        NanbeigeConfig,
-        DeepseekVLV2Config,
-        Qwen3_5Config,
-        Qwen3_5MoeConfig,
-        Qwen3_5TextConfig,
-        Qwen3_5MoeTextConfig,
-        InternS2PreviewConfig,
-        IQuestQ1Config,
-        IQuestQ1MTPConfig,
-        InternS2MobiusConfig,
-        InternS2MobiusTextConfig,
-        JetNemotronConfig,
-        JetVLMConfig,
         KimiK25Config,
-        Step3p5Config,
-        Step3p7Config,
-        MiniCPMHybridConfig,
-        MiniCPMV4_6Config,
-        MiniCPMV4_6VisionConfig,
-        MiniCPMV4_7Config,
-        InklingModelConfig,
-        InklingAudioConfig,
-        InklingVisionConfig,
-        InklingMMConfig,
-        MiniMaxM3VLConfig,
-        XllmConfig,
+        LagunaConfig,
     ]
 }
 
@@ -286,48 +151,6 @@ for name, cls in _CONFIG_REGISTRY.items():
         err = str(e).lower()
         if "already registered" not in err and "already used" not in err:
             logger.warning("Failed to register config %s: %s", name, e)
-
-# Cosmos3 (understanding tower) reuses the Qwen3-VL config schema. Register it
-# with AutoConfig only (not `_CONFIG_REGISTRY`), so the nested `text_config` is
-# flattened onto the top-level config in `get_config` — the same path the base
-# Qwen3-VL config relies on. Adding it to `_CONFIG_REGISTRY` would trigger a
-# `from_pretrained` reload that drops that flattening.
-#
-# transformers owns `cosmos3_omni` as `Cosmos3OmniConfig`, so the name
-# constraint above means this registration must lose to it.
-try:
-    AutoConfig.register(Cosmos3Config.model_type, Cosmos3Config)
-except ValueError as e:
-    err = str(e).lower()
-    if "already registered" not in err and "already used" not in err:
-        logger.warning("Failed to register config %s: %s", Cosmos3Config.model_type, e)
-
-# Cosmos3-Edge native text support starts from the checkpoint root config, then
-# consumes ``text_config`` in ``decoupled_engine.srt.models.cosmos3_edge``. Keep it out of
-# `_CONFIG_REGISTRY` so the generic parser can flatten text attributes onto the
-# root config after `AutoConfig.from_pretrained`, matching other multimodal
-# configs that use a text sub-config.
-#
-# `exist_ok=True`: no registry re-parse backs these up, so AutoConfig itself
-# must resolve to SGLang's. Safe because they reuse the native class names.
-for _cosmos3_edge_config_cls in (
-    Cosmos3EdgeTextConfig,
-    Cosmos3EdgeVisionConfig,
-    Cosmos3EdgeProjectorConfig,
-    Cosmos3EdgeConfig,
-):
-    try:
-        AutoConfig.register(
-            _cosmos3_edge_config_cls.model_type,
-            _cosmos3_edge_config_cls,
-            exist_ok=True,
-        )
-    except ValueError as e:
-        logger.warning(
-            "Failed to register config %s: %s",
-            _cosmos3_edge_config_cls.model_type,
-            e,
-        )
 
 
 # ---------------------------------------------------------------------------

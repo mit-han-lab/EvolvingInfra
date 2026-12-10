@@ -1,3 +1,4 @@
+# Adapted from SGLang python/sglang/srt/layers/attention/dsv4/dsv41_sparse.py (commit 297e54fd10), modified for evolving-infra.
 """DeepSeek V4.1 ratio-1/2 compressors and indexers.
 
 Only kv_source layers own compressed latents; later layers of the same ratio
@@ -75,9 +76,29 @@ def token_req_indices(forward_batch, *, num_tokens=None) -> torch.Tensor:
     if forward_batch.forward_mode.is_decode():
         return req
     if forward_batch.forward_mode.is_target_verify():
-        return torch.repeat_interleave(
-            req, int(forward_batch.spec_info.draft_token_num), output_size=num_tokens
+        from decoupled_engine.srt.speculative.ragged_verify import (
+            resolve_ragged_verify_layout,
         )
+
+        ragged_layout = resolve_ragged_verify_layout(forward_batch)
+        draft_num = int(forward_batch.spec_info.draft_token_num)
+        n_tok = int(
+            forward_batch.positions.shape[0] if num_tokens is None else num_tokens
+        )
+        if ragged_layout is not None and n_tok != req.shape[0] * draft_num:
+            if n_tok == 0 or req.shape[0] == 0:
+                return req.new_empty((0,))
+            row = (
+                torch.searchsorted(
+                    ragged_layout.qo_indptr_device[1:],
+                    torch.arange(n_tok, dtype=torch.int32, device=req.device),
+                    right=True,
+                )
+                .clamp_max(req.shape[0] - 1)
+                .to(torch.int64)
+            )
+            return req[row]
+        return torch.repeat_interleave(req, draft_num, output_size=num_tokens)
     assert forward_batch.forward_mode.is_extend(), (
         "the V4.1 torch attention path serves extend, target-verify and decode"
     )
@@ -145,6 +166,42 @@ class DeepseekV41Compressor(nn.Module):
                 self.wgate = nn.Linear(
                     hidden_size, head_dim, bias=False, dtype=torch.bfloat16
                 )
+        # merge_index_head_weights: the projection's rows (wkv_gate, or wkv at ratio 1),
+        # then the layer indexer's weights_proj rows, as one [rows, hidden] tensor.
+        self.merged_weight: Optional[torch.Tensor] = None
+        self.index_head_rows = 0
+
+    def merge_index_head_weights(self, indexer: "DeepseekV41Indexer") -> None:
+        """One GEMM for this projection and the indexer's head weights, which both project the
+        layer's hidden state (the fused write paths only: wkv_gate at ratio 2, wkv at ratio 1).
+
+        Adapted from DeepInfer deepinfer/model_executor/models/v4_modules/attn.py@a679bb8, whose
+        current_hidden_proj appends the indexer's weights_proj rows to the compressor's. Both
+        parameters become views of the merged tensor, so their other readers are unchanged.
+        """
+        assert self.use_fused_compress and self.merged_weight is None
+        proj = self.wkv_gate if self.use_fused_gate else self.wkv
+        head = indexer.weights_proj
+        assert proj.weight.dtype == head.weight.dtype == torch.bfloat16
+        merged = torch.cat([proj.weight.data, head.weight.data], dim=0)
+        rows = proj.weight.shape[0]
+        proj.weight.data = merged[:rows]
+        head.weight.data = merged[rows:]
+        self.merged_weight = merged
+        self.index_head_rows = merged.shape[0] - rows
+
+    def project_with_index_head_weights(
+        self, x: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """The merged GEMM: (this projection, the indexer's raw head weights), column slices of
+        one output. fp32 at ratio 2, as project_fused; bf16 at ratio 1, as wkv."""
+        assert self.merged_weight is not None
+        if self.compress_ratio == 1:
+            out = nn.functional.linear(x, self.merged_weight)
+        else:
+            out = linear_bf16_fp32(x, self.merged_weight)
+        rows = self.merged_weight.shape[0] - self.index_head_rows
+        return out[:, :rows], out[:, rows:]
 
     def project(self, x: torch.Tensor) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         if self.compress_ratio == 1:
@@ -193,6 +250,7 @@ class DeepseekV41Indexer(nn.Module):
         head_dim: int,
         quant_config: Optional[QuantizationConfig],
         prefix: str,
+        merged_q: bool = False,
     ):
         super().__init__()
         self.n_heads = config.index_n_heads
@@ -206,14 +264,21 @@ class DeepseekV41Indexer(nn.Module):
         self.candidate_topk_blocks = config.candidate_topk_blocks
         self.candidate_block_size = config.candidate_block_size
         self.softmax_scale = self.index_head_dim**-0.5
-        self.wq_b = ReplicatedLinear(
-            config.q_lora_rank,
-            self.n_heads * self.index_head_dim,
-            bias=False,
-            quant_config=quant_config,
-            params_dtype=torch.bfloat16,
-            prefix=add_prefix("wq_b", prefix),
-        )
+        # Adapted from DeepInfer deepinfer/model_executor/models/v4_modules/attn.py@a679bb8: with merged_q the
+        # attention's wq_b also holds this projection's rows, so one GEMM over q_lora makes both queries, and the
+        # layer passes this indexer those columns wherever it would pass q_lora (see project_q).
+        self.merged_q = merged_q
+        # An event after the merged GEMM when the layer runs it on another stream; project_q waits on it.
+        self.merged_q_ready: Optional[torch.cuda.Event] = None
+        if not merged_q:
+            self.wq_b = ReplicatedLinear(
+                config.q_lora_rank,
+                self.n_heads * self.index_head_dim,
+                bias=False,
+                quant_config=quant_config,
+                params_dtype=torch.bfloat16,
+                prefix=add_prefix("wq_b", prefix),
+            )
         self.weights_proj = ReplicatedLinear(
             config.hidden_size,
             self.n_heads,
@@ -230,6 +295,9 @@ class DeepseekV41Indexer(nn.Module):
         self.weights_proj_small_max_m = _small_weights_proj_max_m(
             self.n_heads, config.hidden_size
         )
+        # The raw head weights the compressor's merged GEMM made for this layer's next scoring
+        # (DeepseekV41Compressor.merge_index_head_weights), or None.
+        self._merged_head_weights: Optional[torch.Tensor] = None
         if self.owns_k:
             self.wk = nn.Linear(
                 head_dim, self.index_head_dim, bias=False, dtype=torch.bfloat16
@@ -254,6 +322,19 @@ class DeepseekV41Indexer(nn.Module):
         k = self.k_norm(self.forward_wk(latent))
         return _rope_fq4(k, freqs, self.rope_head_dim)
 
+    def project_q(self, q_lora: torch.Tensor) -> torch.Tensor:
+        """The index queries before RoPE, ``[rows, n_heads * index_head_dim]``: ``wq_b(q_lora)``,
+        or with ``merged_q`` the argument itself, which then holds those columns of the attention's
+        merged ``wq_b`` output (rows a wider stride apart), once that GEMM has run."""
+        if not self.merged_q:
+            q, _ = self.wq_b(q_lora)
+            return q
+        ready, self.merged_q_ready = self.merged_q_ready, None
+        if ready is not None:
+            torch.cuda.current_stream().wait_event(ready)
+        assert q_lora.shape[-1] == self.n_heads * self.index_head_dim, q_lora.shape
+        return q_lora
+
     def queries(
         self,
         q_lora: torch.Tensor,
@@ -262,7 +343,8 @@ class DeepseekV41Indexer(nn.Module):
     ) -> torch.Tensor:
         """freqs per token, or the whole table with positions (gathered inside the
         fused RoPE launch)."""
-        q, _ = self.wq_b(q_lora)
+        # The fused RoPE reads contiguous rows; only merged queries are strided.
+        q = self.project_q(q_lora).contiguous()
         q = q.view(q.shape[0], self.n_local_heads, self.index_head_dim)
         return _rope_fq4(q, freqs, self.rope_head_dim, positions=positions)
 
@@ -275,11 +357,27 @@ class DeepseekV41Indexer(nn.Module):
         w, _ = self.weights_proj(x)
         return w
 
+    def stash_head_weights(self, head_weights: Optional[torch.Tensor]) -> None:
+        """Hand the next scoring of this layer the raw head weights of the compressor's merged
+        GEMM (``[rows, heads]``, fp32 or bf16, possibly strided), or clear them with None."""
+        self._merged_head_weights = head_weights
+
+    def take_head_weights(self, rows: int) -> Optional[torch.Tensor]:
+        """The stashed raw head weights if they cover ``rows`` rows, else None; clears the stash."""
+        head_weights, self._merged_head_weights = self._merged_head_weights, None
+        if head_weights is None or head_weights.shape[0] != rows:
+            return None
+        return head_weights
+
     @property
     def head_weight_scale(self) -> float:
         return self.softmax_scale * self.n_heads**-0.5
 
     def head_weights(self, x: torch.Tensor) -> torch.Tensor:
+        stashed = self.take_head_weights(x.shape[0])
+        if stashed is not None:
+            # weights_proj's own output is bf16: round the merged GEMM's fp32 the same way.
+            return stashed.to(torch.bfloat16) * self.head_weight_scale
         return self.head_weights_raw(x) * self.head_weight_scale
 
     def scores(

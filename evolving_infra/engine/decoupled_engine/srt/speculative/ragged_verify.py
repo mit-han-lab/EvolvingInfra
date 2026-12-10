@@ -31,6 +31,90 @@ def ragged_verify_compact_enabled() -> bool:
     return read_ragged_verify_mode() == RaggedVerifyMode.COMPACT
 
 
+class RpToptSchedule(msgspec.Struct, frozen=True):
+    """Deterministic piecewise-linear bs -> target verify token budget schedule
+    for zero-lag GPU rp_topt packed ragged verify (SGLANG_OPT_DSV41_RP_TOPT_SPEC)."""
+
+    breakpoints: Tuple[Tuple[int, int], ...]
+
+    def target_tokens_for(
+        self, tier_num_reqs: int, *, verify_num_draft_tokens: int
+    ) -> int:
+        r = int(tier_num_reqs)
+        if r <= 0:
+            return 0
+        full = r * int(verify_num_draft_tokens)
+        pts = self.breakpoints
+        if r <= pts[0][0]:
+            # Below first breakpoint: full verify (or capped proportionally if first pt < full)
+            if r == pts[0][0]:
+                target = pts[0][1]
+            else:
+                target = full
+        elif r >= pts[-1][0]:
+            target = pts[-1][1]
+        else:
+            target = full
+            for (b0, m0), (b1, m1) in zip(pts, pts[1:]):
+                if b0 <= r <= b1:
+                    frac = (r - b0) / float(b1 - b0)
+                    target = int(round(m0 + (m1 - m0) * frac))
+                    break
+        return max(r, min(full, target))
+
+    def extra_capture_buckets(self) -> list[int]:
+        return sorted({m for _, m in self.breakpoints if m > 0})
+
+    def max_capture_tokens(self) -> int:
+        return max(m for _, m in self.breakpoints)
+
+
+def parse_rp_topt_spec(spec: str) -> Optional[RpToptSchedule]:
+    raw = spec.strip()
+    if not raw:
+        return None
+    pts: list[tuple[int, int]] = []
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if ":" not in item:
+            raise ValueError(
+                f"Invalid SGLANG_OPT_DSV41_RP_TOPT_SPEC entry {item!r}; expected 'bs:tokens'."
+            )
+        b_s, m_s = item.split(":", 1)
+        b, m = int(b_s.strip()), int(m_s.strip())
+        if b < 1 or m < b:
+            raise ValueError(
+                f"Invalid SGLANG_OPT_DSV41_RP_TOPT_SPEC breakpoint {b}:{m} (need 1 <= bs <= tokens)."
+            )
+        pts.append((b, m))
+    if not pts:
+        return None
+    pts.sort(key=lambda x: x[0])
+    for (b0, _), (b1, _) in zip(pts, pts[1:]):
+        if b0 == b1:
+            raise ValueError(
+                f"Duplicate bs={b0} in SGLANG_OPT_DSV41_RP_TOPT_SPEC={spec!r}."
+            )
+    return RpToptSchedule(breakpoints=tuple(pts))
+
+
+def rp_topt_zero_lag_enabled() -> bool:
+    return (
+        bool(envs.SGLANG_OPT_DSV41_RP_TOPT_SPEC.get().strip())
+        and read_ragged_verify_mode() is RaggedVerifyMode.COMPACT
+    )
+
+
+def online_mtp_varlen_enabled() -> bool:
+    return (
+        bool(envs.SGLANG_OPT_DSV41_MTP_VARLEN_ONLINE.get())
+        and read_ragged_verify_mode() is RaggedVerifyMode.COMPACT
+        and not rp_topt_zero_lag_enabled()
+    )
+
+
 def round_up_grid(total: int, grid: Sequence[int]) -> int:
     if not grid:
         raise ValueError("round_up_grid requires a non-empty grid")
@@ -58,6 +142,9 @@ class RaggedVerifyLayout(msgspec.Struct, frozen=True):
     # Per-row upper bound (capped padded variant); rows never exceed it, so
     # dense [bs, cap] consumers stay in bounds. None = full-coverage variant.
     cap: Optional[int] = None
+    # True when every live request verifies all verify_num_draft_tokens in exact
+    # strided order (allows zero-copy compact bypass on unpruned small batches).
+    is_uniform_full: bool = False
 
     def __post_init__(self) -> None:
         if self.verify_lens_cpu is None:
@@ -278,7 +365,7 @@ def compute_target_verify_graph_key(
 
 class VerifyExtendLengths(msgspec.Struct, frozen=True):
     seq_lens_extended: torch.Tensor
-    seq_lens_cpu_extended: List[int]
+    seq_lens_cpu_extended: Optional[List[int]]
     extend_seq_lens_cpu: List[int]
     num_tokens: int
     extend_start_loc: Optional[torch.Tensor]
@@ -287,12 +374,16 @@ class VerifyExtendLengths(msgspec.Struct, frozen=True):
 def compute_uniform_extend_lengths(
     *,
     seq_lens: torch.Tensor,
-    seq_lens_cpu: List[int],
+    seq_lens_cpu: Optional[List[int]],
     extend_len: int,
 ) -> VerifyExtendLengths:
-    batch_size = len(seq_lens_cpu)
+    """Every request extends by ``extend_len``. Without host lengths the host
+    extended lengths are None; the batch size comes from the device tensor."""
+    batch_size = seq_lens.shape[0]
     seq_lens_extended = seq_lens + extend_len
-    seq_lens_cpu_extended = [x + extend_len for x in seq_lens_cpu]
+    seq_lens_cpu_extended = (
+        None if seq_lens_cpu is None else [x + extend_len for x in seq_lens_cpu]
+    )
     extend_seq_lens_cpu = [extend_len] * batch_size
     num_tokens = extend_len * batch_size
     return VerifyExtendLengths(

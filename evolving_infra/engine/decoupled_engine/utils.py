@@ -141,18 +141,10 @@ def read_jsonl(filename: str):
 
 
 def dump_state_text(filename: str, states: list, mode: str = "w"):
-    """Dump program state in a text file."""
-    from decoupled_engine.lang.interpreter import ProgramState
-
+    """Dump state strings to a text file."""
     with open(filename, mode) as fout:
         for i, s in enumerate(states):
-            if isinstance(s, str):
-                pass
-            elif isinstance(s, ProgramState):
-                s = s.text()
-            else:
-                s = str(s)
-
+            s = s if isinstance(s, str) else str(s)
             fout.write(
                 "=" * 40 + f" {i} " + "=" * 40 + "\n" + s + "\n" + "=" * 80 + "\n\n"
             )

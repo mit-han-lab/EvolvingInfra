@@ -266,6 +266,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     _metadata_prep_fork: Optional[tuple] = None
     _metadata_prep_fork_resolved = False
     _early_verify_metadata = None
+    _dp_local_graph_bucketing = False
     _skips_prefilled_inputs = False
     _prefilled_inputs: Optional[tuple] = None
     num_prefilled_input_skips = 0
@@ -399,15 +400,39 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             and (self.capture_forward_mode == ForwardMode.TARGET_VERIFY)
             and not self.model_runner.is_draft_worker
         )
+        from decoupled_engine.srt.speculative.ragged_verify import (
+            online_mtp_varlen_enabled,
+        )
+
+        self._online_mtp_varlen = (
+            self.ragged_verify_mode and online_mtp_varlen_enabled()
+        )
         self.capture_num_tokens: Optional[list[int]] = (
             self._build_ragged_verify_token_buckets()
             if self.ragged_verify_mode
             else None
         )
+        self._rp_topt_sched = None
+        self._rp_topt_slots_by_tokens: Optional[dict[int, int]] = (
+            self._build_rp_topt_capture_slots()
+            if self.ragged_verify_mode
+            else None
+        )
+        self.ragged_verify_capture_slots: Optional[dict[int, int]] = (
+            {
+                t: self._ragged_capture_slots(t)
+                for t in self.capture_num_tokens
+            }
+            if self.ragged_verify_mode and self.capture_num_tokens
+            else None
+        )
+        self.ragged_verify_perf_curve: Optional[list[tuple[int, float]]] = None
         self._ragged_graph_size = 0
         # Per-tier capture layouts; their verify_lens / qo_indptr tensors are
         # baked into the captured graphs and refreshed in place each replay.
         self._captured_ragged_layouts: dict[int, object] = {}
+        self._staged_uniform_tiers: set[int] = set()
+        self._last_staged_ragged_key: Optional[tuple[int, int]] = None
         if self.ragged_verify_mode and (
             self.enable_two_batch_overlap
             or model_runner.lora_manager is not None
@@ -467,13 +492,16 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         logits_buffer_rows = self._next_token_logits_buffer_capacity_rows(
             self.max_num_token
         )
+        logits_buffer_dtype = self._logits_buffer_dtype()
         self.buffers: DecodeInputBuffers = DecodeInputBuffers.create(
             device=self.device,
             max_bs=self.max_bs,
             max_num_token=self.max_num_token,
             hidden_size=self.model_runner.model_config.hidden_size,
             next_token_logits_buffer=self.model_runner.graph_shared_output.get_logits_buffer(
-                self.model_runner.model_config.vocab_size, rows=logits_buffer_rows
+                self.model_runner.model_config.vocab_size,
+                rows=logits_buffer_rows,
+                dtype=logits_buffer_dtype,
             ),
             dtype=self.model_runner.model_config.dtype,
             num_dp_ranks=self.num_dp_ranks,
@@ -573,6 +601,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         if self._draft_metadata_glue or self._target_metadata_glue:
             self._metadata_glue = MetadataGlueGraph(self.device)
         self._skip_glued_replay_view = envs.SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW.get()
+        self._dp_local_graph_bucketing = self._resolve_dp_local_graph_bucketing()
         # SGLANG_OPT_DSV41_TARGET_METADATA_EARLY: the verify's inputs and metadata glue
         # graph run on a side stream beside the draft graph (stage_verify_metadata_early).
         self._early_verify_metadata: Optional[EarlyVerifyMetadata] = (
@@ -602,10 +631,160 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             raise Exception(
                 f"Capture cuda graph failed: {e}\n{CUDA_GRAPH_CAPTURE_FAILED_MSG}"
             )
+        if self._online_mtp_varlen and self.capture_num_tokens:
+            self._profile_ragged_verify_perf_curve()
+
+    def _profile_ragged_verify_perf_curve(self) -> None:
+        """Startup CUDA-event benchmark of captured ragged-verify buckets to build
+        the online MTP_VARLEN baseline perf curve (Adapted from DeepInfer
+        cuda_graph_runner.py@a679bb8). All ranks replay identical anchors in
+        lockstep so MegaMoE cross-rank barriers stay aligned."""
+        from decoupled_engine.srt.speculative.dspark_components.online_mtp_varlen import (
+            interpolate_decode_perf_curve,
+        )
+
+        buckets = list(self.capture_num_tokens or [])
+        if not buckets or not torch.cuda.is_available():
+            return
+        n = len(buckets)
+        if n <= 14:
+            anchor_indices = list(range(n))
+        else:
+            anchor_indices = sorted(
+                {0, n - 1}
+                | {int(round(i * (n - 1) / 13.0)) for i in range(14)}
+            )
+        anchors_tokens = [buckets[i] for i in anchor_indices]
+
+        variants = self.attention_graph_variants
+        attention_variant = (
+            variants.capture_labels[-1]
+            if variants is not None and variants.capture_labels
+            else None
+        )
+        variant_label = "nolora" if self.record_nolora_graph else None
+        stream_idx = 0 if self.enable_pdmux else None
+
+        tp_group = get_parallel().tp_group
+        has_dist = (
+            tp_group is not None
+            and tp_group.world_size > 1
+            and torch.distributed.is_initialized()
+        )
+        measured: list[tuple[int, float]] = []
+        warmup_iters = 2
+        timed_iters = 5
+        start_evt = torch.cuda.Event(enable_timing=True)
+        end_evt = torch.cuda.Event(enable_timing=True)
+
+        torch.cuda.synchronize()
+        if has_dist:
+            torch.distributed.barrier(group=tp_group.cpu_group)
+
+        tp_rank = get_parallel().tp_rank
+        vocab_size = max(
+            1, int(getattr(self.model_runner.model_config, "vocab_size", 32768) or 32768)
+        )
+        with self.model_context(), self.backend.replay_session():
+            for num_tokens in anchors_tokens:
+                bs = self._ragged_capture_slots(num_tokens)
+                key = self._make_graph_key(
+                    num_tokens,
+                    stream_idx=stream_idx,
+                    variant_label=variant_label,
+                    attention_variant=attention_variant,
+                )
+                forward_batch, attn_backend, _ = self.capture_prepare(
+                    bs, stream_idx=stream_idx, num_tokens=num_tokens
+                )
+                if not self.backend.can_run(forward_batch, key):
+                    continue
+                # Populate diverse deterministic token IDs & positions so the MoE
+                # router balances tokens across all experts (all-zero input_ids
+                # collapses every token onto the same 8 experts and inflates the
+                # profiled slope 3-4x).
+                tok_idx = torch.arange(num_tokens, device=self.device, dtype=torch.int64)
+                self.buffers.input_ids[:num_tokens].copy_(
+                    ((tok_idx * 997 + 17 + tp_rank * 37) % vocab_size).to(
+                        self.buffers.input_ids.dtype
+                    )
+                )
+                self.buffers.positions[:num_tokens].copy_(
+                    (tok_idx % 64).to(self.buffers.positions.dtype)
+                )
+                with forward_context(
+                    ForwardContext(attn_backend=attn_backend),
+                    forward_batch=forward_batch,
+                ):
+                    for _ in range(warmup_iters):
+                        self.backend.replay(key, forward_batch)
+                    torch.cuda.synchronize()
+                    if has_dist:
+                        torch.distributed.barrier(group=tp_group.cpu_group)
+                    start_evt.record()
+                    for _ in range(timed_iters):
+                        self.backend.replay(key, forward_batch)
+                    end_evt.record()
+                    end_evt.synchronize()
+                    avg_ms = float(start_evt.elapsed_time(end_evt)) / float(timed_iters)
+                    measured.append((num_tokens, avg_ms))
+        self.buffers.input_ids.zero_()
+        self.buffers.positions.zero_()
+
+        if not measured:
+            return
+        if has_dist:
+            t = torch.tensor([m for _, m in measured], dtype=torch.float64)
+            torch.distributed.all_reduce(
+                t, op=torch.distributed.ReduceOp.SUM, group=tp_group.cpu_group
+            )
+            t /= float(tp_group.world_size)
+            measured = [(g, float(v)) for (g, _), v in zip(measured, t.tolist())]
+
+        self.ragged_verify_perf_curve = interpolate_decode_perf_curve(
+            anchors=measured,
+            all_buckets=buckets,
+        )
+        if get_parallel().tp_rank == 0:
+            sample_str = ", ".join(f"{g}:{ms:.2f}ms" for g, ms in measured)
+            logger.info(
+                "Online MTP_VARLEN startup decode perf curve profiled "
+                "(%d anchors -> %d buckets): %s",
+                len(measured),
+                len(self.ragged_verify_perf_curve),
+                sample_str,
+            )
 
     def _next_token_logits_buffer_capacity_rows(self, max_num_tokens: int) -> int:
         """Rows reserved for the largest shared logits output."""
         return max_num_tokens
+
+    def _logits_buffer_dtype(self) -> torch.dtype:
+        """Dtype of the shared next-token logits buffer for this runner."""
+        if not envs.SGLANG_OPT_DSV41_BF16_VERIFY_LOGITS.get():
+            return torch.float
+        if (
+            self.device_module is not torch.cuda
+            or self.model_runner.is_draft_worker
+            or not self.model_runner.spec_algorithm.is_dspark()
+            or self.capture_forward_mode != ForwardMode.TARGET_VERIFY
+            or self.model_runner.model_config.dtype != torch.bfloat16
+        ):
+            return torch.float
+        model = getattr(self.model_runner, "model", None)
+        lp = getattr(model, "logits_processor", None)
+        if lp is None:
+            return torch.float
+        if (
+            lp.use_fp32_lm_head
+            or lp.use_fp32_lm_head_output
+            or lp.final_logit_softcapping
+            or lp.logit_scale is not None
+            or lp.do_tensor_parallel_all_gather
+            or lp.do_tensor_parallel_all_gather_dp_attn
+        ):
+            return torch.float
+        return torch.bfloat16
 
     def _forks_draft_metadata_prep(self) -> bool:
         from decoupled_engine.srt.layers.attention.deepseek_v4_backend import (
@@ -697,6 +876,63 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self.model_runner.shared_read_done_event = read_done
 
     def _build_ragged_verify_token_buckets(self) -> list[int]:
+        from decoupled_engine.srt.speculative.ragged_verify import (
+            online_mtp_varlen_enabled,
+            parse_rp_topt_spec,
+            rp_topt_zero_lag_enabled,
+        )
+
+        if online_mtp_varlen_enabled():
+            from decoupled_engine.srt.speculative.dspark_components.online_mtp_varlen import (
+                build_online_mtp_varlen_token_buckets,
+            )
+
+            interval = envs.SGLANG_OPT_DSV41_MTP_VARLEN_BUCKET_INTERVAL.get() or 16
+            buckets = build_online_mtp_varlen_token_buckets(
+                capture_bs=self.capture_bs,
+                max_bs=self.max_bs,
+                req_width=self.captured_req_width,
+                interval=interval,
+            )
+            assert buckets and buckets[0] > 0, f"{buckets=}"
+            return buckets
+        if rp_topt_zero_lag_enabled():
+            sched = parse_rp_topt_spec(envs.SGLANG_OPT_DSV41_RP_TOPT_SPEC.get())
+            assert sched is not None
+            max_cap = min(
+                max(sched.max_capture_tokens(), self.max_bs),
+                self.max_bs * self.captured_req_width,
+            )
+            first_bp_bs = sched.breakpoints[0][0]
+            fine_buckets = envs.SGLANG_OPT_DSV41_RP_TOPT_FINE_BUCKETS.get()
+            snap_step = 16 if fine_buckets else 32
+            buckets_set: set[int] = set()
+            # Keep exact bs * width below first breakpoint so small batches stay zero-pad.
+            # Under SGLANG_OPT_DSV41_RP_TOPT_FINE_BUCKETS, also keep exact bs * width on
+            # any uniform-full tier (preserving zero-pad uniform fast paths in layout
+            # staging, fused compressor, and indexer) and snap compacted tiers to 16 tokens.
+            for bs in self.capture_bs:
+                full_t = bs * self.captured_req_width
+                if bs <= first_bp_bs:
+                    if full_t <= max_cap:
+                        buckets_set.add(full_t)
+                else:
+                    t = sched.target_tokens_for(
+                        bs, verify_num_draft_tokens=self.captured_req_width
+                    )
+                    if fine_buckets and t == full_t:
+                        if full_t <= max_cap:
+                            buckets_set.add(full_t)
+                    else:
+                        tsnap = min(max_cap, ((t + snap_step - 1) // snap_step) * snap_step)
+                        buckets_set.add(max(bs, tsnap))
+            for m in sched.extra_capture_buckets():
+                if m <= max_cap:
+                    buckets_set.add(m)
+            buckets_set.add(max_cap)
+            buckets = sorted(b for b in buckets_set if b > 0)
+            assert buckets and buckets[0] > 0, f"{buckets=}"
+            return buckets
         buckets = sorted({bs * self.captured_req_width for bs in self.capture_bs})
         assert buckets and buckets[0] > 0, f"{buckets=}"
         return buckets
@@ -788,10 +1024,65 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
         return not draft_is_deepseek_v4()
 
+    def _build_rp_topt_capture_slots(self) -> Optional[dict[int, int]]:
+        from decoupled_engine.srt.speculative.ragged_verify import (
+            parse_rp_topt_spec,
+            round_up_grid,
+            rp_topt_zero_lag_enabled,
+        )
+
+        if not rp_topt_zero_lag_enabled() or not self.capture_num_tokens:
+            return None
+        sched = parse_rp_topt_spec(envs.SGLANG_OPT_DSV41_RP_TOPT_SPEC.get())
+        assert sched is not None
+        self._rp_topt_sched = sched
+        grid = self.capture_num_tokens
+        slots_by_tier: dict[int, int] = {}
+        for b in range(1, self.max_bs + 1):
+            t = sched.target_tokens_for(
+                b, verify_num_draft_tokens=self.captured_req_width
+            )
+            if t <= grid[-1]:
+                tier = round_up_grid(t, grid)
+                slots_by_tier[tier] = max(slots_by_tier.get(tier, 1), b)
+        running = 1
+        out: dict[int, int] = {}
+        for tier in grid:
+            running = max(running, slots_by_tier.get(tier, running))
+            min_pack = (tier + self.captured_req_width - 1) // self.captured_req_width
+            out[tier] = min(max(running, min_pack), tier, self.max_bs)
+        return out
+
     def _ragged_capture_slots(self, num_tokens: int) -> int:
         if envs.SGLANG_TEST_RAGGED_VERIFY_FORCE_UNIFORM_CAPTURE.get():
             return num_tokens // self.captured_req_width
+        if self._rp_topt_slots_by_tokens is not None and num_tokens in self._rp_topt_slots_by_tokens:
+            return self._rp_topt_slots_by_tokens[num_tokens]
+        if (
+            self._online_mtp_varlen
+            and envs.SGLANG_OPT_DSV41_MTP_VARLEN_TIGHT_SLOTS.get()
+        ):
+            from decoupled_engine.srt.speculative.dspark_components.online_mtp_varlen import (
+                tight_ragged_capture_slots,
+            )
+
+            return tight_ragged_capture_slots(
+                num_tokens,
+                max_bs=self.max_bs,
+                req_width=self.captured_req_width,
+                min_avg_len=envs.SGLANG_OPT_DSV41_MTP_VARLEN_TIGHT_SLOTS_MIN_AVG_LEN.get(),
+            )
         return min(num_tokens, self.max_bs)
+
+    @property
+    def _dynamic_ragged_verify(self) -> bool:
+        return bool(
+            getattr(self, "ragged_verify_mode", False)
+            and (
+                getattr(self, "_rp_topt_sched", None) is not None
+                or getattr(self, "_online_mtp_varlen", False)
+            )
+        )
 
     def _capture_ragged_verify_layout(self, num_tokens: int):
         if not self.ragged_verify_mode:
@@ -819,6 +1110,28 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         self._captured_ragged_layouts[num_tokens] = layout
         return layout
 
+    def _rp_topt_idle_graph_size(self, forward_batch: ForwardBatch) -> Optional[int]:
+        if (
+            not self.ragged_verify_mode
+            or not self._dynamic_ragged_verify
+            or not forward_batch.forward_mode.is_idle()
+            or not self.require_mlp_tp_gather
+        ):
+            return None
+        if self._dp_local_graph_bucketing and self.capture_num_tokens:
+            return self.capture_num_tokens[0]
+        if self._rp_topt_sched is None:
+            return self.capture_num_tokens[0] if self.capture_num_tokens else None
+        max_bs = self._max_dp_batch_size(forward_batch)
+        if max_bs <= 0 or max_bs > self.max_bs:
+            return None
+        raw = self._rp_topt_sched.target_tokens_for(
+            max_bs, verify_num_draft_tokens=self.captured_req_width
+        )
+        if raw > self.capture_num_tokens[-1]:
+            return None
+        return self._ragged_graph_num_tokens(raw)
+
     def _stage_ragged_verify_layout(self, ragged_layout, graph_size_key: int) -> None:
         # Without this refresh every replay reuses the capture-time synthetic
         # verify_lens / qo_indptr and mis-slices the packed q rows.
@@ -826,6 +1139,46 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         if cap_layout is None:
             return
         live = ragged_layout
+        if self._dynamic_ragged_verify:
+            if (
+                live.is_uniform_full
+                and graph_size_key == cap_layout.bs * self.captured_req_width
+            ):
+                if graph_size_key in self._staged_uniform_tiers:
+                    return
+                if live.bs != cap_layout.bs:
+                    live = live.padded_to_bucket(padded_bs=cap_layout.bs, cap=None)
+                cap_layout.verify_lens.copy_(live.verify_lens)
+                cap_layout.qo_indptr_device.copy_(live.qo_indptr_device)
+                cap_layout.extend_start_loc.copy_(live.extend_start_loc)
+                self._staged_uniform_tiers.add(graph_size_key)
+                return
+            self._staged_uniform_tiers.discard(graph_size_key)
+            if envs.SGLANG_OPT_DSV41_MTP_VARLEN_GLUE_ALL_TIERS.get() and live.cap is None:
+                from decoupled_engine.kernels.ops.speculative.ragged_verify_kernels import (
+                    stage_ragged_layout_into,
+                )
+
+                stage_ragged_layout_into(
+                    verify_lens=live.verify_lens,
+                    bs=live.bs,
+                    padded_bs=cap_layout.bs,
+                    graph_num_tokens=graph_size_key,
+                    out_verify_lens=cap_layout.verify_lens,
+                    out_qo_indptr=cap_layout.qo_indptr_device,
+                    out_extend_start_loc=cap_layout.extend_start_loc,
+                )
+                return
+            if (
+                live.bs != cap_layout.bs
+                or live.total_verify_tokens != graph_size_key
+                or live.cap is not None
+            ):
+                live = live.padded_to_bucket(padded_bs=cap_layout.bs, cap=None)
+            cap_layout.verify_lens.copy_(live.verify_lens)
+            cap_layout.qo_indptr_device.copy_(live.qo_indptr_device)
+            cap_layout.extend_start_loc.copy_(live.extend_start_loc)
+            return
         if live.bs != cap_layout.bs or live.cap is None:
             live = live.padded_to_bucket(
                 padded_bs=cap_layout.bs, cap=self.captured_req_width
@@ -854,6 +1207,17 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         )
         if ragged_layout is not None:
             return self._can_run_ragged_verify_graph(forward_batch, ragged_layout)
+        idle_graph_size = self._rp_topt_idle_graph_size(forward_batch)
+        if idle_graph_size is not None:
+            return (
+                self.attn_backend.supports_ragged_verify_graph
+                and idle_graph_size in self._captured_ragged_layouts
+                and (
+                    forward_batch.can_run_decode_cuda_graph
+                    if self.require_mlp_sync
+                    else True
+                )
+            )
         if self.ragged_verify_mode and forward_batch.forward_mode.is_target_verify():
             return False
 
@@ -868,7 +1232,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         ):
             return False
 
-        if self.require_mlp_tp_gather:
+        if self.require_mlp_tp_gather and not self._dp_local_graph_bucketing:
             cuda_graph_bs = self._max_dp_batch_size(forward_batch)
         else:
             cuda_graph_bs = forward_batch.batch_size
@@ -1322,14 +1686,27 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             empty_cache=False,
         )
         # Reverse so cuda graphs share memory better.
+        capture_items = (
+            list(reversed(self.capture_num_tokens))
+            if self.ragged_verify_mode and self.capture_num_tokens is not None
+            else list(reversed(self.capture_bs))
+        )
         capture_range = (
-            tqdm.tqdm(list(reversed(self.capture_bs)))
+            tqdm.tqdm(capture_items)
             if get_parallel().tp_rank == 0
-            else reversed(self.capture_bs)
+            else capture_items
         )
         lora_variants = ("lora", "nolora") if self.record_nolora_graph else (None,)
         variants = self.attention_graph_variants
-        for bs in capture_range:
+        for item in capture_range:
+            if self.ragged_verify_mode and self.capture_num_tokens is not None:
+                num_tokens_item = int(item)
+                bs = self._ragged_capture_slots(num_tokens_item)
+                desc_key = f"num_tokens={num_tokens_item} slots={bs}"
+            else:
+                bs = int(item)
+                num_tokens_item = bs * self.captured_req_width
+                desc_key = f"{bs=}"
             attention_variants = (
                 variants.capture_labels if variants is not None else (None,)
             )
@@ -1340,7 +1717,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     empty_cache=False,
                 )
                 capture_range.set_description(
-                    f"Capturing batches ({bs=} {avail_mem=:.2f} GB)"
+                    f"Capturing batches ({desc_key} {avail_mem=:.2f} GB)"
                 )
 
             for variant_label in lora_variants:
@@ -1348,12 +1725,15 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     for attention_variant in attention_variants:
                         _set_capture_attention_variant(attention_variant)
                         self._set_profile_trace_tag(
-                            bs, stream_idx, variant_label, attention_variant
+                            num_tokens_item if self.ragged_verify_mode else bs,
+                            stream_idx,
+                            variant_label,
+                            attention_variant,
                         )
                         with torch_compile_decoration.patch_model(
                             self.model_runner.model,
                             bs in self.compile_bs,
-                            num_tokens=bs * self.captured_req_width,
+                            num_tokens=num_tokens_item,
                             tp_group=get_parallel().tp_group,
                         ) as forward:
                             self.capture_one_shape(
@@ -1362,6 +1742,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                                 stream_idx,
                                 variant_label,
                                 attention_variant,
+                                num_tokens_override=(
+                                    num_tokens_item
+                                    if self.ragged_verify_mode
+                                    else None
+                                ),
                             )
         _set_capture_attention_variant(None)
 
@@ -1372,8 +1757,13 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         stream_idx: Optional[int] = None,
         variant_label: Optional[str] = None,
         attention_variant: Optional[str] = None,
+        num_tokens_override: Optional[int] = None,
     ):
-        num_tokens = size * self.captured_req_width
+        num_tokens = (
+            num_tokens_override
+            if num_tokens_override is not None
+            else size * self.captured_req_width
+        )
         bs = self._ragged_capture_slots(num_tokens) if self.ragged_verify_mode else size
 
         # Sanity-check: --debug-cuda-graph requires breakable backend.
@@ -1536,7 +1926,12 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if self.ragged_verify_mode
             else None
         )
-        is_ragged = ragged_layout is not None
+        idle_graph_size = (
+            self._rp_topt_idle_graph_size(forward_batch)
+            if ragged_layout is None
+            else None
+        )
+        is_ragged = ragged_layout is not None or idle_graph_size is not None
 
         self.deepep_adapter.replay()
 
@@ -1557,12 +1952,15 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     bs=self.bs, num_tokens=self.bs * self.captured_req_width
                 )
             )
-            if is_ragged:
-                assert self.raw_num_token == ragged_layout.graph_num_tokens, (
-                    f"stale ragged raw_num_token {self.raw_num_token} != "
+            if is_ragged and ragged_layout is not None:
+                assert self.raw_num_token <= ragged_layout.graph_num_tokens, (
+                    f"stale ragged raw_num_token {self.raw_num_token} > "
                     f"{ragged_layout.graph_num_tokens}"
                 )
-                self._stage_ragged_verify_layout(ragged_layout, graph_size_key)
+                staged_key = (id(ragged_layout), graph_size_key)
+                if self._last_staged_ragged_key != staged_key:
+                    self._stage_ragged_verify_layout(ragged_layout, graph_size_key)
+                self._last_staged_ragged_key = None
             self._set_dp_real_num_tokens(self.raw_num_token)
             self._copy_replay_inputs(forward_batch)
             if (
@@ -1605,9 +2003,16 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
         raw_bs = forward_batch.batch_size
 
-        if is_ragged:
-            raw_num_token = ragged_layout.graph_num_tokens
-            graph_size_key = self._ragged_graph_num_tokens(raw_num_token)
+        if idle_graph_size is not None:
+            self._last_staged_ragged_key = None
+            graph_size_key = idle_graph_size
+            bs = self._ragged_capture_slots(graph_size_key)
+            raw_num_token = 0
+            padded_num_tokens = graph_size_key
+        elif is_ragged:
+            graph_size_key = self._ragged_graph_num_tokens(
+                ragged_layout.graph_num_tokens
+            )
             assert graph_size_key == ragged_layout.graph_num_tokens, (
                 f"ragged verify tier mismatch: runner tier {graph_size_key} != "
                 f"layout graph_num_tokens {ragged_layout.graph_num_tokens}"
@@ -1617,11 +2022,18 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 f"ragged capture slots {bs} (tier {graph_size_key}) < raw_bs "
                 f"{raw_bs}; the planner must reject this batch before replay"
             )
+            raw_num_token = (
+                int(forward_batch.input_ids.shape[0])
+                if ragged_layout.is_uniform_full
+                else ragged_layout.graph_num_tokens
+            )
             padded_num_tokens = graph_size_key
             self._stage_ragged_verify_layout(ragged_layout, graph_size_key)
+            self._last_staged_ragged_key = (id(ragged_layout), graph_size_key)
         else:
+            self._last_staged_ragged_key = None
             raw_num_token = raw_bs * self.captured_req_width
-            if self.require_mlp_tp_gather:
+            if self.require_mlp_tp_gather and not self._dp_local_graph_bucketing:
                 max_batch_size = self._max_dp_batch_size(forward_batch)
                 bs = self._pad_to_bucket(max_batch_size, self.capture_bs)
             else:
@@ -1633,7 +2045,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
         attention_variant = self._resolve_attention_variant(forward_batch, bs)
         glue_key = self._glue_key(
-            bs, str(forward_batch.forward_mode), attention_variant
+            graph_size_key if is_ragged else bs,
+            str(forward_batch.forward_mode),
+            attention_variant,
         )
         early_staged = self._take_early_verify_metadata(
             forward_batch, raw_bs=raw_bs, bs=bs, is_ragged=is_ragged, key=glue_key
@@ -1715,7 +2129,16 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         static-verify draft runner whose backend accepts it."""
         if not self.model_runner.is_draft_worker:
             return False
-        if envs.SGLANG_RAGGED_VERIFY_MODE.get() != "static":
+        from decoupled_engine.srt.speculative.ragged_verify import (
+            online_mtp_varlen_enabled,
+            rp_topt_zero_lag_enabled,
+        )
+
+        if (
+            envs.SGLANG_RAGGED_VERIFY_MODE.get() != "static"
+            and not rp_topt_zero_lag_enabled()
+            and not online_mtp_varlen_enabled()
+        ):
             why = "ragged verify"
         else:
             why = self.attn_backend.glue_draft_metadata()
@@ -1740,10 +2163,22 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # Glue-graph fast path: pointer-stable prep (static buffers + pool
         # tensors only) is captured per key; guards keep every python-visible
         # branch inside the backends constant for that key.
+        # For zero-lag rp_topt compact verify, only glue small tiers (bs <= 4,
+        # warmed in B=4 warmup) unless SGLANG_OPT_DSV41_MTP_VARLEN_GLUE_ALL_TIERS
+        # is explicitly enabled (which glues all dynamic ragged tiers once per
+        # tier to eliminate ~5 ms/step eager Python metadata prep).
+        rp_topt_large_tier = (
+            self._target_metadata_glue
+            and self.ragged_verify_mode
+            and self._dynamic_ragged_verify
+            and not envs.SGLANG_OPT_DSV41_MTP_VARLEN_GLUE_ALL_TIERS.get()
+            and num_tokens > 4 * self.captured_req_width
+        )
         glue_route = (
             self._metadata_glue is not None
             and not self._metadata_glue.disabled
-            and raw_bs == bs
+            and not rp_topt_large_tier
+            and (raw_bs == bs or self._glues_padded_replay(forward_batch, raw_bs))
             and not self.enable_two_batch_overlap
             and not self.enable_pdmux
             and self.model_runner.lora_manager is None
@@ -1802,10 +2237,30 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 cast(ForwardBatch, fb_view)
             )
         if glue_key is not None:
-            self._glue_draft_inputs(fb_view)
+            self._glue_draft_inputs(fb_view, num_tokens=num_tokens)
             with self._prep_attention_variant(attention_variant):
                 self._metadata_glue.run(attn_backend, fb_view, glue_key)
         else:
+            if (
+                self.ragged_verify_mode
+                and fb_view.spec_info is not None
+                and (
+                    forward_batch.forward_mode.is_idle()
+                    or self._dynamic_ragged_verify
+                )
+            ):
+                if (
+                    self._dynamic_ragged_verify
+                    and fb_view.out_cache_loc is not None
+                ):
+                    fb_view.out_cache_loc = self.buffers.out_cache_loc[:num_tokens]
+                cap_layout = self._captured_ragged_layouts.get(num_tokens)
+                if cap_layout is not None:
+                    import copy
+
+                    spec_copy = copy.copy(fb_view.spec_info)
+                    spec_copy.ragged_verify_layout = cap_layout
+                    fb_view.spec_info = spec_copy
             if self._metadata_glue is not None:
                 self._metadata_glue.note_not_routed()
             with self._prep_attention_variant(attention_variant):
@@ -1925,6 +2380,79 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 "re-copy (first step)."
             )
 
+    def _resolve_dp_local_graph_bucketing(self) -> bool:
+        """Whether each DP rank selects its decode/verify CUDA graph bucket from
+        its own local ``raw_bs`` instead of padding every rank to ``max_dp(bs)``.
+
+        Safe only when every cross-rank op in the captured graph handles
+        variable per-rank token counts (DeepGEMM MegaMoE) and no dp_gather
+        collective runs (attn_tp=1, pp=1, enable_dp_lm_head, no dense MLP
+        layers, and any Engram tables read in place without DP gather)."""
+        if not envs.SGLANG_OPT_DP_LOCAL_DECODE_GRAPH_BUCKETING.get():
+            return False
+        worker = "draft" if self.model_runner.is_draft_worker else "target"
+
+        def _reject(reason: str) -> bool:
+            logger.info(
+                "Decode CUDA graph per-rank DP bucketing off (worker=%s): %s.",
+                worker,
+                reason,
+            )
+            return False
+
+        if (
+            not self.require_mlp_tp_gather
+            or self.require_attn_tp_gather
+            or self.enable_two_batch_overlap
+            or (self.ragged_verify_mode and not self._dynamic_ragged_verify)
+        ):
+            return _reject(
+                f"gather/mode flags (mlp_gather={self.require_mlp_tp_gather}, "
+                f"attn_gather={self.require_attn_tp_gather}, "
+                f"tbo={self.enable_two_batch_overlap}, "
+                f"ragged={self.ragged_verify_mode})"
+            )
+        from decoupled_engine.srt.layers.moe import get_moe_a2a_backend
+
+        if not get_moe_a2a_backend().is_megamoe():
+            return _reject("MoE A2A backend is not megamoe")
+        parallel = get_parallel()
+        if (
+            parallel.attn_dp_size <= 1
+            or parallel.attn_tp_size != 1
+            or parallel.pp_size != 1
+        ):
+            return _reject(
+                f"parallel topology (attn_dp={parallel.attn_dp_size}, "
+                f"attn_tp={parallel.attn_tp_size}, pp={parallel.pp_size})"
+            )
+        if not getattr(parallel, "enable_dp_lm_head", False):
+            return _reject("enable_dp_lm_head is False")
+        model = getattr(self.model_runner, "model", None)
+        inner = getattr(
+            getattr(model, "language_model", None), "model", None
+        ) or getattr(model, "model", None)
+        layers = getattr(inner, "layers", None)
+        if layers is None:
+            layers = getattr(model, "stages", None)
+        if layers is None or len(layers) == 0:
+            return _reject("model layers/stages not found")
+        for idx, layer in enumerate(layers):
+            mlp = getattr(layer, "mlp", None)
+            if mlp is None or not hasattr(mlp, "experts"):
+                return _reject(f"layer {idx} has non-MoE MLP ({type(mlp).__name__})")
+            engram = getattr(layer, "engram", None)
+            if engram is not None and not getattr(
+                getattr(engram, "embed", None), "reads_in_place", False
+            ):
+                return _reject(f"layer {idx} Engram table does not read in place")
+        logger.info(
+            "Decode CUDA graph per-rank DP bucketing enabled "
+            "(MegaMoE, local raw_bs, worker=%s).",
+            worker,
+        )
+        return True
+
     def _resolve_skips_prefilled_inputs(self) -> bool:
         """The DSpark target verify runner, whose verify batches are pre-planned by
         prepare_for_verify and then replayed from the same tensors."""
@@ -1964,14 +2492,59 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 glue.eager,
             )
 
-    def _glue_draft_inputs(self, fb_view) -> None:
+    def _glues_padded_replay(self, forward_batch: ForwardBatch, raw_bs: int) -> bool:
+        """Whether a padded replay (DP attention pads every rank's batch to the group's
+        bucket) also runs its metadata prep through the glue graph: DSpark draft or
+        static target-verify prep, whose inputs then all have the padded batch's shapes.
+        fill_from resets the padded rows of its slots to the values the eager prep pads
+        with (slot 0, the sequence-length sentinel), so one graph per padded batch size
+        serves every raw batch size below it."""
+        out_cache_loc = forward_batch.out_cache_loc
+        if (
+            self._target_metadata_glue
+            and getattr(self, "ragged_verify_mode", False)
+            and getattr(self, "_dynamic_ragged_verify", False)
+        ):
+            if forward_batch.forward_mode.is_idle():
+                return True
+            return (
+                raw_bs > 0
+                and out_cache_loc is not None
+                and out_cache_loc.shape[0] <= self.max_num_token
+            )
+        return (
+            (self._draft_metadata_glue or self._target_metadata_glue)
+            and raw_bs > 0
+            and not forward_batch.forward_mode.is_idle()
+            and out_cache_loc is not None
+            and out_cache_loc.shape[0] == raw_bs * self.captured_req_width
+        )
+
+    def _glue_draft_inputs(self, fb_view, *, num_tokens: int) -> None:
         """The draft glue graph reads its inputs by address: out_cache_loc from the
-        registry slot fill_from just wrote, not the step's own (fresh) tensor."""
+        registry slot fill_from just wrote, not the step's own (fresh) tensor; a
+        padded replay reads the padded rows too (``num_tokens``, reset by fill_from)."""
         if (
             self._draft_metadata_glue or self._target_metadata_glue
         ) and fb_view.out_cache_loc is not None:
             n = fb_view.out_cache_loc.shape[0]
+            if fb_view.num_padding or (
+                self._target_metadata_glue and self.ragged_verify_mode
+            ):
+                n = num_tokens
             fb_view.out_cache_loc = self.buffers.out_cache_loc[:n]
+        if (
+            self._target_metadata_glue
+            and self.ragged_verify_mode
+            and fb_view.spec_info is not None
+        ):
+            cap_layout = self._captured_ragged_layouts.get(num_tokens)
+            if cap_layout is not None:
+                import copy
+
+                spec_copy = copy.copy(fb_view.spec_info)
+                spec_copy.ragged_verify_layout = cap_layout
+                fb_view.spec_info = spec_copy
 
     def _ragged_graph_num_tokens(self, total_verify_tokens: int) -> int:
         from decoupled_engine.srt.speculative.ragged_verify import round_up_grid

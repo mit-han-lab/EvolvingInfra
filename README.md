@@ -107,14 +107,17 @@ When a run does not start, fails a request or scores below the reference, ask it
 
 ## Repository layout
 
+Evolving Infra separates control plane, shared KV memory, and symmetric compute into clean, decoupled directories built around **DeepSeek-V4.1**, **DeepSeek-V4**, **GLM-5.2**, and **GLM-5.3**:
+
 | Directory | What it contains |
 |---|---|
-| [`evolving_infra/engine/`](evolving_infra/engine/README.md) | Serving engine, derived from SGLang (`decoupled_engine`); [what we changed](evolving_infra/engine/CHANGES.md) |
-| [`evolving_infra/router/core/`](evolving_infra/router/core/README.md) | Rust router (`sgl-router`) |
-| [`evolving_infra/router/frontend/`](evolving_infra/router/frontend/README.md), [`evolving_infra/router/indexer/`](evolving_infra/router/indexer/README.md), [`evolving_infra/router/client/`](evolving_infra/router/client/__init__.py) | Tokenizer service, KV directory, Python client |
-| [`evolving_infra/planner/`](evolving_infra/planner/README.md) | Planner |
-| [`evolving_infra/launch/`](evolving_infra/launch/__main__.py), [`examples/`](examples/README.md) | `evolving-infra serve`; a config per hardware and model, and how to run one under Slurm or on Modal |
-| [`AGENTS.md`](AGENTS.md), [`skills/`](skills/) | Instructions and skills for coding agents |
+| [`evolving_infra/router/core/`](evolving_infra/router/core/README.md) | Rust prefill-time router (`sgl-router`): `cost(q, c)`, `TieredSptf`, global queue, role API, session refcounts |
+| [`evolving_infra/router/frontend/`](evolving_infra/router/frontend/README.md), [`evolving_infra/router/indexer/`](evolving_infra/router/indexer/README.md), [`evolving_infra/router/client/`](evolving_infra/router/client/__init__.py) | Tokenizer service, cluster KV directory, Python Agent SDK |
+| [`evolving_infra/planner/`](evolving_infra/planner/README.md) | Online iteration-time model fitting & adaptive P/D split planner |
+| [`evolving_infra/memory/`](evolving_infra/memory/README.md) | Decoupled Shared KV Memory tier: Mooncake GPUDirect IB RDMA Shared L2 (`MooncakeDirectLinker`, standalone C++ `segment.py`), `UnifiedRadixCache`, SWA checkpoint/replay, `D→P` delta sharing, agent-aware branch retention, host dedup pools |
+| [`evolving_infra/engine/`](evolving_infra/engine/README.md) | Lean CUDA symmetric P/D execution engine (`decoupled_engine`) scoped strictly to `DeepSeek-V4.1`, `DeepSeek-V4`, `GLM-5.2`, and `GLM-5.3` ([what we changed](evolving_infra/engine/CHANGES.md)) |
+| [`evolving_infra/launch/`](evolving_infra/launch/__main__.py), [`examples/`](examples/README.md) | `evolving-infra serve`; hardware & model configs (`gb300/`, `h200/`, `slurm/`, `modal/`) |
+| [`AGENTS.md`](AGENTS.md), [`skills/`](skills/) | Agent-native instructions and operational skills for coding agents |
 | [`benchmarks/`](benchmarks/README.md) | Agent trace replay, run checks, reference results |
 | [`docker/`](docker/README.md) | Runtime image |
 

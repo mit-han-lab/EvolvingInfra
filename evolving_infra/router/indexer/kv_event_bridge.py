@@ -61,8 +61,29 @@ def transform_payload(payload: bytes) -> tuple[bytes, int, int]:
             if len(event) != 8 or not isinstance(event[7], dict):
                 raise WireError("unsupported BlockStored extension")
             metadata = event[7]
-            if set(metadata) != {"cache_salt"} or not isinstance(metadata["cache_salt"], str):
-                raise WireError("expected only string metadata.cache_salt")
+            allowed_keys = {"cache_salt", "tier", "is_gpu_l1"}
+            if not set(metadata).issubset(allowed_keys):
+                raise WireError("expected only metadata keys in {cache_salt, tier, is_gpu_l1}")
+            medium = event[6]
+            if "tier" in metadata:
+                tier_val = metadata["tier"]
+                if not isinstance(tier_val, str) or tier_val.lower() not in ("l1", "l2"):
+                    raise WireError("expected metadata.tier to be 'l1' or 'l2'")
+                if medium is None:
+                    medium = "GPU" if tier_val.lower() == "l1" else "CPU_PINNED"
+            elif "is_gpu_l1" in metadata:
+                is_l1 = metadata["is_gpu_l1"]
+                if not isinstance(is_l1, bool):
+                    raise WireError("expected metadata.is_gpu_l1 to be bool")
+                if medium is None:
+                    medium = "GPU" if is_l1 else "CPU_PINNED"
+            if "cache_salt" not in metadata:
+                # Tier-only extension: normalize to canonical 7-element BlockStored.
+                output.append([event[0], event[1], event[2], event[3], event[4], event[5], medium])
+                converted += 1
+                continue
+            if not isinstance(metadata["cache_salt"], str):
+                raise WireError("expected string metadata.cache_salt")
             if event[5] is not None:
                 raise WireError("salted LoRA events have not been validated")
             output.append({
@@ -72,7 +93,7 @@ def transform_payload(payload: bytes) -> tuple[bytes, int, int]:
                 "token_ids": event[3],
                 "block_size": event[4],
                 "lora_id": event[5],
-                "medium": event[6],
+                "medium": medium,
                 "cache_salt": metadata["cache_salt"],
             })
             converted += 1
@@ -352,6 +373,10 @@ class Bridge:
             # Do not reproduce upstream's silent HWM drops on the repaired link.
             replay.setsockopt(zmq.ROUTER_MANDATORY, 1)
             replay.bind(self.args.downstream_replay)
+            # With a wildcard port (tcp://127.0.0.1:*) each bind took a free port: the ready stats carry
+            # the endpoints bound, which the supervisor registers with the indexer (services.py).
+            self.stats["downstream_pub"] = pub.getsockopt_string(zmq.LAST_ENDPOINT)
+            self.stats["downstream_replay"] = replay.getsockopt_string(zmq.LAST_ENDPOINT)
             self.stats["state"] = "ready"
             self.write_stats()
             log("ready", **self.stats)
@@ -366,8 +391,12 @@ class Bridge:
         except Exception as exc:
             self.stats["state"] = "failed"
             self.stats["errors"] += 1
-            # Never log payloads, tokens, salts, or ZMQ client identities.
-            log("fatal", error_type=type(exc).__name__, reason=str(exc) if isinstance(exc, WireError) else "bridge I/O or decode failure")
+            # Never log payloads, tokens, salts, or ZMQ client identities. A ZMQ error carries only its
+            # errno and message (for a bind, the address): log both.
+            if isinstance(exc, zmq.ZMQError):
+                log("fatal", error_type=type(exc).__name__, errno=exc.errno, reason=str(exc))
+            else:
+                log("fatal", error_type=type(exc).__name__, reason=str(exc) if isinstance(exc, WireError) else "bridge I/O or decode failure")
             raise
         finally:
             for task in [*tasks, *self.children]:

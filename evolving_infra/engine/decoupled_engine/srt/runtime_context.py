@@ -11,6 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
+# Adapted from SGLang python/sglang/srt/runtime_context.py (commit 297e54fd10), modified for evolving-infra.
 """Process-wide configuration, parallel state, flags, and resources.
 
 ``get_server_args()`` retains the raw input for diagnostics. Namespace
@@ -597,6 +598,9 @@ class DpFlags(_FlagGroupBase):
     # gather/scatter helpers, whose captured geometry needs one shared bucket.
     capturing_prefill_graph: bool = False
     prefill_graph_has_dp_gather: bool = False
+    # The model's prefill graphs replay one shared MAX_LEN bucket on every DP
+    # rank, captured DP gather or not (DeepSeek-V4; set by init_dp_gathered_buffer).
+    prefill_graph_shared_bucket: bool = False
     # Set during prefill-graph capture by breaks that capture graphs of their own
     # behind TP-group barriers; every DP rank must then take the same path.
     prefill_graph_has_rank_barrier: bool = False
@@ -641,6 +645,11 @@ class Resources(_FlagGroupBase):
     # (owning accessors live in decoupled_engine.srt.eplb).
     expert_distribution_recorder: Any = None
     expert_location_metadata: Any = None
+    # The draft MoE's own placement under --ep-dispatch-algorithm active, indexed
+    # by draft layer id (separate: draft layer ids overlap the target's).
+    draft_expert_location_metadata: Any = None
+    # The draft MoE's own expert statistics under EPLB, over that placement.
+    draft_expert_distribution_recorder: Any = None
     # LPLB: layer_id -> solver.
     lplb_solvers: dict = msgspec.field(default_factory=dict)
     # Named side streams (see RuntimeContext.get_stream): name -> stream.

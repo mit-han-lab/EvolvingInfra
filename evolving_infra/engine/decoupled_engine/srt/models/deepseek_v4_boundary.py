@@ -5,6 +5,7 @@ from functools import partial
 import msgspec
 import torch
 
+from decoupled_engine.srt.environ import envs
 from decoupled_engine.srt.layers.cp.cp_decode_attn_tp import get_cp_decode_attn_tp_ctx
 from decoupled_engine.srt.layers.layer_boundary.contracts import BatchVariant, ReadoutFusion
 from decoupled_engine.srt.layers.layer_boundary.factories import declare_attn, declare_ffn
@@ -215,9 +216,14 @@ class HcReadCall(HcRead):
             if not isinstance(residual, mhc.HcState):
                 residual = mhc.HcState(residual)
             streams = residual.residual
+            skip_stats_fork = (
+                residual.stats is not None
+                and envs.SGLANG_OPT_DSV41_DECODE_GRAPH_HYGIENE.get()
+            )
             stream = (
                 layer.hc_stats_stream
-                if mhc.use_stats_stream(layer.hc_cfg, self.batch, streams)
+                if not skip_stats_fork
+                and mhc.use_stats_stream(layer.hc_cfg, self.batch, streams)
                 else None
             )
             mhc.fork_stats_stream(stream)

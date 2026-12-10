@@ -58,9 +58,7 @@ if TYPE_CHECKING:
         StandardDispatchOutput,
     )
 
-from decoupled_engine.srt.hardware_backend.npu.quantization.moe_methods import (
-    NPUUnquantMoEMethod,
-)
+NPUUnquantMoEMethod = None
 
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cuda = is_cuda()

@@ -51,17 +51,17 @@ const ERROR_BODY_WAIT: Duration = Duration::from_secs(2);
 /// Choose mode, before the arrival pick: a batch prompt is refused (400
 /// `late_d_batch_unsupported`) and a client `late_d` field is dropped (the
 /// router owns it).
-pub(crate) fn prepare_request(value: Option<&mut Value>) -> Result<(), ApiError> {
+pub(crate) fn prepare_request(value: Option<&mut Value>) -> Result<bool, ApiError> {
     let Some(value) = value else {
-        return Ok(());
+        return Ok(false);
     };
     if late_bind::is_batch_prompt(value) {
         return Err(ApiError::LateDBatchUnsupported);
     }
-    if let Some(obj) = value.as_object_mut() {
-        obj.remove("late_d");
-    }
-    Ok(())
+    let removed = value
+        .as_object_mut()
+        .is_some_and(|obj| obj.remove("late_d").is_some());
+    Ok(removed)
 }
 
 /// A choose-mode request after the arrival pick: its candidates.

@@ -1,0 +1,88 @@
+# DeepSeek-V4.1-Flash on 12 GB300 nodes with Memory Engine v2:
+#   1. Unified 12-node Mooncake Shared L2 (~7.7 TB across all P + D hosts, C++ segments outside engine GILs)
+#      with Direct Host->GPU GPUDirect RDMA (whole-batch batch_get_v2, <15 ms remote pull, zero PeerKVServicer);
+#   2. Lookahead Async Prefetch (NextBatchHostPrefetch enabled on V4.1 is_hybrid_swa, 2 batches lookahead);
+#   3. Decode Delta-Only Output Sharing (D -> Shared L2 -> P: offloads ONLY newly generated output pages
+#      + trailing SWA asynchronously from Decode GPU HBM, dropping redundant 100K-prompt write-through);
+#   4. SWA Page-Level ΔR != 0 Checkpointing + Belady-Optimal R-Weighted GPU L1 Eviction.
+# Preserves Pillar 1 (--ep-placement-scope=node), Pillar 2 (EI layout), Pillar 3 (Shared L2 always ON).
+base: v41-flash-6p1d-ep24.yaml
+mooncake_l2:
+  master_port: 50051
+  metrics_port: 50052
+  # 320 GiB on head node 0 (co-hosting router + mooncake_master + indexer + w0)
+  # + 480 GiB/node on nodes 1..11 = 5,600 GiB (~5.47 TB) Shared L2 across all 12 hosts,
+  # keeping >= 170-290 GiB MemAvailable on every 909-929 GiB GB300 node even at c=7040.
+  segment_gb_per_node: 480
+  head_segment_gb: 320
+  per_nic_segments: true
+  # Balance allocations evenly across all 12 P+D host segments so no Prefill segment
+  # hits 100% early and triggers premature need_mem_eviction=1 loops.
+  allocation_strategy: free_ratio_first
+  # 0.85 watermark keeps ~820 GB of free headroom during background eviction scans so
+  # BatchPutStart never hits insufficient-space / need_mem_eviction=1 cascades.
+  eviction_high_watermark_ratio: 0.85
+  eviction_ratio: 0.05
+  rpc_thread_num: 64
+  # Mooncake master defaults to client_ttl=10s; under high 7P:5D RPC load (~460 req/s,
+  # ~48M keys) transient heartbeat jitter falsely expires mounted segments and triggers
+  # a 75s unmount scan under master locks. 600s prevents false segment expirations.
+  client_ttl: 600
+  rpc_enable_tcp_no_delay: true
+  drop_log_memory: true
+  # 60s lease TTL (vs 5s) rides out transient Mooncake master rehash pauses (~16s at
+  # ~55M keys) without triggering LEASE_EXPIRED -> owner_abort -> Decode recompute.
+  default_kv_lease_ttl: 60000
+  # Protect soft-pinned shared radix roots for 60 min; Mooncake two-pass eviction
+  # always evicts unpinned ephemeral leaves first and only falls back if exhausted.
+  default_kv_soft_pin_ttl: 3600000
+  allow_evict_soft_pinned_objects: true
+  whole_batch_load: true
+  metadata_server: P2PHANDSHAKE
+roles:
+  prefill:
+    engine_env:
+      # Lookahead async GPUDirect RDMA prefetch overlapping the next batch behind prefill forward.
+      # 1M-token cap keeps each lookahead RDMA batch <= ~20 ms so it hides completely inside a
+      # 70-140 ms prefill forward without tail stalls at host_prefetch.finish().
+      SGLANG_HICACHE_PREFETCH_NEXT_BATCH: 1
+      SGLANG_HICACHE_PREFETCH_LOOKAHEAD_BATCHES: 1
+      SGLANG_HICACHE_PREFETCH_MAX_TOKENS: 1048576
+      # Defer finished-request tree checkpoint/insert + offload submit into GPU forward shadow
+      # while immediately publishing KV events so router sees hits with ~0 ms pre-launch stall.
+      SGLANG_PREFILL_DEFER_WRITE_SUBMIT: 1
+      SGLANG_FINISH_RELEASE_TOKENS_PER_PASS: 2097152
+      # Whole-batch single-RPC GPUDirect RDMA load + SWA branch replay on L2 hits.
+      # Skip storing giant 5.7 MB/page SWA objects in Mooncake L2 (-57% L2 bytes & write BW,
+      # zero 5.7 MB slab fragmentation); L2 hits replay 1 page (256 tok = 0.17% compute)
+      # while 98%+ GPU L1 hits still keep exact L1 SWA.
+      SGLANG_MOONCAKE_LINKER_WHOLE_BATCH_LOAD: 1
+      SGLANG_MOONCAKE_LINKER_SWA_BRANCH_REPLAY: 1
+      SGLANG_MOONCAKE_LINKER_SKIP_SWA: 1
+      # Soft-pin shared radix trie roots / branch nodes so Mooncake evicts ephemeral leaves first.
+      SGLANG_MOONCAKE_SOFT_PIN_SHARED_ROOTS: 1
+      SGLANG_MOONCAKE_SOFT_PIN_MAX_DEPTH_TOKENS: 65536
+      # Retain SWA only at ΔR != 0 branch checkpoints & request tails; Belady R-weighted L1 eviction.
+      SGLANG_SWA_DELTA_R_CHECKPOINT: 1
+      SGLANG_KV_RETENTION_R_WEIGHTED: 1
+  decode:
+    engine_env:
+      # Stop redundant full-prompt write-through on Decode; share ONLY newly generated FULL output
+      # pages asynchronously into Mooncake Shared L2 (skipping 5.7 MB/page SWA bloat).
+      SGLANG_DECODE_DELTA_ONLY_OFFLOAD: 1
+      # Side-stream pinned D2H index staging, zero-copy P->D prompt_tail_hash handoff,
+      # coalesced batch_set_v2 delta offload, and single-TP check_hicache_events fast path
+      # are active automatically under Mooncake Shared L2 delta-only offload.
+      SGLANG_MOONCAKE_LINKER_WHOLE_BATCH_LOAD: 1
+      SGLANG_MOONCAKE_LINKER_SKIP_SWA: 1
+      SGLANG_SWA_DELTA_R_CHECKPOINT: 1
+      SGLANG_KV_RETENTION_R_WEIGHTED: 1
+router_args:
+  # Preserve GPU HBM L1 locality (~95-99% 0.0 ms L1 hits, avoiding 24x HBM duplication) while
+  # pricing remote Mooncake GPUDirect RDMA accurately (~12 ms + 15 ms/100K vs 135 ms + 35 ms/100K
+  # PeerKVServicer) and capping auto copy-price so severe hot-spot spikes shed cleanly onto Shared L2.
+  - --copy-price=auto
+  - --copy-price-min=4.6
+  - --copy-price-max=32.0
+  - --fetch-fixed-ms=12
+  - --fetch-ms-per-100k-tokens=15

@@ -9,8 +9,8 @@ Why. The walk's first blocking device read waits for everything queued on
 for the shared reads of the forward in flight. The read is the prealloc's
 ``torch.tensor(..., device=...)`` length tensors in
 ``alloc_for_decode_prealloc`` (a non_blocking=False H2D copy synchronizes the
-stream); ``_local_state_indices`` (a row read back with ``.cpu()``), eviction
-frees (``torch.unique``) and the L2 restore's index moves can follow. Before
+stream); eviction frees (``torch.unique``) and the L2 restore's index moves
+can follow. Before
 the launch that wait delays the launch by most of a forward. GLM-5.2
 symmetric D on GB300, phase timers: an allocation step lasts 54 ms
 launch to launch against 26 ms; ``sym.import.prealloc.alloc`` takes 19.8 ms of
@@ -104,7 +104,11 @@ Refused at startup (``startup_refusal``, from ``dispatch_event_loop``):
 
 - any loop other than ``event_loop_overlap``: the flag would be inert;
 - late D off: only late D's claim reserve keeps memory for an import that the
-  pass's prefill admissions would take first;
+  pass's prefill admissions would take first. Except on a worker that never
+  prefills a P-leg (``--disable-peer-kv``, a static split's decode worker):
+  its only prefill admissions are the local recomputes of failed or retracted
+  imports, which may go first. There an import's admission at arrival
+  (``ImportQueue.add``) also moves into the walk after the launch;
 - M4 (CPU page book, load quarantine): untested, and its release epochs and
   clean-page accounting would move with the walk;
 - the bootstrap-window prefetch (SGLANG_SYMMETRIC_BWP): its load submit,
@@ -112,6 +116,14 @@ Refused at startup (``startup_refusal``, from ``dispatch_event_loop``):
 - SGLANG_HICACHE_PREFETCH_NEXT_BATCH: the walk's L2 restore would run between
   that prefetch's prepare (before the launch) and its submit (after it);
 - SGLANG_HICACHE_DECODE_CLEAR_CONSUMER off (see TP lockstep above).
+
+With SGLANG_POST_LAUNCH_BUDGET_MS (without late D, attention TP 1;
+``scheduler_components/post_launch_budget.py``) the walk after the launch is
+the first deferrable item of the pass's budget. It admits past
+SGLANG_SYMMETRIC_IMPORT_ADMITS_PER_PASS only while the budget allows. When
+the rank is behind its GPU or over budget, it admits only imports that have
+waited more than SGLANG_FLUSH_SLACK_MAX_HOLD passes, the cap still applying.
+These decisions are rank-local, like the admissions themselves.
 
 Off, nothing here is imported or called.
 
@@ -122,9 +134,11 @@ LOG_EVERY_PASSES (lines with the same ``passes=`` must be equal on every rank):
     SYM_ADMIT_AFTER_LAUNCH rank=<r> passes=N after_launch=N
         before_formation=N before_idle=N before_disable_overlap=N
         before_launch_thread=N before_gate_reorder=N admitted_after=N
-        admitted_before=N held_passes_now=N held_passes_max=N
+        admitted_before=N held_passes_now=N held_passes_max=N walk_held=N
 ``held_passes``: walk passes since a pending import first did not fit (the
-longest now, and the longest seen).
+longest now, and the longest seen). ``walk_held``: walks after a launch that
+the post-launch budget limited to long-waiting imports (rank-local, like the
+admission counts).
 Phase timers: ``sym_admit_after_launch`` / ``sym_admit_before_launch`` around
 the existing ``sym_admit_pending`` (and the ``sym.import.*`` phases inside).
 An escape walk keeps the flag-off phases (``sym_admit_pending`` inside
@@ -136,6 +150,7 @@ SGLANG_SCHED_SYNC_DEBUG: the walk is sync-debug site ``sym_admit``.
 
 from __future__ import annotations
 
+import functools
 import logging
 import time
 from collections import Counter
@@ -179,6 +194,15 @@ def admit_after_launch_enabled() -> bool:
     return bool(envs.SGLANG_SYMMETRIC_ADMIT_AFTER_LAUNCH.get())
 
 
+def never_prefills_p_legs() -> bool:
+    """Whether this worker never prefills a P-leg (``--disable-peer-kv``: a
+    static split's decode worker), so no P-leg admission of a pass competes
+    with the pass's import walk for memory."""
+    from decoupled_engine.srt.runtime_context import get_memory
+
+    return bool(getattr(get_memory(), "disable_peer_kv", False))
+
+
 def startup_refusal(scheduler: Any, pp_size: int) -> Optional[str]:
     """Why a symmetric worker must not start with the flag on (None: it may
     start). ``dispatch_event_loop`` raises ValueError with this text."""
@@ -193,10 +217,14 @@ def startup_refusal(scheduler: Any, pp_size: int) -> Optional[str]:
     ):
         # Only event_loop_overlap moves the walk: elsewhere it would be inert.
         return f"{FLAG} needs the symmetric overlap loop (event_loop_overlap)"
-    if getattr(getattr(scheduler, "import_queue", None), "late_d", None) is None:
+    if (
+        getattr(getattr(scheduler, "import_queue", None), "late_d", None) is None
+        and not never_prefills_p_legs()
+    ):
         return (
-            f"{FLAG} needs late D (--disaggregation-late-d alloc or choose): the "
-            "walk follows the pass's prefill admissions, and only late D's claim "
+            f"{FLAG} needs late D (--disaggregation-late-d alloc or choose) or a "
+            "worker that never prefills a P-leg (--disable-peer-kv): the walk "
+            "follows the pass's prefill admissions, and only late D's claim "
             "reserve keeps memory for an import that they would take first"
         )
     if m4_flags_set():
@@ -431,19 +459,36 @@ class SymmetricAdmitAfterLaunch:
                 "although the walk was deferred past it (admission_point out of "
                 "date with the loop's early-result paths)"
             )
-        STATS["admitted_after"] += self._walk(
-            scheduler, batch, "sym_admit_after_launch"
-        )
+        # SGLANG_POST_LAUNCH_BUDGET_MS (post_launch_budget.py; without late D):
+        # the walk is the first deferrable item after the launch.
+        budget = getattr(scheduler, "post_launch_budget", None)
+        limits = {}
+        if budget is not None:
+            budget.open()
+            if getattr(self.queue, "late_d", None) is None and getattr(self.queue, "pending", None):
+                if budget.allows("walk"):
+                    # Past the per-pass cap only while the budget allows.
+                    limits["more"] = functools.partial(budget.allows, "walk", True)
+                else:
+                    # Behind its GPU or over budget: only long-waiting imports.
+                    STATS["walk_held"] += 1
+                    limits["hold_passes"] = budget.max_hold
+        clock = budget.clock if budget is not None else time.perf_counter
+        t0 = clock()
+        admitted = self._walk(scheduler, batch, "sym_admit_after_launch", **limits)
+        if budget is not None and admitted:
+            budget.ran("walk", clock() - t0, admitted)
+        STATS["admitted_after"] += admitted
         self._after_walk()
 
     # -- walk ----------------------------------------------------------
     @sync_debug_site("sym_admit")
-    def _walk(self, scheduler: Any, batch: Any, name: str) -> int:
+    def _walk(self, scheduler: Any, batch: Any, name: str, **limits: Any) -> int:
         self._extra_active = _launched_outside_queues(scheduler, batch)
         try:
             with phase(name):
                 with phase("sym_admit_pending"):
-                    return int(self.queue.admit_pending() or 0)
+                    return int(self.queue.admit_pending(**limits) or 0)
         finally:
             self._extra_active = 0
 
@@ -465,6 +510,7 @@ class SymmetricAdmitAfterLaunch:
             + f" admitted_before={STATS['admitted_before']}"
             + f" held_passes_now={STATS['held_passes_now']}"
             + f" held_passes_max={STATS['held_passes_max']}"
+            + f" walk_held={STATS['walk_held']}"
         )
 
     def _maybe_log(self) -> None:

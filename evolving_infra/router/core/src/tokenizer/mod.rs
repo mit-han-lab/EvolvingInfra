@@ -22,6 +22,8 @@ pub enum ChatEncoder {
     Jinja(Box<ChatTemplate>),
     /// DeepSeek-V4 ships no template; the engine encodes in code. See [`dsv4`].
     DeepSeekV4,
+    /// DeepSeek-V4.1 thinking=true effort=high segmented + SHA-256 cached encoder.
+    DeepSeekV41Thinking,
 }
 
 impl ChatEncoder {
@@ -30,6 +32,7 @@ impl ChatEncoder {
         match self {
             ChatEncoder::Jinja(t) => t.render(messages),
             ChatEncoder::DeepSeekV4 => Ok(dsv4::render_messages(messages)),
+            ChatEncoder::DeepSeekV41Thinking => Ok(dsv4::render_messages(messages)),
         }
     }
 }
@@ -74,6 +77,8 @@ pub struct TokenizerRegistry {
     /// requests the way the engine does; models without one fall back to raw
     /// prompt-text tokenization.
     encoders: DashMap<String, Arc<ChatEncoderEntry>>,
+    /// Lock-free per-segment token cache for DeepSeekV41Thinking.
+    seg_cache: DashMap<[u8; 32], Arc<Vec<u32>>>,
 }
 
 impl std::fmt::Debug for TokenizerRegistry {
@@ -106,6 +111,11 @@ impl TokenizerRegistry {
 
     /// Pick the chat encoder for a model, logging the outcome on every branch.
     fn resolve_chat_encoder(&self, model_id: &str, tokenizer_path: &str) -> Option<ChatEncoder> {
+        if dsv4::dsv41_thinking_cache_enabled() && is_deepseek_v4(model_id) {
+            tracing::info!(model = %model_id,
+                "DeepSeek-V4.1 thinking segmented-cache routing enabled (SGL_ROUTER_DSV41_THINKING_CACHE=1)");
+            return Some(ChatEncoder::DeepSeekV41Thinking);
+        }
         match adapter::load_tokenizer_config(tokenizer_path) {
             Ok(Some(cfg_json)) => match ChatTemplate::from_tokenizer_config(&cfg_json) {
                 Ok(Some(tmpl)) => {
@@ -151,6 +161,17 @@ impl TokenizerRegistry {
         // render+encode (mirrors `get`), so no shard read-lock is held across it.
         let entry = Arc::clone(&*self.encoders.get(model_id)?);
         let tokenizer = self.get(model_id)?;
+        if matches!(entry.encoder, ChatEncoder::DeepSeekV41Thinking) {
+            if let Some(ids) =
+                dsv4::encode_messages_dsv41_thinking(&tokenizer, messages, &self.seg_cache)
+            {
+                if !ids.is_empty() {
+                    return Some(ids);
+                }
+            }
+            entry.log_fallback(model_id, "dsv41 segmented thinking encode returned none");
+            return None;
+        }
         let rendered = entry
             .encoder
             .render(messages)

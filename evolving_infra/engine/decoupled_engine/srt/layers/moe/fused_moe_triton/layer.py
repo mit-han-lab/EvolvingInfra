@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from https://github.com/vllm-project/vllm/blob/a6221a144af772fd1a68fe7e627935dc53e81738/vllm/model_executor/layers/fused_moe/layer.py
+# Adapted from SGLang python/sglang/srt/layers/moe/fused_moe_triton/layer.py (commit 297e54fd10), modified for evolving-infra.
 
 import logging
 from enum import Enum
@@ -21,7 +22,11 @@ from decoupled_engine.srt.distributed.device_communicators.pynccl_allocator impo
     use_symmetric_memory,
 )
 from decoupled_engine.srt.environ import envs
-from decoupled_engine.srt.eplb.expert_location import get_global_expert_location_metadata
+from decoupled_engine.srt.eplb.expert_location import (
+    get_draft_expert_location_metadata,
+    get_global_expert_location_metadata,
+    num_placement_units,
+)
 from decoupled_engine.srt.layers.dp_attention import is_allocation_symmetric
 from decoupled_engine.srt.layers.moe import (
     MoeRunnerConfig,
@@ -29,14 +34,7 @@ from decoupled_engine.srt.layers.moe import (
     get_moe_a2a_backend,
     get_moe_runner_backend,
 )
-from decoupled_engine.srt.layers.moe.kt_ep_wrapper import (
-    KTEPWrapperMethod,
-    create_kt_config_from_server_args,
-)
 from decoupled_engine.srt.layers.moe.token_dispatcher import CombineInput, DispatchOutput
-from decoupled_engine.srt.layers.moe.token_dispatcher.ascend_tp import (
-    AscendTPDispatcher,
-)
 from decoupled_engine.srt.layers.moe.token_dispatcher.base import BaseDispatcher
 from decoupled_engine.srt.layers.moe.token_dispatcher.deepep_v2 import DeepEPv2Dispatcher
 from decoupled_engine.srt.layers.moe.token_dispatcher.flashinfer import FlashinferDispatcher
@@ -69,7 +67,6 @@ from decoupled_engine.srt.layers.quantization.compressed_tensors.schemes import 
 )
 from decoupled_engine.srt.layers.quantization.fp8 import Fp8MoEMethod
 from decoupled_engine.srt.layers.quantization.fp8_utils import quantize_block_fp8_weight_to_mxfp4
-from decoupled_engine.srt.layers.quantization.minimax_m3_nvfp4 import MiniMaxM3Nvfp4MoE
 from decoupled_engine.srt.layers.quantization.modelopt_quant import ModelOptNvFp4FusedMoEMethod
 from decoupled_engine.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
 from decoupled_engine.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
@@ -178,13 +175,10 @@ def create_moe_dispatcher(
     quant_method: FusedMoEMethodBase,
 ) -> BaseDispatcher:
     a2a_backend = get_moe_a2a_backend()
-    if a2a_backend.is_none() and is_npu():
-        return AscendTPDispatcher(moe_runner_config)
-    elif (
+    if (
         a2a_backend.is_none()
         or a2a_backend.is_megamoe()
         or a2a_backend.is_flashinfer_megamoe()
-        or a2a_backend.is_ascend_fuseep()
     ):
         # ascend_fuseep bypasses the dispatcher abstraction (see
         # forward_fuseep in hardware_backend/npu/moe/fuseep.py); a
@@ -337,6 +331,9 @@ class FusedMoE(torch.nn.Module):
     # Attached by quant methods for a quantized MoE layer; see LinearBase.scheme.
     scheme = None
 
+    # A draft layer's own placement (get_draft_expert_location_metadata).
+    _draft_expert_location = None
+
     _skip_aiter_moe_shuffle: bool = False
 
     def __init__(
@@ -415,6 +412,32 @@ class FusedMoE(torch.nn.Module):
         assert self._num_global_routed % storage_ep_size == 0
         self._num_local_routed = self._num_global_routed // storage_ep_size
         self.num_local_experts = self._num_local_routed + num_fused_shared_experts
+        if self.uses_expert_location and num_placement_units() > 1:
+            # A model that sizes its experts without num_physical_routed_experts
+            # would silently skip the rows the placement puts past its range.
+            metadata = get_global_expert_location_metadata()
+            if (
+                metadata is not None
+                and metadata.num_physical_experts != self._num_global_routed
+            ):
+                raise ValueError(
+                    f"--ep-placement-scope node places {metadata.num_physical_experts} "
+                    f"routed experts, but layer {layer_id} has {self._num_global_routed}"
+                )
+        draft_location = get_draft_expert_location_metadata() if self.is_draft else None
+        if draft_location is not None:
+            # weight_loader places a draft layer's replicas with the draft's own
+            # placement, never the target's.
+            if (
+                self._num_global_routed != draft_location.num_physical_experts
+                or layer_id >= draft_location.num_layers
+            ):
+                raise ValueError(
+                    f"Draft MoE layer {layer_id} has {self._num_global_routed} routed "
+                    f"experts; the draft placement has {draft_location.num_physical_experts} "
+                    f"over {draft_location.num_layers} layer(s)"
+                )
+            self._draft_expert_location = draft_location
         self._has_fused_shared = num_fused_shared_experts > 0
         # Set by the quant method when it repacks experts for MegaMoE.
         self._mega_moe_weights_built = False
@@ -486,31 +509,20 @@ class FusedMoE(torch.nn.Module):
         # The method whose weight layout the loader follows when quant_method wraps another
         # one (None: quant_method itself).
         self.weight_load_method = None
-        server_args = get_server_args()
-        kt_config = create_kt_config_from_server_args(server_args, layer_id)
-        if kt_config is not None:
-            if self.quant_method is not None:
-                gpu_method = self.quant_method
-            elif quant_config is not None:
-                gpu_method = quant_config.get_quant_method(self, prefix)
-            else:
-                gpu_method = UnquantizedFusedMoEMethod(self.use_triton_kernels)
-            self.quant_method = KTEPWrapperMethod(gpu_method, kt_config)
-        else:
-            if self.quant_method is None and quant_config is not None:
-                self.quant_method = quant_config.get_quant_method(self, prefix)
-            if self.quant_method is None:
-                self.quant_method = UnquantizedFusedMoEMethod(
-                    self.use_triton_kernels,
-                    self.use_flashinfer_trtllm_moe,
-                    self.use_deep_gemm,
-                )
-            if get_exec().moe.enable_paged_experts:
-                from decoupled_engine.srt.layers.moe.paged_experts import make_for_layer
+        if self.quant_method is None and quant_config is not None:
+            self.quant_method = quant_config.get_quant_method(self, prefix)
+        if self.quant_method is None:
+            self.quant_method = UnquantizedFusedMoEMethod(
+                self.use_triton_kernels,
+                self.use_flashinfer_trtllm_moe,
+                self.use_deep_gemm,
+            )
+        if get_exec().moe.enable_paged_experts:
+            from decoupled_engine.srt.layers.moe.paged_experts import make_for_layer
 
-                self.quant_method = make_for_layer(
-                    layer=self, base_method=self.quant_method
-                )
+            self.quant_method = make_for_layer(
+                layer=self, base_method=self.quant_method
+            )
         # flashinfer_trtllm pads intermediate_size to a multiple of 128 here, except
         # NVFP4 which aligns it in create_weights
         if (
@@ -545,11 +557,7 @@ class FusedMoE(torch.nn.Module):
         )
         # Packed NVFP4 experts on the routed TRT-LLM runner also return the
         # do_finalize=False triple; their compressed-tensors method holds the scheme.
-        packed_nvfp4_routed_deferred = (
-            isinstance(self.quant_method, CompressedTensorsFusedMoEMethod)
-            and isinstance(self.scheme, MiniMaxM3Nvfp4MoE)
-            and self.scheme.use_flashinfer_trtllm
-        )
+        packed_nvfp4_routed_deferred = False
         qwen4_bf16_deferred = (
             isinstance(self.quant_method, UnquantizedFusedMoEMethod)
             and params_dtype == torch.bfloat16
@@ -1192,7 +1200,9 @@ class FusedMoE(torch.nn.Module):
             return
 
         global_expert_location_metadata = (
-            get_global_expert_location_metadata() if self.uses_expert_location else None
+            get_global_expert_location_metadata()
+            if self.uses_expert_location
+            else self._draft_expert_location
         )
         if global_expert_location_metadata is None:
             if not getattr(param, "_sglang_require_global_experts", False):
@@ -1260,14 +1270,6 @@ class FusedMoE(torch.nn.Module):
             expert_id = self._map_global_expert_id_to_local_expert_id(expert_id)
             if expert_id < 0 or expert_id >= self.num_local_experts:
                 return
-
-        if isinstance(
-            self.quant_method,
-            KTEPWrapperMethod,
-        ):
-            if self.quant_method.num_gpu_experts != -1:
-                if expert_id >= self.quant_method.num_gpu_experts:
-                    return
 
         self._weight_loader_impl(
             param=param,
@@ -1576,8 +1578,6 @@ class FusedMoE(torch.nn.Module):
         # Mirror _weight_loader_impl: the trtllm bf16 prep reshapes expert weights
         # into block layout; hot weight updates must restore canonical shapes first.
         method = _weight_layout_method(self)
-        if isinstance(method, KTEPWrapperMethod):
-            method = method.gpu_method
         if isinstance(method, UnquantizedFusedMoEMethod):
             method.maybe_restore_flashinfer_trtllm_bf16_weight_shape_for_load(
                 layer=self,

@@ -158,9 +158,11 @@ def main():
     parser.add_argument('--block-size', type=int, default=64)
     parser.add_argument('--eagle', action=argparse.BooleanOptionalAction, default=True,
                         help='hash token-ID queries as EAGLE windows (--no-eagle: plain pages)')
+    parser.add_argument('--reuse-port', action='store_true',
+                        help='share the port with other adapter processes (SO_REUSEPORT)')
     args = parser.parse_args()
     web.run_app(create_app(args.upstream, args.block_size, is_eagle=args.eagle), host='127.0.0.1',
-                port=args.port, access_log=None)
+                port=args.port, access_log=None, reuse_port=args.reuse_port or None)
 
 
 if __name__ == '__main__':

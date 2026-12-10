@@ -34,11 +34,18 @@ from decoupled_engine.srt.speculative.dspark_components.dspark_sps import (
 from decoupled_engine.srt.speculative.dspark_components.dspark_sts import (
     load_sts_calibration_from_path,
 )
+from decoupled_engine.srt.speculative.dspark_components.online_mtp_varlen import (
+    OnlineMtpVarlenPlanner,
+)
 from decoupled_engine.srt.speculative.ragged_verify import (
     RaggedVerifyLayout,
     RaggedVerifyMode,
+    RpToptSchedule,
+    online_mtp_varlen_enabled,
+    parse_rp_topt_spec,
     read_ragged_verify_mode,
     round_up_grid,
+    rp_topt_zero_lag_enabled,
 )
 from decoupled_engine.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 from decoupled_engine.srt.utils.common import require_mlp_tp_gather
@@ -129,12 +136,68 @@ class DSparkVerifyPlanner:
 
         self._ragged_verify_mode = read_ragged_verify_mode()
         self._schedule_cfg = DSparkScheduleConfig(gamma=self.gamma)
+        self._tp_rank = int(tp_rank)
+        self._online_mtp_decisions = 0
         self._budget_planner: Optional[HostConfidenceBudgetPlanner] = None
+        self._rp_topt: Optional[RpToptSchedule] = None
+        self._online_mtp: Optional[OnlineMtpVarlenPlanner] = None
         self._dynamic_graph_tier = False
         self._dp_tier_gather_enabled = False
         self._is_verify_all = True
         self._uniform_layout_cache: dict = {}
-        if self._ragged_verify_mode is not RaggedVerifyMode.STATIC:
+        if rp_topt_zero_lag_enabled():
+            if self._confidence_head is None:
+                raise ValueError(
+                    "SGLANG_OPT_DSV41_RP_TOPT_SPEC requires a DSpark draft checkpoint "
+                    "with trained confidence_head weights."
+                )
+            self._rp_topt = parse_rp_topt_spec(envs.SGLANG_OPT_DSV41_RP_TOPT_SPEC.get())
+            self._is_verify_all = False
+            if tp_rank == 0:
+                logger.info(
+                    "DSpark zero-lag GPU rp_topt enabled: spec=%s (current-step fresh "
+                    "GPU confidence, deterministic DP graph tier, zero extra all_gather).",
+                    envs.SGLANG_OPT_DSV41_RP_TOPT_SPEC.get(),
+                )
+        elif online_mtp_varlen_enabled():
+            if self._confidence_head is None:
+                raise ValueError(
+                    "SGLANG_OPT_DSV41_MTP_VARLEN_ONLINE requires a DSpark draft checkpoint "
+                    "with trained confidence_head weights."
+                )
+            self._online_mtp = OnlineMtpVarlenPlanner(
+                gamma=self.gamma,
+                min_verify_ratio=envs.SGLANG_OPT_DSV41_MTP_VARLEN_MIN_VERIFY_RATIO.get(),
+                use_const_residual=envs.SGLANG_OPT_DSV41_MTP_VARLEN_CONST_RESIDUAL.get(),
+                use_min_estimator=envs.SGLANG_OPT_DSV41_MTP_VARLEN_MIN_ESTIMATOR.get(),
+            )
+            self._is_verify_all = False
+            relay_lag_steps = (
+                0
+                if get_schedule().disable_overlap_schedule
+                else CONFIDENCE_RELAY_RING_LAG
+            )
+            self._budget_planner = HostConfidenceBudgetPlanner(
+                sps_table=build_sps_cost_table(
+                    verify_num_draft_tokens=self.verify_num_draft_tokens
+                ),
+                cfg=self._schedule_cfg,
+                model_runner=self.model_runner,
+                relay_lag_steps=relay_lag_steps,
+            )
+            self._dynamic_graph_tier = True
+            self._dp_tier_gather_enabled = False
+            if tp_rank == 0:
+                logger.info(
+                    "DSpark online MTP_VARLEN enabled (gamma=%d, lag=%d, relay_lag=%d, "
+                    "min_verify_ratio=%.3f, bucket_interval=%d).",
+                    self.gamma,
+                    self._budget_planner.lag_steps,
+                    relay_lag_steps,
+                    self._online_mtp.min_verify_ratio,
+                    envs.SGLANG_OPT_DSV41_MTP_VARLEN_BUCKET_INTERVAL.get() or 16,
+                )
+        elif self._ragged_verify_mode is not RaggedVerifyMode.STATIC:
             if self._confidence_head is None:
                 raise ValueError(
                     f"DSpark ragged-verify mode {self._ragged_verify_mode.value!r} "
@@ -216,6 +279,50 @@ class DSparkVerifyPlanner:
         return self._ragged_verify_mode is RaggedVerifyMode.COMPACT
 
     @property
+    def rp_topt_enabled(self) -> bool:
+        return self._rp_topt is not None
+
+    @property
+    def online_mtp_enabled(self) -> bool:
+        return self._online_mtp is not None
+
+    @property
+    def online_mtp_planner(self) -> Optional[OnlineMtpVarlenPlanner]:
+        return self._online_mtp
+
+    @property
+    def dynamic_ragged_enabled(self) -> bool:
+        return self._rp_topt is not None or self._online_mtp is not None
+
+    def _ensure_online_mtp_curve(self) -> bool:
+        if self._online_mtp is None:
+            return False
+        if self._online_mtp.has_curve:
+            return True
+        runner = getattr(self.model_runner, "decode_cuda_graph_runner", None)
+        curve = getattr(runner, "ragged_verify_perf_curve", None)
+        if curve:
+            self._online_mtp.set_decode_perf_curve(curve)
+            return True
+        return False
+
+    def rp_topt_tier_num_tokens(self, tier_num_reqs: int) -> Optional[int]:
+        if self._rp_topt is None or tier_num_reqs <= 0:
+            return None
+        capture_num_tokens = ragged_capture_num_tokens(model_runner=self.model_runner)
+        if capture_num_tokens is None:
+            return None
+        max_slots = ragged_capture_max_slots(model_runner=self.model_runner)
+        if max_slots is not None and tier_num_reqs > max_slots:
+            return None
+        raw = self._rp_topt.target_tokens_for(
+            tier_num_reqs, verify_num_draft_tokens=self.verify_num_draft_tokens
+        )
+        if raw > capture_num_tokens[-1]:
+            return None
+        return round_up_grid(raw, capture_num_tokens)
+
+    @property
     def is_verify_all(self) -> bool:
         return self._is_verify_all
 
@@ -246,12 +353,16 @@ class DSparkVerifyPlanner:
         if self._budget_planner is None:
             return
         if draft_input is None:
+            if self._online_mtp is not None and envs.SGLANG_OPT_DSV41_MTP_VARLEN_DP_GLOBAL_FILL.get():
+                self.model_runner.last_online_verify_graph_tokens = 0
             local_tier_num_tokens = 0 if batch.batch_size() == 0 else -1
             self._maybe_gather_dp_verify_tier(
                 batch=batch, local_tier_num_tokens=local_tier_num_tokens
             )
             return
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
+            if self._online_mtp is not None and envs.SGLANG_OPT_DSV41_MTP_VARLEN_DP_GLOBAL_FILL.get():
+                self.model_runner.last_online_verify_graph_tokens = 0
             self._budget_planner.note_non_decode_step()
             self._maybe_gather_dp_verify_tier(batch=batch, local_tier_num_tokens=0)
             return
@@ -356,6 +467,68 @@ class DSparkVerifyPlanner:
         current_generation = self.model_runner.req_to_token_pool.req_generation[
             req_pool_indices_cpu.to(torch.int64)
         ]
+        if self._online_mtp is not None:
+            if not self._ensure_online_mtp_curve():
+                return None
+            lagged_confidence, lagged_generation = self._budget_planner._shift_to_lag(
+                confidence=resolved.confidence,
+                generation=resolved.generation,
+                req_pool_indices_cpu=req_pool_indices_cpu,
+            )
+            survival = self._budget_planner._two_steps_prior_survival(
+                lagged_confidence=lagged_confidence,
+                lagged_generation=lagged_generation,
+                current_generation=current_generation,
+            )
+            forced_frac = self._budget_planner.forced_budget_frac
+            if forced_frac is not None:
+                full_budget = int(survival[:, : self.gamma].numel())
+                forced_budget = max(0, int(float(forced_frac) * full_budget))
+                self._budget_planner.last_decision = VerifyBudgetDecision(
+                    budget=forced_budget
+                )
+                return forced_budget
+            runner = getattr(self.model_runner, "decode_cuda_graph_runner", None)
+            bucket_slots = getattr(runner, "ragged_verify_capture_slots", None)
+            decision = self._online_mtp.select_budget(
+                lagged_survival=survival,
+                max_verify_len=self.gamma,
+                survival_eps=self._schedule_cfg.survival_eps,
+                bucket_slots=bucket_slots,
+            )
+            if decision is None:
+                return None
+            if envs.SGLANG_OPT_DSV41_MTP_VARLEN_DP_GLOBAL_FILL.get():
+                self.model_runner.last_online_verify_graph_tokens = int(
+                    decision.graph_num_tokens
+                )
+            self._budget_planner.last_decision = VerifyBudgetDecision(
+                budget=decision.budget,
+                predicted_step_seconds=decision.predicted_step_ms * 1e-3,
+                predicted_theta=decision.predicted_throughput_tok_per_ms * 1e3,
+            )
+            self._online_mtp_decisions += 1
+            if self._tp_rank == 0 and (
+                self._online_mtp_decisions <= 5
+                or self._online_mtp_decisions % 500 == 0
+            ):
+                bs = int(survival.shape[0])
+                logger.info(
+                    "Online MTP_VARLEN step=%d: bs=%d -> graph_tokens=%d "
+                    "(budget=%d/%d, pred_ms=%.2f, slope=%.4fms/tok, "
+                    "ctx=%.2fms, sampler=%.2fms, updates=%d)",
+                    self._online_mtp_decisions,
+                    bs,
+                    decision.graph_num_tokens,
+                    decision.budget,
+                    bs * self.gamma,
+                    decision.predicted_step_ms,
+                    self._online_mtp.current_slope_ms(),
+                    self._online_mtp.current_context_offset_ms(bs),
+                    self._online_mtp.current_sampler_ms(bs),
+                    self._online_mtp.runtime_updates,
+                )
+            return int(decision.budget)
         return int(
             self._budget_planner.compute_budget(
                 confidence=resolved.confidence,
@@ -378,6 +551,162 @@ class DSparkVerifyPlanner:
     ) -> Optional[RaggedVerifyLayout]:
         if self._ragged_verify_mode is RaggedVerifyMode.STATIC:
             return None
+        if self._rp_topt is not None:
+            bs = int(req_pool_indices.shape[0])
+            runner = getattr(self.model_runner, "decode_cuda_graph_runner", None)
+            dp_local = bool(getattr(runner, "_dp_local_graph_bucketing", False))
+            tier_num_reqs = (
+                bs if (dp_local or global_num_reqs is None) else global_num_reqs
+            )
+            graph_num_tokens = self.rp_topt_tier_num_tokens(tier_num_reqs)
+            if graph_num_tokens is None or confidence is None:
+                return None
+            local_budget = max(0, min(graph_num_tokens - bs, bs * self.gamma))
+            if local_budget == bs * self.gamma:
+                cache_key = ("rp_topt_full", bs, graph_num_tokens)
+                cached = self._uniform_layout_cache.get(cache_key)
+                if cached is None:
+                    stride = self.verify_num_draft_tokens
+                    vl = torch.full((bs,), stride, dtype=torch.int32, device=device)
+                    qo = torch.arange(
+                        0, (bs + 1) * stride, stride, dtype=torch.int32, device=device
+                    )
+                    cached = RaggedVerifyLayout(
+                        verify_lens=vl,
+                        graph_num_tokens=graph_num_tokens,
+                        extend_start_loc=qo[:-1],
+                        qo_indptr_device=qo,
+                        total_verify_tokens=bs * stride,
+                        is_uniform_full=True,
+                    )
+                    self._uniform_layout_cache[cache_key] = cached
+                return cached
+            if (
+                envs.SGLANG_OPT_DSV41_FAST_RAGGED_VERIFY_PREP.get()
+                and confidence.is_cuda
+                and not self._tp_sync.enabled(SpecTpSyncSite.DSPARK_PLAN)
+            ):
+                from decoupled_engine.kernels.ops.speculative.dspark.dspark_schedule import (
+                    schedule_verify_lens_and_qo_triton,
+                )
+
+                fused = schedule_verify_lens_and_qo_triton(
+                    confidence=confidence,
+                    budget=local_budget,
+                    cfg=self._schedule_cfg,
+                )
+                if fused is not None:
+                    verify_lens, qo_indptr = fused
+                    return RaggedVerifyLayout(
+                        verify_lens=verify_lens,
+                        graph_num_tokens=graph_num_tokens,
+                        extend_start_loc=qo_indptr[:-1],
+                        qo_indptr_device=qo_indptr,
+                    )
+            verify_lens = ScheduleVerifyLensTopk.execute(
+                confidence=confidence,
+                budget=local_budget,
+                cfg=self._schedule_cfg,
+            ).to(device=device, dtype=torch.int32)
+            self._tp_sync.sync(SpecTpSyncSite.DSPARK_PLAN, verify_lens)
+            return RaggedVerifyLayout.from_verify_lens_device(
+                verify_lens=verify_lens, graph_num_tokens=graph_num_tokens
+            )
+        if self._online_mtp is not None:
+            bs = int(req_pool_indices.shape[0])
+            capture_num_tokens = ragged_capture_num_tokens(
+                model_runner=self.model_runner
+            )
+            max_slots = ragged_capture_max_slots(model_runner=self.model_runner)
+            if (
+                capture_num_tokens is None
+                or confidence is None
+                or (max_slots is not None and bs > max_slots)
+            ):
+                return None
+            max_grid = capture_num_tokens[-1]
+            if bs > max_grid:
+                return None
+            full_tokens = bs * self.verify_num_draft_tokens
+            if budget is None:
+                target_tokens = min(full_tokens, max_grid)
+            else:
+                target_tokens = max(bs, min(bs + int(budget), full_tokens, max_grid))
+            if (
+                envs.SGLANG_OPT_DSV41_MTP_VARLEN_DP_GLOBAL_FILL.get()
+                and dp_tier_num_tokens is not None
+                and dp_tier_num_tokens > 0
+            ):
+                # Fill up to the peer max graph tier for free (already paid for at
+                # lockstep MegaMoE barriers) without exceeding this rank's drafted block.
+                target_tokens = min(
+                    full_tokens,
+                    max(target_tokens, int(dp_tier_num_tokens)),
+                    max_grid,
+                )
+            graph_num_tokens = round_up_grid(target_tokens, capture_num_tokens)
+            runner = getattr(self.model_runner, "decode_cuda_graph_runner", None)
+            bucket_slots = getattr(runner, "ragged_verify_capture_slots", None)
+            if bucket_slots and bucket_slots.get(graph_num_tokens, graph_num_tokens) < bs:
+                fitted = None
+                for g in capture_num_tokens:
+                    if g >= graph_num_tokens and bucket_slots.get(g, g) >= bs:
+                        fitted = g
+                        break
+                if fitted is None:
+                    return None
+                graph_num_tokens = fitted
+            local_budget = max(0, min(graph_num_tokens - bs, bs * self.gamma))
+            if local_budget == bs * self.gamma:
+                cache_key = ("online_mtp_full", bs, graph_num_tokens)
+                cached = self._uniform_layout_cache.get(cache_key)
+                if cached is None:
+                    stride = self.verify_num_draft_tokens
+                    vl = torch.full((bs,), stride, dtype=torch.int32, device=device)
+                    qo = torch.arange(
+                        0, (bs + 1) * stride, stride, dtype=torch.int32, device=device
+                    )
+                    cached = RaggedVerifyLayout(
+                        verify_lens=vl,
+                        graph_num_tokens=graph_num_tokens,
+                        extend_start_loc=qo[:-1],
+                        qo_indptr_device=qo,
+                        total_verify_tokens=bs * stride,
+                        is_uniform_full=True,
+                    )
+                    self._uniform_layout_cache[cache_key] = cached
+                return cached
+            if (
+                envs.SGLANG_OPT_DSV41_FAST_RAGGED_VERIFY_PREP.get()
+                and confidence.is_cuda
+                and not self._tp_sync.enabled(SpecTpSyncSite.DSPARK_PLAN)
+            ):
+                from decoupled_engine.kernels.ops.speculative.dspark.dspark_schedule import (
+                    schedule_verify_lens_and_qo_triton,
+                )
+
+                fused = schedule_verify_lens_and_qo_triton(
+                    confidence=confidence,
+                    budget=local_budget,
+                    cfg=self._schedule_cfg,
+                )
+                if fused is not None:
+                    verify_lens, qo_indptr = fused
+                    return RaggedVerifyLayout(
+                        verify_lens=verify_lens,
+                        graph_num_tokens=graph_num_tokens,
+                        extend_start_loc=qo_indptr[:-1],
+                        qo_indptr_device=qo_indptr,
+                    )
+            verify_lens = ScheduleVerifyLensTopk.execute(
+                confidence=confidence,
+                budget=local_budget,
+                cfg=self._schedule_cfg,
+            ).to(device=device, dtype=torch.int32)
+            self._tp_sync.sync(SpecTpSyncSite.DSPARK_PLAN, verify_lens)
+            return RaggedVerifyLayout.from_verify_lens_device(
+                verify_lens=verify_lens, graph_num_tokens=graph_num_tokens
+            )
         if self._is_verify_all and self._ragged_verify_mode is RaggedVerifyMode.COMPACT:
             # Verify-all: the uniform layout (or None, past the captured grid)
             # is constant per (bs, tier); serve it from cache instead of paying

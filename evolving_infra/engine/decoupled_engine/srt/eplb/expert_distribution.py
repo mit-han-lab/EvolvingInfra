@@ -12,6 +12,8 @@
 # limitations under the License.
 # ==============================================================================
 # Adapted from SGLang python/sglang/srt/eplb/expert_distribution.py (commit 297e54fd10), modified for evolving-infra.
+# The Mega MoE kernel counts and the balancedness report every N passes are adapted from DeepInfer
+# deepinfer/model_executor/eplb/__init__.py@a679bb8 (Apache License 2.0).
 
 from __future__ import annotations
 
@@ -120,9 +122,12 @@ EPLB_BALANCEDNESS_WINDOW_SIZES = (10, 100, 1000)
 
 @dataclass
 class ExpertDistributionMetrics:
-    forward_pass_id: int
-    eplb_balancedness: torch.Tensor
-    gpu_physical_count_sum: Optional[torch.Tensor]
+    """The balancedness of the passes reported together (one entry per pass, in
+    order): every SGLANG_EXPERT_BALANCEDNESS_REPORT_INTERVAL recorded passes."""
+
+    forward_pass_ids: List[int]
+    eplb_balancedness: torch.Tensor  # (passes,)
+    gpu_physical_count_sum: Optional[torch.Tensor]  # (passes,)
     reset_server_log_history: bool
 
     def map_device_tensors(self, fn):
@@ -140,14 +145,20 @@ class ExpertDistributionRecorder(ABC):
     def init_new(
         expert_location_metadata: ExpertLocationMetadata,
         rank: int,
+        *,
+        report_balancedness: bool = True,
     ):
+        """``report_balancedness``: whether --expert-balancedness-report-mode
+        reports this recorder's passes (and starts it recording)."""
         if get_exec().moe.expert_distribution_recorder_mode is not None:
             assert expert_location_metadata is not None, (
                 "ExpertLocationMetadata is required for expert distribution recording. One possible"
             )
             "reason is that you are using a model that does not support expert distribution"
             "recording. Try setting `get_model_config_for_expert_location` in your model."
-            return _ExpertDistributionRecorderReal(expert_location_metadata, rank)
+            return _ExpertDistributionRecorderReal(
+                expert_location_metadata, rank, report_balancedness=report_balancedness
+            )
         else:
             return _ExpertDistributionRecorderNoop()
 
@@ -169,6 +180,12 @@ class ExpertDistributionRecorder(ABC):
 
     def on_select_experts(self, topk_ids: torch.Tensor):
         pass
+
+    def mega_moe_count_buffer(self) -> Optional[torch.Tensor]:
+        """The current layer's int32 row of local-expert counts that the Mega MoE
+        kernel adds the tokens it receives to, or None: the caller then records
+        its selections with `on_select_experts`."""
+        return None
 
     def get_current_pass_count_buffer(self, layer_idx: int):
         return None
@@ -215,6 +232,8 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
         self,
         expert_location_metadata: ExpertLocationMetadata,
         rank: int,
+        *,
+        report_balancedness: bool = True,
     ):
         self._expert_location_metadata = expert_location_metadata
 
@@ -224,13 +243,15 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
         self._current_forward_pass_id = Withable()
         self._current_layer_idx = Withable()
         self._current_debug_name = Withable()
-        self._accumulator = _Accumulator.init_new(expert_location_metadata, rank)
+        self._accumulator = _Accumulator.init_new(
+            expert_location_metadata, rank, report_balancedness=report_balancedness
+        )
         self._single_pass_gatherers = {
             k: _SinglePassGatherer.init_new(expert_location_metadata, rank)
             for k in self._accumulator.get_single_pass_gatherer_keys()
         }
 
-        if reports_expert_balancedness():
+        if report_balancedness and reports_expert_balancedness():
             logger.info(
                 "ExpertDistributionRecorder auto start record since "
                 f"expert_balancedness_report_mode={get_exec().moe.expert_balancedness_report_mode}"
@@ -290,6 +311,26 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
 
     def on_select_experts(self, topk_ids: torch.Tensor):
         self._on_hook("on_select_experts", topk_ids=topk_ids)
+
+    def mega_moe_count_buffer(self) -> Optional[torch.Tensor]:
+        # The same conditions as _on_hook: a captured graph keeps the pointer.
+        if self._disable_all:
+            return None
+        if megamoe_prefill_only_recorder_enabled() and not self._record_current_pass:
+            return None
+        if not (
+            self._recording or torch.get_device_module().is_current_stream_capturing()
+        ):
+            return None
+        layer_idx = self._current_layer_idx.value
+        gatherer = self._single_pass_gatherers[
+            self._accumulator.get_single_pass_gatherer_key(
+                self._current_debug_name.value
+            )
+        ]
+        if layer_idx is None or not isinstance(gatherer, _MegaMoeSinglePassGatherer):
+            return None
+        return gatherer.kernel_count_row(layer_idx)
 
     def get_current_pass_count_buffer(self, layer_idx: int):
         if not self._recording or not self._record_current_pass:
@@ -392,6 +433,45 @@ def set_global_expert_distribution_recorder(value):
     get_resources().expert_distribution_recorder = value
 
 
+_NOOP_RECORDER = _ExpertDistributionRecorderNoop()
+
+
+def get_draft_expert_distribution_recorder() -> ExpertDistributionRecorder:
+    """The draft MoE's own recorder (init_draft_expert_distribution_recorder), or
+    a no-op one. Draft MoE layers record into it, under the draft's layer ids;
+    the target's recorder stays off during draft forwards."""
+    from decoupled_engine.srt.runtime_context import get_resources
+
+    recorder = get_resources().draft_expert_distribution_recorder
+    return _NOOP_RECORDER if recorder is None else recorder
+
+
+def init_draft_expert_distribution_recorder() -> Optional[ExpertDistributionRecorder]:
+    """Publish the draft MoE's recorder, before the draft's forwards are captured.
+
+    With EPLB on, a draft MoE that has its own placement
+    (get_draft_expert_location_metadata) is its own balancer group, as DeepSeek's
+    reference engine groups its MoE layers by layout
+    (deepinfer/model_executor/models/deepseek.py@a679bb8): it keeps its own
+    statistics window, from which EPLB chooses the draft's active replicas.
+    --expert-balancedness-report-mode does not report the draft's passes.
+    Otherwise draft forwards record nothing."""
+    from decoupled_engine.srt.eplb.expert_location import (
+        get_draft_expert_location_metadata,
+    )
+    from decoupled_engine.srt.runtime_context import get_parallel, get_resources
+
+    metadata = get_draft_expert_location_metadata()
+    recorder = None
+    if metadata is not None and get_exec().moe.enable_eplb:
+        recorder = ExpertDistributionRecorder.init_new(
+            metadata, rank=get_parallel().moe_ep_rank, report_balancedness=False
+        )
+        recorder.start_record()
+    get_resources().draft_expert_distribution_recorder = recorder
+    return recorder
+
+
 # --------------------------------------- SinglePassGatherer -----------------------------------------
 
 
@@ -427,8 +507,11 @@ class _SinglePassGatherer(ABC):
             else:
                 raise NotImplementedError
 
-        # Non-DeepEP a2a backends (flashinfer / nixl / mooncake / megamoe) and
-        # no-a2a path dispatch through the standard topk select_experts.
+        if get_exec().moe.moe_a2a_backend == "megamoe":
+            return _MegaMoeSinglePassGatherer(expert_location_metadata, rank)
+
+        # Non-DeepEP a2a backends (flashinfer / nixl / mooncake) and the no-a2a
+        # path dispatch through the standard topk select_experts.
         return _SelectExpertsSinglePassGatherer(expert_location_metadata, rank)
 
     def __init__(self, expert_location_metadata: ExpertLocationMetadata, rank: int):
@@ -632,6 +715,54 @@ class _SelectExpertsSinglePassGatherer(_LayerBasedGpuSinglePassGatherer):
         )
 
 
+class _MegaMoeSinglePassGatherer(_SelectExpertsSinglePassGatherer):
+    """Mega MoE layers are counted by the kernel: it adds the tokens each local
+    expert of this rank receives (``cumulative_local_expert_recv_stats``) into this
+    rank's slots of the layer's count, so these layers launch no counting kernels.
+    Every rank that launches the kernel passes its row, a rank without tokens of
+    its own too, and no rank records the selections it sends (``_run_mega_routed``
+    in mega_moe.py). Each (token, expert) pair is counted once, where it arrives,
+    so the sums over the EP group that EPLB and the balancedness report use are
+    those of the select-based count.
+
+    With an active-slot store (``ActiveLayout.store``) the kernel's local experts
+    are this rank's active slots, so it counts into a row per layer of slots,
+    added to the slots' resident rows when the pass is collected. A switch, the
+    only change of the slots, resets the recorder before it installs them."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        metadata = self._expert_location_metadata
+        self._slot_counts = None
+        if metadata.active_slot_physical_ids is not None:
+            self._slot_counts = torch.zeros(
+                (metadata.num_layers, metadata.active_layout.slots_per_rank),
+                dtype=self._data.dtype,
+                device=self._data.device,
+            )
+
+    def kernel_count_row(self, layer_idx: int) -> torch.Tensor:
+        if self._slot_counts is not None:
+            return self._slot_counts[layer_idx]
+        num_local = self._expert_location_metadata.num_local_physical_experts
+        start = num_local * self._rank
+        return self._data[layer_idx, start : start + num_local]
+
+    def reset(self):
+        super().reset()
+        if self._slot_counts is not None:
+            self._slot_counts[...] = 0
+
+    def collect(self) -> Dict:
+        if self._slot_counts is not None:
+            num_slots = self._slot_counts.shape[1]
+            rows = self._expert_location_metadata.active_slot_physical_ids[
+                :, num_slots * self._rank : num_slots * (self._rank + 1)
+            ]
+            self._data.scatter_add_(1, rows, self._slot_counts)
+        return super().collect()
+
+
 class _DeepepNormalSinglePassGatherer(_LayerBasedCpuSinglePassGatherer):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -737,8 +868,12 @@ class _Accumulator(ABC):
     def init_new(
         expert_location_metadata: ExpertLocationMetadata,
         rank: int,
+        *,
+        report_balancedness: bool = True,
     ) -> _Accumulator:
-        return _Accumulator.get_class()(expert_location_metadata, rank)
+        return _Accumulator.get_class()(
+            expert_location_metadata, rank, report_balancedness=report_balancedness
+        )
 
     @staticmethod
     def get_class() -> Type[_Accumulator]:
@@ -780,10 +915,10 @@ class _Accumulator(ABC):
 
 
 class _UtilizationRateAccumulatorMixin(_Accumulator):
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, report_balancedness: bool = True, **kwargs):
         super().__init__(*args, **kwargs)
 
-        self._enable = reports_expert_balancedness()
+        self._enable = report_balancedness and reports_expert_balancedness()
 
         if self._enable:
             self.window_sizes = EPLB_BALANCEDNESS_WINDOW_SIZES
@@ -798,6 +933,19 @@ class _UtilizationRateAccumulatorMixin(_Accumulator):
                 self._expert_location_metadata.ep_size
             )
             self._metric_heatmap_collection_counter = 0
+            # Per-pass GPU loads, reduced to rank 0 once every `interval` recorded
+            # passes; every rank records the same passes, so they reduce together.
+            interval = max(envs.SGLANG_EXPERT_BALANCEDNESS_REPORT_INTERVAL.get(), 1)
+            self._gpu_physical_count_of_window = torch.zeros(
+                (
+                    interval,
+                    self._expert_location_metadata.num_layers,
+                    self._expert_location_metadata.ep_size,
+                ),
+                dtype=torch.int,
+                device=get_device_namespace().device,
+            )
+            self._forward_pass_ids_of_window: List[int] = []
 
     def append(
         self,
@@ -817,6 +965,7 @@ class _UtilizationRateAccumulatorMixin(_Accumulator):
         if self._enable:
             self._history.clear()
             self._reset_server_log_history = True
+            self._forward_pass_ids_of_window.clear()
 
     def _append_utilization_rate(
         self,
@@ -824,38 +973,49 @@ class _UtilizationRateAccumulatorMixin(_Accumulator):
         single_pass_global_physical_count: torch.Tensor,
         outputs: Dict[str, Any],
     ):
-        gpu_physical_count = compute_gpu_physical_count(
-            single_pass_global_physical_count,
-            num_gpu=self._expert_location_metadata.ep_size,
+        window = self._gpu_physical_count_of_window
+        slot = len(self._forward_pass_ids_of_window)
+        num_layers, num_gpu = window.shape[1:]
+        torch.sum(
+            single_pass_global_physical_count.to(window.device).view(
+                num_layers, num_gpu, -1
+            ),
+            dim=-1,
+            dtype=window.dtype,
+            out=window[slot],
         )
-        gpu_physical_count = gpu_physical_count.to(get_device_namespace().device)
-        torch.distributed.reduce(
-            gpu_physical_count, dst=0, op=torch.distributed.ReduceOp.SUM
-        )
+        self._forward_pass_ids_of_window.append(forward_pass_id)
+        if slot + 1 < window.shape[0]:
+            return
 
-        if self._rank == 0:
+        torch.distributed.reduce(window, dst=0, op=torch.distributed.ReduceOp.SUM)
+        forward_pass_ids = list(self._forward_pass_ids_of_window)
+        self._forward_pass_ids_of_window.clear()
+        if self._rank != 0:
+            return
+
+        for gpu_physical_count in window:
             self._handle_metric_eplb_heatmap(gpu_physical_count)
+        # (passes,): each pass's mean over the layers of mean / max GPU load.
+        utilization_rate_gpu = compute_utilization_rate(window).mean(dim=-1)
+        should_track_history = not math.isclose(
+            get_exec().moe.eplb_min_rebalancing_utilization_threshold, 1.0
+        )
 
-            utilization_rate_gpu = torch.mean(
-                compute_utilization_rate(gpu_physical_count)
-            )
-            should_track_history = not math.isclose(
-                get_exec().moe.eplb_min_rebalancing_utilization_threshold, 1.0
-            )
+        should_log = logs_expert_balancedness_to_server_log()
+        outputs["metrics"] = ExpertDistributionMetrics(
+            forward_pass_ids=forward_pass_ids,
+            eplb_balancedness=utilization_rate_gpu,
+            gpu_physical_count_sum=(
+                window.sum(dim=(1, 2)) if should_log else None
+            ),
+            reset_server_log_history=self._reset_server_log_history,
+        )
+        self._reset_server_log_history = False
 
-            should_log = logs_expert_balancedness_to_server_log()
-            outputs["metrics"] = ExpertDistributionMetrics(
-                forward_pass_id=forward_pass_id,
-                eplb_balancedness=utilization_rate_gpu,
-                gpu_physical_count_sum=(
-                    gpu_physical_count.sum() if should_log else None
-                ),
-                reset_server_log_history=self._reset_server_log_history,
-            )
-            self._reset_server_log_history = False
-
-            if should_track_history:
-                self._history.append(utilization_rate_gpu.item())
+        if should_track_history:
+            for rate in utilization_rate_gpu.tolist():
+                self._history.append(rate)
 
     # TODO refactor
     def _handle_metric_eplb_heatmap(self, gpu_physical_count: torch.Tensor):

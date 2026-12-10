@@ -92,9 +92,19 @@ class DsparkDraftSampler:
         # [max_bs, gamma, vocab] step logits for the sampling accept, sized on
         # the first call; a greedy draft keeps none.
         self.step_logits: Optional[torch.Tensor] = None
+        # Optional [max_bs, gamma] fp32 draft logsumexp computed in MarkovSampleStep.
+        self.step_lse: Optional[torch.Tensor] = None
         self._megakernel_steps = None
         if megakernel_sampler is not None:
             self._megakernel_steps = self._build_megakernel_steps(megakernel_sampler)
+        elif (
+            envs.SGLANG_OPT_DSV41_DSPARK_FUSED_DRAFT_LSE.get()
+            and not self.greedy_draft
+            and self.markov_head.vocab_shard is None
+        ):
+            self.step_lse = torch.zeros(
+                (self.max_bs, self.gamma), dtype=torch.float32, device=device
+            )
 
     def _build_megakernel_steps(self, megakernel_sampler: Callable):
         if not self.greedy_draft:
@@ -122,7 +132,9 @@ class DsparkDraftSampler:
         )
         return steps
 
-    def _step_logits(self, base_logits: torch.Tensor) -> torch.Tensor:
+    def _ensure_step_logits(
+        self, dtype: torch.dtype, device: torch.device
+    ) -> torch.Tensor:
         if self.step_logits is None:
             # The runner's warmup calls the tail eagerly before capture.
             # torch.cuda's capture query raises on XPU builds.
@@ -134,10 +146,13 @@ class DsparkDraftSampler:
             assert not capturing
             self.step_logits = torch.empty(
                 (self.max_bs, self.gamma, _step_logits_width(self.model)),
-                dtype=self.markov_head.step_logits_dtype(base_logits.dtype),
-                device=base_logits.device,
+                dtype=self.markov_head.step_logits_dtype(dtype),
+                device=device,
             )
         return self.step_logits
+
+    def _step_logits(self, base_logits: torch.Tensor) -> torch.Tensor:
+        return self._ensure_step_logits(base_logits.dtype, base_logits.device)
 
     def stage_sampling_params(self, *, bs: int, sampling_info) -> None:
         """Must run before the draft graph replay that reads these buffers."""
@@ -178,7 +193,27 @@ class DsparkDraftSampler:
             )
 
     def _markov_block(self, model_hidden, sample_hidden, anchor, bs: int):
-        base_logits, confidence_features = self.model.compute_base_logits(model_hidden)
+        direct_out = None
+        if (
+            envs.SGLANG_OPT_DSV41_DSPARK_INPLACE_MARKOV_W2.get()
+            and not self.greedy_draft
+            and self.markov_head.vocab_shard is None
+            and not getattr(self.model, "_use_fp32_lm_head", False)
+            and getattr(self.model, "lm_head", None) is not None
+        ):
+            lm_head = self.model.lm_head
+            step_buf = self._ensure_step_logits(
+                lm_head.weight.dtype, model_hidden.device
+            )
+            direct_out = step_buf[:bs].view(bs * self.gamma, -1)
+        if direct_out is not None:
+            base_logits, confidence_features = self.model.compute_base_logits(
+                model_hidden, out=direct_out
+            )
+        else:
+            base_logits, confidence_features = self.model.compute_base_logits(
+                model_hidden
+            )
         base_logits = base_logits.view(bs, self.gamma, -1)
         draft_tokens, _ = draft_markov_block(
             markov_head=self.markov_head,
@@ -191,6 +226,9 @@ class DsparkDraftSampler:
             logits_out=None
             if self.greedy_draft
             else self._step_logits(base_logits)[:bs],
+            lse_out=None
+            if self.greedy_draft or self.step_lse is None
+            else self.step_lse[:bs],
             greedy_draft=self.greedy_draft,
         )
         self.out[: draft_tokens.numel()].copy_(draft_tokens.reshape(-1))
@@ -226,7 +264,10 @@ def maybe_build_draft_sampler(
         return _eager("gamma<=0")
     if draft_model.markov_head is None:
         return _eager("no markov head")
-    megakernel_sampler = megakernel_draft_sampler(draft_model)
+    if getattr(draft_model.markov_head, "vocab_subset_sub_to_orig", None) is not None:
+        megakernel_sampler = None
+    else:
+        megakernel_sampler = megakernel_draft_sampler(draft_model)
     if tp_rank == 0:
         logger.info(
             "DSpark draft proposal (%s) folded into the draft cuda graph%s.",

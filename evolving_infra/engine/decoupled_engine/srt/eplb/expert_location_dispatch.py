@@ -11,22 +11,27 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
+# Adapted from SGLang python/sglang/srt/eplb/expert_location_dispatch.py (commit 297e54fd10), modified for evolving-infra.
 
 from dataclasses import dataclass
 from typing import Literal, Optional
 
 import torch
 
-from decoupled_engine.srt.eplb.expert_location import get_global_expert_location_metadata
+from decoupled_engine.srt.eplb.expert_location import (
+    get_draft_expert_location_metadata,
+    get_global_expert_location_metadata,
+)
 from decoupled_engine.srt.runtime_context import get_exec
 
 
 @dataclass
 class ExpertLocationDispatchInfo:
-    ep_dispatch_algorithm: Literal["static", "dynamic", "fake", "lp"]
+    ep_dispatch_algorithm: Literal["static", "dynamic", "fake", "lp", "active"]
     # (num_logical_experts,)
     partial_logical_to_rank_dispatch_physical_map: Optional[torch.Tensor]
-    # (num_logical_experts, X)
+    # (num_logical_experts, X): the replicas a logical expert dispatches to. Under
+    # `active` these are its active replicas, the same on every rank.
     partial_logical_to_all_physical_map: torch.Tensor
     # (num_logical_experts,)
     partial_logical_to_all_physical_map_num_valid: torch.Tensor
@@ -37,18 +42,32 @@ class ExpertLocationDispatchInfo:
     # logical expert several times. With one, each rank dispatches only its own
     # tokens and is free to disagree.
     rank_invariant: bool = False
+    # partial_logical_to_rank_dispatch_physical_map in int32 (the Mega MoE gate's).
+    partial_logical_to_rank_dispatch_physical_map_int32: Optional[torch.Tensor] = None
 
     @classmethod
     def init_new(cls, layer_id: int, *, is_draft: bool = False):
         if is_draft:
-            return None
-        ep_dispatch_algorithm = get_exec().moe.ep_dispatch_algorithm
-        if ep_dispatch_algorithm is None:
-            return None
-        expert_location_metadata = get_global_expert_location_metadata()
-        assert expert_location_metadata is not None, (
-            "Expert dispatch requires placement metadata"
-        )
+            # A draft MoE dispatches over its own placement when it has one
+            # (--ep-dispatch-algorithm active), else on logical ids.
+            expert_location_metadata = get_draft_expert_location_metadata()
+            if expert_location_metadata is None:
+                return None
+            ep_dispatch_algorithm = "active"
+        else:
+            ep_dispatch_algorithm = get_exec().moe.ep_dispatch_algorithm
+            if ep_dispatch_algorithm is None:
+                return None
+            expert_location_metadata = get_global_expert_location_metadata()
+            assert expert_location_metadata is not None, (
+                "Expert dispatch requires placement metadata"
+            )
+        if ep_dispatch_algorithm == "active":
+            replicas = expert_location_metadata.logical_to_active_physical_map
+            num_valid = expert_location_metadata.logical_to_active_physical_map_num_valid
+        else:
+            replicas = expert_location_metadata.logical_to_all_physical_map
+            num_valid = expert_location_metadata.logical_to_all_physical_map_num_valid
 
         return cls(
             ep_dispatch_algorithm=ep_dispatch_algorithm,
@@ -61,13 +80,17 @@ class ExpertLocationDispatchInfo:
                 is not None
                 else None
             ),
-            partial_logical_to_all_physical_map=expert_location_metadata.logical_to_all_physical_map[
-                layer_id, :
-            ],
-            partial_logical_to_all_physical_map_num_valid=expert_location_metadata.logical_to_all_physical_map_num_valid[
-                layer_id, :
-            ],
+            partial_logical_to_all_physical_map=replicas[layer_id, :],
+            partial_logical_to_all_physical_map_num_valid=num_valid[layer_id, :],
             num_physical_experts=expert_location_metadata.num_physical_experts,
+            partial_logical_to_rank_dispatch_physical_map_int32=(
+                expert_location_metadata.logical_to_rank_dispatch_physical_map_int32[
+                    layer_id, :
+                ]
+                if expert_location_metadata.logical_to_rank_dispatch_physical_map_int32
+                is not None
+                else None
+            ),
         )
 
 
@@ -93,7 +116,7 @@ def topk_ids_logical_to_physical(
 
     if info.ep_dispatch_algorithm == "static":
         return _topk_ids_logical_to_physical_static(topk_ids, info)
-    if info.ep_dispatch_algorithm in ["dynamic", "fake"]:
+    if info.ep_dispatch_algorithm in ["dynamic", "fake", "active"]:
         return _topk_ids_logical_to_physical_dynamic(topk_ids, info)
     if info.ep_dispatch_algorithm == "lp":
         if log2phy_prob is None:

@@ -33,6 +33,7 @@ from queue import Queue
 from typing import Any, Callable, Literal, Optional, Union
 
 import msgspec
+import numpy as np
 import zmq
 from pydantic import BaseModel
 
@@ -306,6 +307,156 @@ class AllBlocksCleared(KVCacheEvent):
     pass
 
 
+class TokenIds:
+    """A BlockStored's token ids as views of radix-key token arrays.
+
+    One int per token, or for a bigram key the pair ``(raw[i], raw[i + 1])`` per
+    token. A long store (a 150K-token prompt) would otherwise build one Python int
+    or tuple per token on the scheduler thread, and the publisher thread would
+    encode them one by one, both holding the GIL. In process it is the list of
+    tokens it stands for (len, iteration, indexing, slicing, extend, ==). The
+    encoders' ``kv_event_enc_hook`` writes it with numpy as the same msgpack array
+    of the same values, each id as a uint32."""
+
+    __slots__ = ("_segments", "_len")
+
+    def __init__(self) -> None:
+        # (raw integer array, start, n, bigram), or a list of materialized tokens
+        self._segments: list = []
+        self._len = 0
+
+    @classmethod
+    def of_array(cls, raw, start: int, n: int, bigram: bool) -> "TokenIds":
+        view = cls()
+        view._append((raw, start, n, bigram))
+        return view
+
+    def _append(self, segment) -> None:
+        n = len(segment) if isinstance(segment, list) else segment[2]
+        if n > 0:
+            self._segments.append(segment)
+            self._len += n
+
+    @staticmethod
+    def _segment_len(segment) -> int:
+        return len(segment) if isinstance(segment, list) else segment[2]
+
+    def __len__(self) -> int:
+        return self._len
+
+    def __iter__(self):
+        for segment in self._segments:
+            if isinstance(segment, list):
+                yield from segment
+                continue
+            raw, start, n, bigram = segment
+            if bigram:
+                yield from zip(raw[start : start + n], raw[start + 1 : start + n + 1])
+            else:
+                yield from raw[start : start + n]
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            start, stop, step = index.indices(self._len)
+            if step != 1:
+                return list(self)[index]
+            out = TokenIds()
+            pos = 0
+            for segment in self._segments:
+                n = self._segment_len(segment)
+                lo, hi = max(start - pos, 0), min(stop - pos, n)
+                if lo < hi:
+                    if isinstance(segment, list):
+                        out._append(segment[lo:hi])
+                    else:
+                        raw, first, _, bigram = segment
+                        out._append((raw, first + lo, hi - lo, bigram))
+                pos += n
+                if pos >= stop:
+                    break
+            return out
+        if index < 0:
+            index += self._len
+        if not 0 <= index < self._len:
+            raise IndexError("TokenIds index out of range")
+        for segment in self._segments:
+            n = self._segment_len(segment)
+            if index < n:
+                if isinstance(segment, list):
+                    return segment[index]
+                raw, first, _, bigram = segment
+                i = first + index
+                return (raw[i], raw[i + 1]) if bigram else raw[i]
+            index -= n
+        raise IndexError("TokenIds index out of range")
+
+    def extend(self, other) -> None:
+        if isinstance(other, TokenIds):
+            for segment in other._segments:
+                self._append(segment)
+        else:
+            self._append(list(other))
+
+    def __eq__(self, other) -> bool:
+        if isinstance(other, (TokenIds, list)):
+            return len(self) == len(other) and list(self) == list(other)
+        return NotImplemented
+
+    __hash__ = None  # type: ignore[assignment]
+
+    def __repr__(self) -> str:
+        return f"TokenIds({list(self)!r})"
+
+    def msgpack_raw(self) -> msgspec.Raw:
+        """This list encoded as msgpack: an array32 header, then each token as a
+        uint32 (a bigram token as a 2-element array of them). Segments with
+        values outside uint32, and materialized ones, use msgspec's encoding."""
+        parts = [b"\xdd" + self._len.to_bytes(4, "big")]
+        for segment in self._segments:
+            if not isinstance(segment, list):
+                raw, start, n, bigram = segment
+                ids = np.frombuffer(raw, dtype=raw.typecode)[
+                    start : start + n + (1 if bigram else 0)
+                ]
+                if int(ids.min()) >= 0 and int(ids.max()) < 2**32:
+                    words = ids.astype(">u4").view(np.uint8).reshape(-1, 4)
+                    if bigram:
+                        out = np.empty((n, 11), dtype=np.uint8)
+                        out[:, 0] = 0x92
+                        out[:, 1] = 0xCE
+                        out[:, 2:6] = words[:-1]
+                        out[:, 6] = 0xCE
+                        out[:, 7:11] = words[1:]
+                    else:
+                        out = np.empty((n, 5), dtype=np.uint8)
+                        out[:, 0] = 0xCE
+                        out[:, 1:5] = words
+                    parts.append(out.tobytes())
+                    continue
+                segment = list(TokenIds.of_array(raw, start, n, bigram))
+            parts.append(_msgpack_array_items(msgspec.msgpack.encode(segment)))
+        return msgspec.Raw(b"".join(parts))
+
+
+def _msgpack_array_items(payload: bytes) -> bytes:
+    """The items of an encoded msgpack array, without its header."""
+    head = payload[0]
+    if 0x90 <= head <= 0x9F:
+        return payload[1:]
+    if head == 0xDC:
+        return payload[3:]
+    if head == 0xDD:
+        return payload[5:]
+    raise ValueError(f"not a msgpack array (0x{head:02x})")
+
+
+def kv_event_enc_hook(obj: Any) -> Any:
+    """The enc_hook of a KV-event encoder: a TokenIds as its msgpack bytes."""
+    if isinstance(obj, TokenIds):
+        return obj.msgpack_raw()
+    raise NotImplementedError(f"Objects of type {type(obj)} are not supported")
+
+
 # The dynamo format publishes namespaced hashes as block hashes. If you change
 # this tag, all of these hashes change. unified_tree_core.rs has a Rust copy.
 _NAMESPACE_SEED_TAG = b"sglang-kv-event-namespace-v1"
@@ -547,6 +698,74 @@ def split_event_by_blocks(
         n_parts = min(n_blocks, n_parts + max(1, n_parts // 4))
 
 
+# Bounds of an event's encoded size, used to cut capped messages without
+# encoding the events first: a block hash is an int64 (at most 9 msgpack
+# bytes), a token id a vocabulary id below 2**32 (at most 5), a bigram token a
+# pair of them (11). The fixed part is measured once per event with its arrays
+# empty, plus slack for two array headers growing to array32 and a parent hash
+# that is set on a piece. A message is checked after its one encode and cut by
+# its encoded size where a bound did not hold.
+_HASH_BOUND = 9
+_TOKEN_BOUND = 5
+_PAIR_BOUND = 1 + 2 * _TOKEN_BOUND
+_FIXED_SLACK = 2 * 4 + _HASH_BOUND
+
+
+def _bounded_pieces(
+    event: Any, budget: int, encode: Callable[[Any], bytes]
+) -> list[tuple[Any, int]]:
+    """``event`` as consecutive events of its kind, cut at block boundaries as
+    ``split_event_by_blocks`` cuts them, but by encoded-size bounds instead of
+    encoding every candidate piece: [(event, size bound)]. An event that fits
+    or cannot be cut comes back whole."""
+    stored = isinstance(event, _STORED_EVENT_TYPES)
+    if not stored and not isinstance(event, _REMOVED_EVENT_TYPES):
+        return [(event, len(encode(event)))]
+    hashes = event.block_hashes
+    n_blocks = len(hashes)
+    if stored:
+        tokens = event.token_ids
+        empty = _with_fields(event, block_hashes=[], token_ids=[])
+        per_token = (
+            _PAIR_BOUND
+            if tokens and isinstance(tokens[0], (tuple, list))
+            else _TOKEN_BOUND
+        )
+        block_size = event.block_size
+        per_block = _HASH_BOUND + per_token * block_size
+        variable = _HASH_BOUND * n_blocks + per_token * len(tokens)
+    else:
+        empty = _with_fields(event, block_hashes=[])
+        per_block = _HASH_BOUND
+        variable = _HASH_BOUND * n_blocks
+    fixed = len(encode(empty)) + _FIXED_SLACK
+    if (
+        fixed + variable <= budget
+        or n_blocks < 2
+        or (stored and len(tokens) != n_blocks * block_size)
+    ):
+        return [(event, fixed + variable)]
+    per_piece = max(1, (budget - fixed) // per_block)
+    pieces = []
+    parent = event.parent_block_hash if stored else None
+    for start in range(0, n_blocks, per_piece):
+        piece_hashes = hashes[start : start + per_piece]
+        if stored:
+            piece = _with_fields(
+                event,
+                block_hashes=piece_hashes,
+                parent_block_hash=parent,
+                token_ids=tokens[
+                    start * block_size : (start + len(piece_hashes)) * block_size
+                ],
+            )
+            parent = piece_hashes[-1]
+        else:
+            piece = _with_fields(event, block_hashes=piece_hashes)
+        pieces.append((piece, fixed + per_block * len(piece_hashes)))
+    return pieces
+
+
 def cap_event_batch(
     batch: EventBatch,
     max_bytes: int,
@@ -556,12 +775,71 @@ def cap_event_batch(
     """The encoded messages that carry ``batch`` within the caps, and the
     number of its events that were split (SGLANG_KV_EVENTS_BATCH_PUBLISH).
 
-    A batch within the caps is one message, encoded as before. Otherwise its
-    events go out in order, as many per message as fit, every message with
-    the batch's ts and attn_dp_rank. Each event keeps its bytes, except one
-    that alone exceeds the byte budget: it is split at block boundaries
-    (``split_event_by_blocks``). A message exceeds ``max_bytes`` only when a
+    Events go out in order, as many per message as fit by their encoded-size
+    bounds, every message with the batch's ts and attn_dp_rank, and each
+    message is encoded once. A batch whose bound fits is one message, encoded
+    as before. An event whose bound alone exceeds the byte budget is split at
+    block boundaries (``_bounded_pieces``). A message that comes out above
+    ``max_bytes`` anyway (a bound did not hold) is cut by its encoded size
+    (``_cap_event_batch_exact``). A message exceeds ``max_bytes`` only when a
     single block does."""
+    events = batch.events
+
+    def make(group: list) -> EventBatch:
+        return type(batch)(ts=batch.ts, events=group, attn_dp_rank=batch.attn_dp_rank)
+
+    if max_bytes <= 0:
+        if max_events <= 0 or len(events) <= max_events:
+            return [encode(batch)], 0
+        return [
+            encode(make(events[start : start + max_events]))
+            for start in range(0, len(events), max_events)
+        ], 0
+    budget = max(1, max_bytes - len(encode(make([]))) - _ARRAY_HEADER_SLACK)
+    pieces: list[tuple[Any, int]] = []
+    n_split = 0
+    for event in events:
+        parts = _bounded_pieces(event, budget, encode)
+        if len(parts) > 1:
+            n_split += 1
+        pieces.extend(parts)
+    if len(pieces) == len(events) and sum(bound for _, bound in pieces) <= budget:
+        if max_events <= 0 or len(events) <= max_events:
+            return [encode(batch)], 0
+    messages: list[bytes] = []
+    group: list = []
+    group_bound = 0
+    for event, bound in pieces + [(None, 0)]:
+        if group and (
+            event is None
+            or group_bound + bound > budget
+            or (max_events > 0 and len(group) >= max_events)
+        ):
+            payload = encode(make(group))
+            if len(payload) > max_bytes:
+                parts, n = _cap_event_batch_exact(
+                    make(group), max_bytes, max_events, encode
+                )
+                messages.extend(parts)
+                n_split += n
+            else:
+                messages.append(payload)
+            group, group_bound = [], 0
+        if event is not None:
+            group.append(event)
+            group_bound += bound
+    return messages, n_split
+
+
+def _cap_event_batch_exact(
+    batch: EventBatch,
+    max_bytes: int,
+    max_events: int,
+    encode: Callable[[Any], bytes],
+) -> tuple[list[bytes], int]:
+    """``cap_event_batch`` by encoded sizes: each event and candidate piece is
+    encoded to measure it (``split_event_by_blocks``). The fallback for a
+    message whose bounds did not hold."""
     payload = encode(batch)
     events = batch.events
     if (max_bytes <= 0 or len(payload) <= max_bytes) and (
@@ -915,7 +1193,7 @@ class ZmqEventPublisher(EventPublisher):
 
     def _publisher_thread(self) -> None:
         """Background thread that processes the event queue."""
-        self._pack = msgspec.msgpack.Encoder()
+        self._pack = msgspec.msgpack.Encoder(enc_hook=kv_event_enc_hook)
 
         assert self._pub is not None  # narrows type for mypy
 

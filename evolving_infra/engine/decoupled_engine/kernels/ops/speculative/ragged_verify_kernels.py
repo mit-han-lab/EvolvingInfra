@@ -197,3 +197,83 @@ def build_qo_indptr_triton(*, verify_lens: torch.Tensor) -> QoIndptrResult:
         BLOCK=BLOCK,
     )
     return QoIndptrResult(qo_indptr=qo_indptr, extend_start_loc=extend_start_loc)
+
+
+@triton.jit
+def _stage_ragged_layout_kernel(
+    verify_lens_ptr,
+    out_vl_ptr,
+    out_qo_ptr,
+    out_start_ptr,
+    bs,
+    padded_bs,
+    graph_num_tokens,
+    BLOCK: tl.constexpr,
+):
+    idx = tl.arange(0, BLOCK)
+    valid = idx < padded_bs
+    is_real = idx < bs
+    vl = tl.load(verify_lens_ptr + idx, mask=is_real, other=0).to(tl.int64)
+    leftover = graph_num_tokens - tl.sum(vl)
+    num_pad = padded_bs - bs
+    num_pad_safe = tl.maximum(num_pad, 1)
+    base = leftover // num_pad_safe
+    rem = leftover - base * num_pad_safe
+    pad_len = base + tl.where((idx - bs) < rem, 1, 0)
+    final = tl.where(is_real, vl, pad_len)
+    final = final + tl.where((num_pad == 0) & (idx == bs - 1), leftover, 0)
+    final_i32 = tl.where(valid, final.to(tl.int32), 0)
+    incl = tl.cumsum(final_i32, axis=0)
+    excl = incl - final_i32
+    tl.store(out_vl_ptr + idx, final_i32, mask=valid)
+    tl.store(out_qo_ptr, 0)
+    tl.store(out_qo_ptr + 1 + idx, incl, mask=valid)
+    tl.store(out_start_ptr + idx, excl, mask=valid)
+
+
+def stage_ragged_layout_into(
+    *,
+    verify_lens: torch.Tensor,
+    bs: int,
+    padded_bs: int,
+    graph_num_tokens: int,
+    out_verify_lens: torch.Tensor,
+    out_qo_indptr: torch.Tensor,
+    out_extend_start_loc: torch.Tensor,
+) -> None:
+    """Pad ``verify_lens`` to ``padded_bs`` covering ``graph_num_tokens`` and
+    compute ``qo_indptr`` / ``extend_start_loc`` directly into pre-allocated
+    captured layout buffers (1 Triton launch, zero allocations on CUDA)."""
+    assert padded_bs >= bs, (
+        f"padded_bs {padded_bs} < bs {bs}: the captured tier cannot hold this "
+        "batch's requests"
+    )
+    if (
+        verify_lens.is_cuda
+        and out_verify_lens.is_cuda
+        and out_qo_indptr.is_cuda
+        and out_extend_start_loc.is_cuda
+    ):
+        vl = verify_lens.to(torch.int32).contiguous()
+        BLOCK = triton.next_power_of_2(max(padded_bs, 1))
+        _stage_ragged_layout_kernel[(1,)](
+            vl,
+            out_verify_lens,
+            out_qo_indptr,
+            out_extend_start_loc,
+            bs,
+            padded_bs,
+            graph_num_tokens,
+            BLOCK=BLOCK,
+        )
+        return
+    padded = pad_verify_lens_to_bucket(
+        verify_lens=verify_lens,
+        graph_num_tokens=graph_num_tokens,
+        bs=bs,
+        padded_bs=padded_bs,
+    )
+    indptr = build_qo_indptr(verify_lens=padded)
+    out_verify_lens.copy_(padded)
+    out_qo_indptr.copy_(indptr.qo_indptr)
+    out_extend_start_loc.copy_(indptr.extend_start_loc)

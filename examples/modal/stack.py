@@ -204,8 +204,7 @@ def indexer_config(ips: list) -> dict:
     token pages, not EAGLE): the router queries with the frontend's prepared block hashes."""
     ws = [dict(instance_id=INDEXER_ID_BASE + w["idx"],
                events_endpoint=f"tcp://{ips[w['node']]}:{w['kv_events']}",
-               replay_endpoint=f"tcp://{ips[w['node']]}:{w['kv_events'] + 1}",
-               bridge_pub_port=26100 + 2 * w["idx"], bridge_replay_port=26100 + 2 * w["idx"] + 1)
+               replay_endpoint=f"tcp://{ips[w['node']]}:{w['kv_events'] + 1}")
           for w in workers(len(ips))]
     return dict(workers=ws, model_name=SERVED, block_size=256, eagle=False,
                 indexer_port=8090, query_port=8091, threads=4)

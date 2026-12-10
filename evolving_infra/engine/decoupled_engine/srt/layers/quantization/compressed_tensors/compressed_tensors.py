@@ -38,28 +38,24 @@ from decoupled_engine.srt.layers.quantization.base_config import (
     QuantizeMethodBase,
 )
 from decoupled_engine.srt.layers.quantization.compressed_tensors.schemes import (
-    WNA16_SUPPORTED_BITS,
     CompressedTensorsLinearScheme,
     CompressedTensorsMoEScheme,
     CompressedTensorsMxInt4MoE,
     CompressedTensorsW4A4Fp4,
     CompressedTensorsW4A4Nvfp4MoE,
-    CompressedTensorsW4A16Fp4,
-    CompressedTensorsW4A16Nvfp4MoE,
     CompressedTensorsW4AFP8MoE,
     CompressedTensorsW8A8Fp8,
     CompressedTensorsW8A8Fp8MoE,
-    CompressedTensorsW8A8Int8,
-    CompressedTensorsW8A16Fp8,
-    CompressedTensorsWNA16,
-    CompressedTensorsWNA16MoE,
-    CompressedTensorsWNA16TritonMoE,
-    NPUCompressedTensorsW4A8Int8DynamicMoE,
-    NPUCompressedTensorsW4A8mxfp4MoE,
-    NPUCompressedTensorsW4A16Int4DynamicMoE,
-    NPUCompressedTensorsW8A8Int8,
-    NPUCompressedTensorsW8A8Int8DynamicMoE,
-    XPUCompressedTensorsWNA16,
+)
+
+WNA16_SUPPORTED_BITS = ()
+CompressedTensorsW4A16Fp4 = CompressedTensorsW4A16Nvfp4MoE = None
+CompressedTensorsW8A8Int8 = CompressedTensorsW8A16Fp8 = None
+CompressedTensorsWNA16 = CompressedTensorsWNA16MoE = CompressedTensorsWNA16TritonMoE = None
+NPUCompressedTensorsW4A8Int8DynamicMoE = NPUCompressedTensorsW4A8mxfp4MoE = None
+NPUCompressedTensorsW4A16Int4DynamicMoE = NPUCompressedTensorsW8A8Int8 = None
+NPUCompressedTensorsW8A8Int8DynamicMoE = XPUCompressedTensorsWNA16 = type(
+    "_DisabledScheme", (), {}
 )
 from decoupled_engine.srt.layers.quantization.compressed_tensors.utils import (
     check_equal_or_regex_match,

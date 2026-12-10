@@ -45,6 +45,7 @@ import logging
 import mmap
 import os
 import struct
+import time
 from contextlib import contextmanager
 from typing import Optional
 
@@ -305,6 +306,10 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
     # num_total_tokens minus tokens still awaiting a KV transfer (equal to it
     # outside disaggregated decode).
     num_active_tokens: int = 0
+    # The sequence lengths of the running and waiting requests, each counted
+    # whole (num_used_tokens counts a shared prefix once): a rank's decode
+    # attention work. Symmetric DP placement balances decode legs by it.
+    num_context_tokens: int = 0
     num_prealloc_ready_tokens: int = 0
     max_total_num_tokens: int = 0
     max_running_requests: int = 0
@@ -443,6 +448,25 @@ def slot_offset(dp_rank: int, slot_size: int = SLOT_SIZE) -> int:
 
 
 class ShmLoadSnapshotWriter:
+    """One DP rank's slot of the SHM file.
+
+    ``write()`` never waits for the file lock. The lock is shared with the
+    readers in other processes (the DataParallelController on dispatch, the
+    TokenizerManager for /v1/loads) and with the other ranks' writers, and a
+    reader that stalls while it holds LOCK_SH (its process waits for its own
+    GIL, or collects garbage) holds it for as long. Measured on V4.1-Flash
+    prefill (GB300 1P1D, CC 512 sessions): holds of ~0.6 s every ~5.5 s, while
+    all four DP ranks waited in ``write()`` from their result processing,
+    with the GPU idle: 6-9% of the prefill worker's time. So ``write()`` takes
+    the lock non-blocking; a busy lock leaves that snapshot to the rank's next
+    publish (every result and idle pass), which writes the state current then
+    (a snapshot is a whole state, not a delta). Readers still see each slot
+    whole: every write is still under the exclusive lock.
+    """
+
+    # Seconds between two log lines about writes left to the next publish.
+    BUSY_LOG_PERIOD_S = 60.0
+
     def __init__(
         self, path: str, dp_size: int, dp_rank: int, publish_interval: int = 1
     ):
@@ -450,6 +474,12 @@ class ShmLoadSnapshotWriter:
             raise ValueError(f"invalid dp_rank={dp_rank} for dp_size={dp_size}")
         self.publish_interval = max(1, publish_interval)
         self.publish_counter = 0
+        # write(): snapshots written, and those left to the next publish
+        # because the lock was busy.
+        self.writes = 0
+        self.busy_skips = 0
+        self._busy_logged = 0
+        self._busy_log_t = 0.0
 
         self.path = path
         self.dp_size = dp_size
@@ -476,16 +506,48 @@ class ShmLoadSnapshotWriter:
                 os.close(self.fd)
             raise
 
-    def write(self, snapshot: LoadSnapshot) -> None:
+    def write(self, snapshot: LoadSnapshot) -> bool:
+        """Write ``snapshot`` into this rank's slot. Returns False when the
+        lock was busy and the snapshot is left to the next publish (class
+        docstring); never waits for the lock."""
         if snapshot.dp_rank != self.dp_rank:
             raise ValueError(
                 f"snapshot dp_rank={snapshot.dp_rank} does not match writer dp_rank={self.dp_rank}"
             )
+        payload = self._encode(snapshot)
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            self.busy_skips += 1
+            self._maybe_log_busy()
+            return False
+        try:
+            self._write_bytes(payload)
+        finally:
+            fcntl.flock(self.fd, fcntl.LOCK_UN)
+        self.writes += 1
+        return True
 
-        with file_lock(self.fd, fcntl.LOCK_EX):
-            self._write_payload(snapshot)
+    def _maybe_log_busy(self) -> None:
+        now = time.monotonic()
+        if now - self._busy_log_t < self.BUSY_LOG_PERIOD_S:
+            return
+        self._busy_log_t = now
+        logger.info(
+            "load snapshot rank %d: %d writes left to the next publish (lock busy) "
+            "since the last line, %d in all; %d written",
+            self.dp_rank,
+            self.busy_skips - self._busy_logged,
+            self.busy_skips,
+            self.writes,
+        )
+        self._busy_logged = self.busy_skips
 
     def _write_payload(self, snapshot: LoadSnapshot) -> None:
+        """Encode and write; the caller holds the exclusive lock."""
+        self._write_bytes(self._encode(snapshot))
+
+    def _encode(self, snapshot: LoadSnapshot) -> bytes:
         payload = snapshot_encoder.encode(snapshot)
         max_payload_size = self.slot_size - SLOT_LEN_STRUCT.size
         if len(payload) > max_payload_size:
@@ -493,7 +555,9 @@ class ShmLoadSnapshotWriter:
                 f"load snapshot payload size {len(payload)} exceeds slot payload "
                 f"capacity {max_payload_size}"
             )
+        return payload
 
+    def _write_bytes(self, payload: bytes) -> None:
         offset = slot_offset(self.dp_rank, self.slot_size)
         payload_start = offset + SLOT_LEN_STRUCT.size
         payload_end = payload_start + len(payload)
@@ -617,21 +681,30 @@ class ShmLoadSnapshotReader:
             return None
 
         assert self.fd is not None
+        # Copy under the lock, decode after it: the decode allocates objects
+        # (a garbage collection can start there) and the writers do not wait
+        # for this reader anyway (ShmLoadSnapshotWriter), but a short hold
+        # leaves fewer of their writes to the next publish.
         with file_lock(self.fd, fcntl.LOCK_SH):
-            return self._read_slot(dp_rank)
+            raw = self._slot_bytes(dp_rank)
+        return self._decode(dp_rank, raw)
 
-    def _read_slot(self, dp_rank: int) -> Optional[LoadSnapshot]:
+    def _slot_bytes(self, dp_rank: int) -> Optional[bytes]:
         assert self.mmap is not None
         offset = slot_offset(dp_rank, self.slot_size)
         (payload_len,) = SLOT_LEN_STRUCT.unpack_from(self.mmap, offset)
         max_payload_size = self.slot_size - SLOT_LEN_STRUCT.size
         if payload_len == 0 or payload_len > max_payload_size:
             return None
-
         payload_start = offset + SLOT_LEN_STRUCT.size
-        payload_end = payload_start + payload_len
+        return self.mmap[payload_start : payload_start + payload_len]
+
+    @staticmethod
+    def _decode(dp_rank: int, raw: Optional[bytes]) -> Optional[LoadSnapshot]:
+        if raw is None:
+            return None
         try:
-            return snapshot_decoder.decode(self.mmap[payload_start:payload_end])
+            return snapshot_decoder.decode(raw)
         except Exception as e:
             logger.debug("load snapshot decode failed for rank %s: %s", dp_rank, e)
             return None
@@ -642,12 +715,13 @@ class ShmLoadSnapshotReader:
 
         assert self.fd is not None
         with file_lock(self.fd, fcntl.LOCK_SH):
-            loads = []
-            for r in range(self.dp_size):
-                load = self._read_slot(r)
-                if load is not None:
-                    loads.append(load)
-            return loads
+            raws = [self._slot_bytes(r) for r in range(self.dp_size)]
+        loads = []
+        for r, raw in enumerate(raws):
+            load = self._decode(r, raw)
+            if load is not None:
+                loads.append(load)
+        return loads
 
     def close(self) -> None:
         if self.mmap is not None:

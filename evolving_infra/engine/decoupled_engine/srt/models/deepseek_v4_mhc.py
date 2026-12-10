@@ -35,7 +35,8 @@ from decoupled_engine.kernels.ops.quantization.fp8_kernel import (
     create_per_token_group_quant_fp8_output_scale,
 )
 from decoupled_engine.srt.environ import envs
-from decoupled_engine.srt.hardware_backend.npu.utils import is_npu_arch35
+def is_npu_arch35(*_args, **_kwargs) -> bool:
+    return False
 from decoupled_engine.srt.layers.layernorm import RMSNorm
 from decoupled_engine.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
 from decoupled_engine.srt.model_executor.forward_batch_info import ForwardBatch
@@ -55,6 +56,7 @@ _is_xpu = is_xpu()
 # The fused all-reduce epilogues have world-size-templated kernels for TP2 and TP4.
 _FUSED_MHC_TP_SIZES = (2, 4)
 FUSED_MXFP8_PRODUCER_MAX_ROWS = 2048
+HIGH_M_FUSED_MXFP8_PRODUCER_MAX_ROWS = 4096
 
 
 def fused_mxfp8_rows(rows: int) -> bool:
@@ -65,7 +67,12 @@ def fused_mxfp8_rows(rows: int) -> bool:
         return False
     if fwd.is_extend_in_batch or is_in_prefill_graph_scope():
         return True
-    return rows <= FUSED_MXFP8_PRODUCER_MAX_ROWS
+    max_rows = (
+        HIGH_M_FUSED_MXFP8_PRODUCER_MAX_ROWS
+        if envs.SGLANG_OPT_DSV41_HIGH_M_DEEPGEMM.get()
+        else FUSED_MXFP8_PRODUCER_MAX_ROWS
+    )
+    return rows <= max_rows
 
 
 def empty_deepgemm_mxfp8_scales(rows: int, cols: int, device) -> torch.Tensor:
@@ -385,19 +392,34 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
                 cfg.eps,
             )
         elif parts is not None:
-            from decoupled_engine.kernels.ops.layernorm.mhc import (
-                hc_mix_stats_sinkhorn_deepgemm,
-            )
+            if envs.SGLANG_OPT_DSV41_MHC_SINGLE_PASS_TF32.get():
+                from decoupled_engine.kernels.ops.layernorm.mhc import (
+                    hc_mix_stats_sinkhorn_deepgemm_single_pass,
+                )
 
-            pre, post, comb = hc_mix_stats_sinkhorn_deepgemm(
-                x_flat,
-                parts,
-                hc.scale,
-                hc.base,
-                cfg.sinkhorn_iters,
-                cfg.rms_eps,
-                cfg.eps,
-            )
+                pre, post, comb = hc_mix_stats_sinkhorn_deepgemm_single_pass(
+                    x_flat,
+                    hc.fn,
+                    hc.scale,
+                    hc.base,
+                    cfg.sinkhorn_iters,
+                    cfg.rms_eps,
+                    cfg.eps,
+                )
+            else:
+                from decoupled_engine.kernels.ops.layernorm.mhc import (
+                    hc_mix_stats_sinkhorn_deepgemm,
+                )
+
+                pre, post, comb = hc_mix_stats_sinkhorn_deepgemm(
+                    x_flat,
+                    parts,
+                    hc.scale,
+                    hc.base,
+                    cfg.sinkhorn_iters,
+                    cfg.rms_eps,
+                    cfg.eps,
+                )
         else:
             pre, post, comb = hc_mix_stats_sinkhorn(
                 x_flat,
@@ -501,13 +523,18 @@ def _combine(
         # One fused form for every row count. Each row's reduction order is
         # fixed regardless of the grid split, so this holds under
         # batch-invariant mode too.
-        if quantize and x.shape[0] <= 128:
+        allow_all_m = envs.SGLANG_OPT_DSV41_MHC_COMBINE_NORM_ALL_M.get()
+        if quantize and (allow_all_m or x.shape[0] <= 128):
             from decoupled_engine.kernels.ops.layernorm.hc_combine_norm import (
                 hc_combine_norm_mxfp8,
             )
 
             y, y_q, y_sf = hc_combine_norm_mxfp8(
-                x_flat, apply_pre, norm.weight, norm.variance_epsilon
+                x_flat,
+                apply_pre,
+                norm.weight,
+                norm.variance_epsilon,
+                allow_multi_tile=allow_all_m,
             )
             quantized.append(Mxfp8SwizzledInput(y_q, y_sf))
             return y

@@ -186,35 +186,135 @@ pub fn inject_marks(body: &Value, marks: &Marks) -> Result<(Value, Value), Strin
 
 /// Serialized leg bodies for the routes: `(p_body, d_body)`. Parses `body`
 /// once (or reuses `value`), injects router `input_ids` when given, the
-/// peer-kv `kv_pull_hint` (P-leg only), then the marks. For Local (no
-/// marks) both are the same bytes and, when nothing is injected, the
-/// original buffer.
+/// peer-kv `kv_pull_hint` and the `routed_dp_rank` (P-leg only), then the
+/// marks. For Local (no marks) both are the same bytes and, when nothing is
+/// injected, the original buffer.
 /// Serialize engine request bodies with prepared tokens and transfer metadata.
 ///
 /// # Inputs
 /// `body` is the original wire body; `value` optionally supplies its parsed
 /// JSON. `input_ids` overrides token input, `marks` defines split execution,
-/// and `pull_hint` supplies optional P-side peer-cache metadata.
+/// `pull_hint` supplies optional P-side peer-cache metadata, and
+/// `routed_dp_rank` the DP rank of the P worker that runs the P-leg.
 ///
 /// # Outputs
 /// Returns `(P bytes, D bytes)`, sharing the original buffer when no
 /// changes are needed. Local execution reuses one body; split execution
-/// adds the pull hint only to P. Invalid JSON/object bodies yield a bad-request
+/// adds the pull hint and the rank only to P. Invalid JSON/object bodies yield a bad-request
 /// error; serialization failure yields an internal error. No upload occurs.
+/// Returns `true` if `body` contains any reserved field name that must be
+/// stripped or overwritten via full JSON object parsing (`bootstrap_*`,
+/// `kv_export`, `kv_import`, `kv_pull_hint`, `routed_dp_rank`).
+///
+/// Single-pass scan anchored on `b'"'`: skips multi-hundred-thousand-element
+/// integer token arrays (`[101, 2042, ...]`) with zero heap allocations.
+fn has_reserved_leg_key(body: &[u8]) -> bool {
+    const PREFIXES: [&[u8]; 5] = [
+        b"\"bootstrap_",
+        b"\"kv_export\"",
+        b"\"kv_import\"",
+        b"\"kv_pull_hint\"",
+        b"\"routed_dp_rank\"",
+    ];
+    let mut i = 0;
+    while i < body.len() {
+        if body[i] == b'"' {
+            let tail = &body[i..];
+            if PREFIXES.iter().any(|p| tail.starts_with(p)) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Zero-parse JSON object splice: appends `fields` immediately before the
+/// closing `}` of a validated JSON object byte buffer without building a
+/// `serde_json::Value` tree (saving ~32 B/token on large token-id prompts).
+/// Returns `None` if `body` does not end with a JSON object `}`.
+pub(crate) fn append_json_fields(body: &Bytes, fields: &[(&str, &Value)]) -> Option<Bytes> {
+    if fields.is_empty() {
+        return Some(body.clone());
+    }
+    let open_idx = body.iter().position(|b| !b.is_ascii_whitespace())?;
+    if body[open_idx] != b'{' {
+        return None;
+    }
+    let close_idx = body.iter().rposition(|b| !b.is_ascii_whitespace())?;
+    if body[close_idx] != b'}' || close_idx <= open_idx {
+        return None;
+    }
+    let prev_non_ws = body[..close_idx]
+        .iter()
+        .rposition(|b| !b.is_ascii_whitespace())
+        .map(|idx| body[idx]);
+    let is_empty_obj = prev_non_ws == Some(b'{');
+    let mut out = Vec::with_capacity(body.len() + fields.len() * 128 + 16);
+    out.extend_from_slice(&body[..close_idx]);
+    for (i, (key, val)) in fields.iter().enumerate() {
+        if !is_empty_obj || i > 0 {
+            out.push(b',');
+        }
+        serde_json::to_writer(&mut out, key).ok()?;
+        out.push(b':');
+        serde_json::to_writer(&mut out, val).ok()?;
+    }
+    out.push(b'}');
+    Some(Bytes::from(out))
+}
+
 pub fn build_leg_bodies(
     body: &Bytes,
     value: Option<Value>,
     input_ids: Option<&[u32]>,
     marks: &Marks,
     pull_hint: Option<&Value>,
+    routed_dp_rank: Option<u32>,
 ) -> Result<(Bytes, Bytes), ApiError> {
     let split = marks.kv_export.is_some() && marks.kv_import.is_some();
     if !split
         && input_ids.is_none()
         && pull_hint.is_none()
+        && routed_dp_rank.is_none()
         && value.as_ref().is_none_or(|v| v.get("kv_session").is_none())
     {
         return Ok((body.clone(), body.clone()));
+    }
+    // Zero-parse fast path: when callers dropped `request_value` before
+    // awaiting admission (cutting queued RAM ~20x) and `body` carries no
+    // pre-existing reserved keys to strip, splice leg fields directly onto
+    // the raw JSON object bytes without parsing 200K-int arrays into `Value`.
+    if value.is_none() && input_ids.is_none() && !has_reserved_leg_key(body) {
+        let rank_val = routed_dp_rank.map(Value::from);
+        if !split {
+            let mut fields: Vec<(&str, &Value)> = Vec::with_capacity(2);
+            if let Some(h) = pull_hint {
+                fields.push((KV_PULL_HINT_KEY, h));
+            }
+            if let Some(ref r) = rank_val {
+                fields.push((ROUTED_DP_RANK_KEY, r));
+            }
+            if let Some(b) = append_json_fields(body, &fields) {
+                return Ok((b.clone(), b));
+            }
+        } else if let (Some(export), Some(import)) = (&marks.kv_export, &marks.kv_import) {
+            let mut p_fields: Vec<(&str, &Value)> = Vec::with_capacity(3);
+            p_fields.push((KV_EXPORT_KEY, export));
+            if let Some(h) = pull_hint {
+                p_fields.push((KV_PULL_HINT_KEY, h));
+            }
+            if let Some(ref r) = rank_val {
+                p_fields.push((ROUTED_DP_RANK_KEY, r));
+            }
+            let d_fields: [(&str, &Value); 1] = [(KV_IMPORT_KEY, import)];
+            if let (Some(p_bytes), Some(d_bytes)) = (
+                append_json_fields(body, &p_fields),
+                append_json_fields(body, &d_fields),
+            ) {
+                return Ok((p_bytes, d_bytes));
+            }
+        }
     }
     let mut parsed = match value {
         Some(v) => v,
@@ -237,17 +337,24 @@ pub fn build_leg_bodies(
             .map_err(|e| ApiError::Internal(anyhow::Error::new(e).context("serialize leg body")))
     };
     if !split {
-        // Local: the single executing engine is the P-leg; the hint rides on it.
+        // Local: the single executing engine is the P-leg; the hint and the
+        // rank ride on it.
         if let Some(h) = pull_hint {
             obj.insert(KV_PULL_HINT_KEY.to_string(), h.clone());
+        }
+        if let Some(rank) = routed_dp_rank {
+            obj.insert(ROUTED_DP_RANK_KEY.to_string(), Value::from(rank));
         }
         let b = to_bytes(&parsed)?;
         return Ok((b.clone(), b));
     }
     let (mut p, d) = inject_marks(&parsed, marks).map_err(ApiError::BadRequest)?;
-    if let Some(h) = pull_hint {
-        if let Some(o) = p.as_object_mut() {
+    if let Some(o) = p.as_object_mut() {
+        if let Some(h) = pull_hint {
             o.insert(KV_PULL_HINT_KEY.to_string(), h.clone());
+        }
+        if let Some(rank) = routed_dp_rank {
+            o.insert(ROUTED_DP_RANK_KEY.to_string(), Value::from(rank));
         }
     }
     Ok((to_bytes(&p)?, to_bytes(&d)?))
@@ -255,6 +362,10 @@ pub fn build_leg_bodies(
 
 /// Engine contract for the peer-kv pull hint (same key the PD routes inject).
 pub const KV_PULL_HINT_KEY: &str = "kv_pull_hint";
+
+/// Engine contract for the DP rank a request runs on (`GenerateReqInput.routed_dp_rank`):
+/// the worker's DP controller sends a request that names one to that rank.
+pub const ROUTED_DP_RANK_KEY: &str = "routed_dp_rank";
 
 /// Best-effort prompt length of a raw generate/completions/chat body.
 /// Estimate prompt tokens for relative scheduling and transfer costs.
@@ -320,7 +431,7 @@ mod tests {
             kv_export: Some(json!({"transfer_id":1})),
             kv_import: Some(json!({"transfer_id":1})),
         };
-        let (p, d) = build_leg_bodies(&bytes, value.clone(), None, &marks, None).unwrap();
+        let (p, d) = build_leg_bodies(&bytes, value.clone(), None, &marks, None, None).unwrap();
         let p: Value = serde_json::from_slice(&p).unwrap();
         let d: Value = serde_json::from_slice(&d).unwrap();
         assert_eq!(p["kv_session"], d["kv_session"]);
@@ -329,7 +440,7 @@ mod tests {
             kv_export: None,
             kv_import: None,
         };
-        let (p, _) = build_leg_bodies(&bytes, value, None, &local, None).unwrap();
+        let (p, _) = build_leg_bodies(&bytes, value, None, &local, None, None).unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&p).unwrap()["kv_session"],
             d["kv_session"]
@@ -358,7 +469,7 @@ mod tests {
             kv_export: Some(json!({"transfer_id":1})),
             kv_import: Some(json!({"transfer_id":1})),
         };
-        let (p, d) = build_leg_bodies(&bytes, value, None, &marks, None).unwrap();
+        let (p, d) = build_leg_bodies(&bytes, value, None, &marks, None, None).unwrap();
         let p: Value = serde_json::from_slice(&p).unwrap();
         let d: Value = serde_json::from_slice(&d).unwrap();
         assert_eq!(p["rid"], "client-rid");
@@ -496,5 +607,56 @@ mod tests {
         // A non-2xx acknowledgement is logged, not retried or called terminal.
         assert_eq!(seen.lock().unwrap().len(), 2);
         server.abort();
+    }
+
+    /// Zero-parse JSON splice in `build_leg_bodies` (`value = None`) produces
+    /// identical parsed JSON semantics to the full `Value` path for Split,
+    /// Local, empty `{}`, whitespace-padded bodies, and cleanly falls back to
+    /// stripping pre-existing reserved keys (`bootstrap_room` / `kv_export`).
+    #[test]
+    fn build_leg_bodies_zero_parse_splice_matches_value_path() {
+        let marks = Marks {
+            kv_export: Some(json!({"target": "d1", "id": 7})),
+            kv_import: Some(json!({"source": "p1", "id": 7})),
+        };
+        let hint = json!({"source_worker_id": "http://p0:30000", "expected_hit_tokens": 4096});
+        // Split with hint + dp_rank on whitespace-padded body.
+        let raw = Bytes::from_static(b"  {\"model\":\"m\",\"prompt\":[1,2,3,4],\"rid\":\"r1\"} \n");
+        let parsed: Value = serde_json::from_slice(&raw).unwrap();
+        let (p_fast, d_fast) =
+            build_leg_bodies(&raw, None, None, &marks, Some(&hint), Some(3)).unwrap();
+        let (p_slow, d_slow) =
+            build_leg_bodies(&raw, Some(parsed), None, &marks, Some(&hint), Some(3)).unwrap();
+        let p_fast_v: Value = serde_json::from_slice(&p_fast).unwrap();
+        let p_slow_v: Value = serde_json::from_slice(&p_slow).unwrap();
+        let d_fast_v: Value = serde_json::from_slice(&d_fast).unwrap();
+        let d_slow_v: Value = serde_json::from_slice(&d_slow).unwrap();
+        assert_eq!(p_fast_v, p_slow_v);
+        assert_eq!(d_fast_v, d_slow_v);
+        assert_eq!(p_fast_v["routed_dp_rank"], json!(3));
+        assert!(d_fast_v.get("routed_dp_rank").is_none());
+        assert!(d_fast_v.get(KV_PULL_HINT_KEY).is_none());
+
+        // Empty JSON object `{}` splices without a leading comma.
+        let empty = Bytes::from_static(b"{}");
+        let (pe, de) = build_leg_bodies(&empty, None, None, &marks, None, None).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&pe).unwrap(),
+            json!({"kv_export": {"target": "d1", "id": 7}})
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&de).unwrap(),
+            json!({"kv_import": {"source": "p1", "id": 7}})
+        );
+
+        // Pre-existing reserved key (`bootstrap_room`) triggers fallback stripping.
+        let dirty = Bytes::from_static(b"{\"rid\":\"r2\",\"bootstrap_room\":99}");
+        let (pd, dd) = build_leg_bodies(&dirty, None, None, &marks, None, None).unwrap();
+        let pd_v: Value = serde_json::from_slice(&pd).unwrap();
+        let dd_v: Value = serde_json::from_slice(&dd).unwrap();
+        assert!(pd_v.get("bootstrap_room").is_none());
+        assert!(dd_v.get("bootstrap_room").is_none());
+        assert_eq!(pd_v["kv_export"], json!({"target": "d1", "id": 7}));
+        assert_eq!(dd_v["kv_import"], json!({"source": "p1", "id": 7}));
     }
 }

@@ -19,9 +19,8 @@ from decoupled_engine.kernels.ops.speculative.verify_sampling import (
     chain_speculative_sampling_triton,
     tree_speculative_sampling_target_only,
 )
-from decoupled_engine.srt.hardware_backend.npu.dsv4.dsv4_common_hooks import (
-    maybe_build_dsv4_verify_bundle,
-)
+def maybe_build_dsv4_verify_bundle(*_args, **_kwargs):
+    return None
 from decoupled_engine.srt.mem_cache.allocation import alloc_for_spec_decode
 from decoupled_engine.srt.mem_cache.allocation_sizing import (
     get_alloc_reserve_per_decode,

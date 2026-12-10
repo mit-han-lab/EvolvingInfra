@@ -66,7 +66,11 @@ from decoupled_engine.srt.configs.model_config import (
 from decoupled_engine.srt.distributed import divide
 from decoupled_engine.srt.environ import envs
 from decoupled_engine.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
-from decoupled_engine.srt.eplb.expert_location import ModelConfigForExpertLocation
+from decoupled_engine.srt.eplb.expert_location import (
+    ModelConfigForExpertLocation,
+    draft_num_redundant_experts,
+    num_physical_routed_experts,
+)
 from decoupled_engine.srt.layers import deep_gemm_wrapper
 from decoupled_engine.srt.layers.activation import SiluAndMul
 from decoupled_engine.srt.layers.amx_utils import PackWeightMethod
@@ -113,7 +117,6 @@ from decoupled_engine.srt.layers.moe import (
 from decoupled_engine.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from decoupled_engine.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from decoupled_engine.srt.layers.moe.hash_topk import HashTopK
-from decoupled_engine.srt.layers.moe.kt_ep_wrapper import KTEPWrapperMethod
 from decoupled_engine.srt.layers.moe.token_dispatcher.base import (
     BaseDispatcher,
     CombineInput,
@@ -767,7 +770,11 @@ class DeepseekV2MoE(nn.Module):
 
         uses_expert_location = not (is_nextn and is_deepseek_v4)
         num_redundant_experts = (
-            get_exec().moe.ep_num_redundant_experts if uses_expert_location else 0
+            num_physical_routed_experts(config.n_routed_experts)
+            - config.n_routed_experts
+            if uses_expert_location
+            # A V4 draft MoE's replicas under its own placement, else 0.
+            else draft_num_redundant_experts(config.n_routed_experts)
         )
         self.experts = get_moe_impl_class(quant_config)(
             num_experts=num_experts_for_moe + num_redundant_experts,
@@ -1002,9 +1009,7 @@ class DeepseekV2MoE(nn.Module):
         ):
             # TODO: we will support tp < ep in the future
             self.ep_size = get_parallel().moe_ep_size
-            self.num_experts = (
-                config.n_routed_experts + get_exec().moe.ep_num_redundant_experts
-            )
+            self.num_experts = num_physical_routed_experts(config.n_routed_experts)
             self.renormalize = config.norm_topk_prob
             self.topk_group = config.topk_group
             self.num_expert_group = config.n_group
@@ -1272,7 +1277,6 @@ class DeepseekV2MoE(nn.Module):
             not _is_cuda
             and not _is_musa
             and not (_use_aiter and self.routed_scaling_factor_fused_in_topk)
-            or isinstance(self.experts.quant_method, KTEPWrapperMethod)
         ):
             final_hidden_states *= self.routed_scaling_factor
 
@@ -1578,7 +1582,6 @@ class DeepseekV2MoE(nn.Module):
             and not _is_musa
             and not _is_xpu
             and not (_use_aiter and self.routed_scaling_factor_fused_in_topk)
-            or isinstance(self.experts.quant_method, KTEPWrapperMethod)
         ):
             final_hidden_states *= self.routed_scaling_factor
 

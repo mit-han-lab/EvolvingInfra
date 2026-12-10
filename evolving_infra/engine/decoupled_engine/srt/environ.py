@@ -499,6 +499,15 @@ class Envs:
     # request while its last pull's LOOKUP has not reached the hit drain
     # (bounded by LOOKUP_HOLD_MAX_PASSES scheduler passes). Off: as before.
     SGLANG_JIT_PULL_LOOKUP_AWARE_HOLD = EnvBool(False)
+    # A peer pull's host pages (KV and side-pool staging) are allocated when
+    # the scheduler issues the prefetch, all or nothing, instead of at the
+    # next pass's hit drain: the prefetch thread hands the operation to the
+    # IO thread right after its TP-synced LOOKUP, so the pull lands a pass
+    # earlier. Every such operation ends with an IO-thread ACK, whose drain
+    # frees the pages it did not land. Cache mode, unshared host layout, no
+    # exact-endpoint pull, PP size 1; otherwise the hit drain allocates, as
+    # with the flag off.
+    SGLANG_PEER_PULL_ALLOC_AT_ISSUE = EnvBool(False)
     SGLANG_JIT_PULL_LOOKUP_PHASE_MAX_S = EnvFloat(10.0)
     SGLANG_JIT_PULL_LOOKUP_HOLD_MAX_PASSES = EnvInt(400)
     # Optional lookahead lead for peer pulls; count preserves the old policy.
@@ -814,6 +823,10 @@ class Envs:
     # DSpark draft graph: its in-graph attention-metadata prep runs on a side stream
     # and joins at the first draft KV store, overlapping the embedding.
     SGLANG_OPT_DSV41_DSPARK_DRAFT_PREP_FORK = EnvBool(False)
+    # DSpark draft stages (CUDA): fuse each hyper-connection seam between their
+    # sub-layers into one mega mHC launch, as the target's layers do: a sub-layer's
+    # post, the next one's pre and its norm, within a stage and across stages.
+    SGLANG_OPT_DSV41_DSPARK_MHC_FUSIONS = EnvBool(False)
     # DSpark static verify: the verify graph scatters new seq lens and the bonus into
     # the FutureMap's slots; the host skips those scatters for folded accepts.
     SGLANG_OPT_DSV41_DSPARK_POST_FOLD = EnvBool(False)
@@ -824,11 +837,25 @@ class Envs:
     # draft launch instead of between the draft and the target verify.
     SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_AHEAD = EnvBool(False)
     # Sampled DSpark verify accepts draw with block-wise rejection (blockwise_rejection.py:
-    # exact in law, counter-based draws agree across TP ranks) instead of the classic kernel.
+    # exact in law, counter-based draws agree across TP ranks) instead of the classic kernel,
+    # top-k steps too when every request has a k of at most dspark_verify.BLOCKWISE_TOP_K_MAX.
     SGLANG_OPT_DSV41_BLOCKWISE_REJECTION = EnvBool(False)
     # The deferred commit's staging (hidden, write locations, positions, commit lengths)
     # in one Triton launch instead of four copies and a fill.
     SGLANG_OPT_DSV41_DSPARK_ONE_LAUNCH_COMMIT_STAGE = EnvBool(False)
+
+    # ===================================================================
+    # DeepSeek-V4.1 switches that match DeepSeek's reference engine (DeepInfer);
+    # all off by default
+    # ===================================================================
+    # Comma-separated token ids (e.g. "1", the EOS) set to -inf on the target's
+    # next-token logits before sampling and speculative verify, as DeepInfer's
+    # DEEPINFER_DECODE_TOKEN_BLACKLIST; empty = off. sampling/token_blacklist.py.
+    SGLANG_V41_DECODE_TOKEN_BLACKLIST = EnvStr("")
+    # EPLB: the first rebalance after interval // 4 forward passes (no fewer than
+    # the statistics window), as DeepInfer does; later ones keep the full interval.
+    # Off: the first rebalance waits a full interval.
+    SGLANG_V41_EPLB_EARLY_FIRST_REBALANCE = EnvBool(False)
 
     # ===================================================================
     # Memory pools and KV-cache sizing
@@ -881,6 +908,23 @@ class Envs:
     # Scheduler token budgeting and admission
     # ===================================================================
     SGLANG_ENABLE_WAITING_PREFIX_REFRESH = EnvBool(True)
+    # FCFS chunk sharing (EI): while a long prompt's chunked prefill runs on past a
+    # pass, the waiting prompts that fit whole beside it join that pass, in arrival
+    # order, skipping (not reordering) the ones that do not fit; the chunk keeps at
+    # least this share of the pass's budget. 0: off (plain FCFS).
+    SGLANG_PREFILL_CHUNK_SHARE = EnvFloat(0.0)
+    # Its pass allowance: a chunked prompt lets other prompts' tokens join its
+    # passes up to this many times its own uncached tokens, then takes whole
+    # passes again, so it ends at most that fraction later than under plain FCFS.
+    # 0: no cap.
+    SGLANG_PREFILL_CHUNK_SHARE_ALLOWANCE = EnvFloat(0.0)
+    # Opt-in: during FCFS chunk-sharing scans (SGLANG_PREFILL_CHUNK_SHARE > 0),
+    # skip redundant radix-tree init_next_round_input() lookups for waiting
+    # requests that already failed the chunk-share fit test at the current
+    # UnifiedRadixCache.insert_epoch and still exceed adder.rem_chunk_tokens
+    # (evictions can only reduce cached prefix length, never increase it).
+    # Default off.
+    SGLANG_OPT_PREFILL_CHUNK_SHARE_FAST_SKIP = EnvBool(False)
     SGLANG_INIT_NEW_TOKEN_RATIO = EnvFloat(0.7)
     SGLANG_MIN_NEW_TOKEN_RATIO_FACTOR = EnvFloat(0.14)
     SGLANG_NEW_TOKEN_RATIO_DECAY_STEPS = EnvInt(600)
@@ -944,6 +988,16 @@ class Envs:
     SGLANG_EMPTY_CACHE_INTERVAL = EnvFloat(-1)
     SGLANG_SCHEDULER_MAX_RECV_PER_POLL = EnvInt(-1)
     SGLANG_SCHEDULER_SKIP_ALL_GATHER = EnvBool(False)
+    # DP attention with the overlap scheduler: a decode pass's MLP-sync rows are
+    # gathered one pass ahead (an asynchronous collective started when the
+    # previous pass is formed), so no rank's launch waits for another rank's
+    # host work (scheduler_components/dp_sync_ahead.py).
+    SGLANG_DP_SYNC_AHEAD = EnvBool(False)
+    # Transport for SGLANG_DP_SYNC_AHEAD: "gloo" (default, PyTorch Gloo
+    # all_gather_into_tensor ring) or "star" (O(1) 2-hop TCP_NODELAY star via a
+    # standalone hub process on rank 0's host; avoids Gloo's O(N) ring hops at
+    # EP28-36+).
+    SGLANG_DP_SYNC_AHEAD_TRANSPORT = EnvStr("gloo")
     SGLANG_SCHEDULER_DECREASE_PREFILL_IDLE = EnvBool(False)
     SGLANG_KILLPG_ON_SCHEDULER_EXCEPTION = EnvBool(False)
     SGLANG_REQ_WAITING_TIMEOUT = EnvFloat(-1)  # in seconds
@@ -1223,6 +1277,10 @@ class Envs:
     # the P result path. With SGLANG_KV_EVENTS_LAZY_LOAD_BACK_CHECK on, the
     # commit-time events are still published, and the merged build is also
     # compared with the per-page build (fast_build counters in the 6f line).
+    # The eager stores (a finished request's insert, a write-through's host
+    # copy) are built the same way at record time: on a decode worker a
+    # finished 150K-token request otherwise builds ~600 per-page events twice
+    # on the scheduler thread.
     SGLANG_KV_EVENTS_LAZY_FAST_BUILD = EnvBool(False)
     # Batched KV-event publication, one flush per scheduler pass. Each
     # publish_kv_events() call of the result path (report_prefill_stats,
@@ -1376,6 +1434,11 @@ class Envs:
     SGLANG_SYMMETRIC_PUBLISH_ASYNC_READBACK = EnvBool(False)
     # Smoke only: also run the old read (it waits for the forward) and compare.
     SGLANG_SYMMETRIC_PUBLISH_ASYNC_READBACK_CHECK = EnvBool(False)
+    # Opt-in: cache each sub-allocator's full _page_gen snapshot per pre-WAR
+    # mark inside ExportPageReader (batched into the first read()'s DMA),
+    # serving subsequent _generations() / _lease_generations() calls from host
+    # memory without extra cudaEventSynchronize() round trips. Default off.
+    SGLANG_OPT_PUBLISH_READBACK_CACHE_GEN = EnvBool(False)
     # Opt-in ordinary symmetric imports: reuse existing L2 only when a complete
     # packed restore can start now. Busy or unavailable restores retain READ.
     SGLANG_SYMMETRIC_IMPORT_L2_RESTORE = EnvBool(False)
@@ -1592,6 +1655,89 @@ class Envs:
     # Opt-in, DSv4 host pools: the same SM copy for every HiCache write-through
     # (default off: those copies keep the staged copy-engine path).
     SGLANG_HICACHE_WRITE_BACK_SM_COPY = EnvBool(False)
+    # Opt-in: lower HiCacheStagedWriteBackKernel's cudaMemcpyBatchAsync page-size
+    # threshold from 128 KiB to 0 so smaller DSv4 pools (c1 72 KiB, c2 108 KiB,
+    # indexers 17-25.5 KiB) also use a single batched copy-engine transfer (0 SMs)
+    # instead of per-page cudaMemcpyAsync or SM copy kernels.
+    SGLANG_OPT_HICACHE_STAGED_BATCH_ALL_SIZES = EnvBool(False)
+    # Opt-in: override the HiCache staged write-back page chunk size
+    # (_WRITE_BACK_STAGING_PAGE_CHUNK, default 64 pages). Raising this (e.g.
+    # 256) cuts staged gather + cudaMemcpyBatchAsync launch iterations 4x for
+    # large finished prompts at modest extra device staging VRAM. 0: default 64.
+    SGLANG_OPT_HICACHE_STAGED_PAGE_CHUNK = EnvInt(0)
+    # Opt-in: offload unpaced HiCacheController.start_writing() merge, index
+    # preparation, and device-to-host DMA submission onto a dedicated single
+    # background worker thread, removing synchronous write.flush_submit host
+    # stalls from the scheduler thread while preserving exact FIFO ack_write_queue
+    # ordering and stream fences. Default off.
+    SGLANG_OPT_HICACHE_ASYNC_WRITE_SUBMIT = EnvBool(False)
+    # Opt-in: stage pageable CPU host_indices through a reusable pinned host
+    # buffer ring on host_to_device_stream during HiCache kernel-backend loads
+    # instead of calling pageable host_indices.to(device, non_blocking=True) on
+    # the default compute stream (which drains in-flight decode forwards for
+    # 18-28 ms on the decode scheduler thread). Default off.
+    SGLANG_OPT_HICACHE_ASYNC_LOAD_INDICES = EnvBool(False)
+    # Opt-in: override HICACHE_LOAD_BLOCK_QUOTA (default 16 SMs) for page-first
+    # H2D restoration kernels to limit SM wave contention with lockstep decode.
+    # 0 keeps the default 16.
+    SGLANG_OPT_HICACHE_LOAD_BLOCK_QUOTA = EnvInt(0)
+    # Write-through pacing, for a loop with the deferred write submit
+    # (scheduler_components/deferred_write_submit.py). Free host-tier tokens
+    # (the anchor pool) kept ahead of the write-throughs: each flush, right
+    # after a launch, evicts host-tier LRU nodes toward this target, at most
+    # SGLANG_HICACHE_HOST_HEADROOM_TOKENS_PER_PASS a flush, so a finished
+    # request's backup seldom evicts the host tier inside its own insert.
+    # 0: off.
+    SGLANG_HICACHE_HOST_HEADROOM_TOKENS = EnvInt(0)
+    SGLANG_HICACHE_HOST_HEADROOM_TOKENS_PER_PASS = EnvInt(65536)
+    # Bytes of write-through copies submitted per flush: each merged write is
+    # cut into page-aligned slices, submitted in order over the following
+    # flushes, and acked once, after its last slice. A backlog above
+    # SGLANG_HICACHE_WRITE_PACE_BACKLOG_BYTES (0: 16 times the per-flush
+    # bytes) is submitted at once. 0: off (each flush submits its writes
+    # whole).
+    SGLANG_HICACHE_WRITE_PACE_BYTES = EnvInt(0)
+    SGLANG_HICACHE_WRITE_PACE_BACKLOG_BYTES = EnvInt(0)
+    # A finished decode request's KV release (tree checkpoint, its KV
+    # events and write-through backup, the frees) waits for the loop's next
+    # flush, right after the next launch, instead of running in result
+    # processing. Each flush releases the oldest waiting requests, at most
+    # this many prompt tokens of them (at least one request); a backlog above
+    # 16 times this is released at once
+    # (scheduler_components/finish_release_queue.py). Needs the deferred
+    # write submit (6h). 0: off.
+    SGLANG_FINISH_RELEASE_TOKENS_PER_PASS = EnvInt(0)
+    # Opt-in (> 0, default 0 = off): cap finished requests released per post-launch
+    # flush in FinishReleaseQueue so a backlog or simultaneous overdue burst never
+    # dumps 10+ requests synchronously (10-34 ms stall across 24 lockstep DP ranks).
+    # Above the backlog bound, caps at max(2, max_per_pass) instead of infinity; on
+    # overdue_only flushes (rank behind GPU), caps at 1 request; honors remaining
+    # PostLaunchBudget deadline between consecutive releases. Keeps Shared L2 100% ON.
+    SGLANG_OPT_FINISH_RELEASE_MAX_PER_PASS = EnvInt(0)
+    # Opt-in: defer symmetric P-leg RELEASED export KV releases
+    # (_symmetric_free_exported) through FinishReleaseQueue (when
+    # SGLANG_FINISH_RELEASE_TOKENS_PER_PASS > 0 and DeferredWriteSubmit is
+    # active), moving tree checkpoint/insert + HiCache backup out of
+    # symmetric_pre_schedule before the DP gather into the post-launch flush
+    # shadow. Default off.
+    SGLANG_OPT_DEFER_EXPORT_RELEASE = EnvBool(False)
+    # > 0: the deferred write submit's flush after a launch runs its optional
+    # host work (the finish releases, the host-tier top-up, the pacing pump
+    # below its backlog bound) only while the forward the loop processes next
+    # is still running, i.e. while this rank is ahead of its GPU. A finished
+    # request then waits at most this many flushes for such a pass
+    # (scheduler_components/deferred_write_submit.py). Attention TP 1 only:
+    # the decision is rank-local. 0: off.
+    SGLANG_FLUSH_SLACK_MAX_HOLD = EnvInt(0)
+    # > 0, with SGLANG_FLUSH_SLACK_MAX_HOLD: the deferrable host work after a
+    # launch (the import walk after the launch, the pacing pump, the host-tier
+    # top-up, the finish releases) also shares a time budget of this many ms
+    # per pass. While the forward in flight runs, an item starts if the time
+    # since the launch plus its running cost estimate fits in the budget, or,
+    # larger than that, while at most half of the budget is used. An import
+    # then waits at most SGLANG_FLUSH_SLACK_MAX_HOLD passes
+    # (scheduler_components/post_launch_budget.py). 0: off.
+    SGLANG_POST_LAUNCH_BUDGET_MS = EnvFloat(0.0)
     # Opt-in, --hicache-io-backend direct with --hicache-mem-layout
     # page_first_direct (MLA KV and DSA indexer host pools): HiCache
     # write-throughs use the kernel io backend's staged copy (SM relayout
@@ -1734,6 +1880,19 @@ class Envs:
     # a P-leg's prompt + max_new + one page to fit in the remaining (1 - f) of
     # the pool; 0.5 suits GLM-5.2 on GB300.
     SGLANG_SYMMETRIC_PD_IMPORT_BUDGET_FRACTION = EnvFloat(0.0)
+    # Import headroom (symmetric/import_queue.py, ImportQueue.top_up_headroom):
+    # a reader keeps this many FULL-pool tokens (and, with the SWA-tail import,
+    # SWA-pool tokens) free ahead of its imports. A pass in which the rank
+    # neither admitted nor merged an import evicts radix-cache leaves toward the
+    # target for at most SGLANG_SYMMETRIC_IMPORT_HEADROOM_BUDGET_MS, so an
+    # import's own pass seldom evicts. 0 = off.
+    SGLANG_SYMMETRIC_IMPORT_HEADROOM_TOKENS = EnvInt(0)
+    SGLANG_SYMMETRIC_IMPORT_HEADROOM_SWA_TOKENS = EnvInt(0)
+    SGLANG_SYMMETRIC_IMPORT_HEADROOM_BUDGET_MS = EnvFloat(0.5)
+    # At most this many import admissions (ImportQueue._prealloc calls) per
+    # scheduler pass on a reader; the rest wait at the head of the queue for
+    # the next pass. Without late D only. 0 = no cap.
+    SGLANG_SYMMETRIC_IMPORT_ADMITS_PER_PASS = EnvInt(0)
     # F-C, reader-first exports: a P-leg enters the prefill queue only once its
     # reader admitted the import (wire BEGIN, agreed by every TP rank). A
     # finished export then always waits on a reader that already holds its own
@@ -2419,12 +2578,37 @@ class Envs:
     SGLANG_EXPERT_LOCATION_UPDATER_LOG_METRICS = EnvBool(False)
     SGLANG_LOG_EXPERT_LOCATION_METADATA = EnvBool(False)
     SGLANG_EXPERT_DISTRIBUTION_RECORDER_DIR = EnvStr("/tmp")
+    # --expert-balancedness-report-mode: recorded forward passes per report. The
+    # per-pass GPU loads are reduced to rank 0 once per report (one collective
+    # instead of one per pass), which logs or exports each pass's balancedness.
+    # 1: a report every pass.
+    SGLANG_EXPERT_BALANCEDNESS_REPORT_INTERVAL = EnvInt(128)
     SGLANG_EPLB_HEATMAP_COLLECTION_INTERVAL = EnvInt(0)
     # Chunk size for the rebalance expert-weight P2P exchange; set
     # >= num_physical_experts to submit a single batch_isend_irecv.
     SGLANG_EPLB_P2P_BATCH_CHUNK_SIZE = EnvIntWithAlias(
         32, deprecated_name="SGLANG_EPLB_ROCM_P2P_BATCH_CHUNK_SIZE"
     )
+    # --ep-dispatch-algorithm active: extra active replicas for the most loaded
+    # experts at each rebalance, on top of one per logical expert. -1: one per
+    # EP rank, so each rank runs (logical + EP size) / EP size experts.
+    SGLANG_EPLB_ACTIVE_EXTRA_REPLICAS = EnvInt(-1)
+    # Opt-in: on multi-node node-scoped EP groups with --ep-redundant-experts-mode
+    # runtime (e.g., EP20/EP24 decode), rewrite each node's intra-node redundant
+    # rows over NVLink (zero cross-node weight moves, base rows untouched) so
+    # active-replica dispatch can place up to R cross-quarter experts per GPU
+    # and eliminate 4-quarter rank load imbalance (~1.42 -> ~1.05 max/mean).
+    SGLANG_OPT_DECODE_NODE_REDUNDANT_ROW_REWRITE = EnvBool(False)
+    # Opt-in: reader-side symmetric import dst_pages translation runs on a
+    # dedicated non-blocking CUDA side stream (never legacy Stream 0), skips
+    # unused page_generations H2D/D2H round-trips, strides SWA translation by
+    # swa_page_tokens, and fuses FULL+SWA page-id readback into a single D2H.
+    SGLANG_OPT_DECODE_ASYNC_DST_PAGES = EnvBool(False)
+    # Opt-in: reduce per-step decode batch preparation CPU overhead inside
+    # update_running_batch (NumPy zero-copy writes into pinned length buffers,
+    # reusable pinned keep_indices buffer ring in filter_batch, and page-aligned
+    # SWA eviction gating).
+    SGLANG_OPT_DECODE_FAST_BATCH_PREP = EnvBool(False)
 
     # ===================================================================
     # DeepGEMM
@@ -2557,6 +2741,10 @@ class Envs:
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS = EnvInt(2)
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_FUSE_SHARED_EXPERTS = EnvBool(True)
     SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
+    # --ep-dispatch-algorithm active: the Mega MoE kernel addresses each rank's
+    # active slots (copies of its active rows) instead of its resident rows. Off:
+    # only when the rows exceed the kernel's 2048 experts per group or 512 per rank.
+    SGLANG_OPT_DEEPGEMM_MEGA_MOE_ACTIVE_SLOTS = EnvBool(False)
 
     # ===================================================================
     # Top-k kernels
@@ -2755,6 +2943,22 @@ class Envs:
     SGLANG_PATCH_TOKENIZER = EnvBool(True)
     # Group replies by tokenizer worker; disable for per-request delivery.
     SGLANG_BATCH_TOKENIZER_OUTPUTS = EnvBool(True)
+    # Remote frontends: tokenizer workers of an engine over several hosts that
+    # run on other hosts (entrypoints/remote_frontend.py). With it, node 0's
+    # MultiTokenizerRouter also takes workers over TCP
+    # (PortArgs.tokenizer_worker_tcp_name), so the frontend's CPU and memory
+    # need not share the GPU host whose ranks every EP step waits for.
+    SGLANG_REMOTE_FRONTENDS = EnvBool(False)
+    # In a remote frontend: node 0's HTTP URL (its /server_info and /v1/loads),
+    # and the IP its tokenizer workers bind their output sockets on.
+    SGLANG_REMOTE_FRONTEND_OF = EnvStr("")
+    SGLANG_REMOTE_FRONTEND_IP = EnvStr("")
+    # Direct DP-rank -> detokenizer routing: under DP attention with
+    # detokenizer_worker_num > 1 (and <= num_dp_ranks), bind each detokenizer
+    # worker directly to its own TCP endpoint on node 0 and connect each DP
+    # rank scheduler to detokenizer[dp_rank % N], bypassing the single-process
+    # MultiDetokenizerRouter (which saturates 1 CPU core at EP >= 24-32).
+    SGLANG_DIRECT_DP_DETOKENIZER = EnvBool(False)
     # Encode long rendered chat prompts as chunks on the tokenizers thread pool.
     SGLANG_PARALLEL_PROMPT_ENCODE = EnvBool(True)
     # Shorter prompts use the single-call encode; below this the gain is eaten
@@ -2885,19 +3089,49 @@ class Envs:
     SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE = EnvBool(False)
     SGLANG_OPT_ENGRAM_EXTEND_HASH = EnvBool(False)
     SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(False)
-    # "shared" is one buffer for the whole TP group, mapped by every rank, with no
-    # lookup all-reduce (the ranks must share a PID namespace); "per_rank" is one
-    # anonymous mapping per rank holding only its rows, gathered with the
-    # all-reduce, and the only layout that gets huge pages without shmem THP.
+    # Full CUDA graphs drop the memset nodes that zero DeepGEMM mega mHC's split
+    # barriers before every mHC kernel (the kernel sets its barriers per launch;
+    # full_cuda_graph_backend.drop_mega_mhc_barrier_memsets).
+    SGLANG_OPT_DROP_MEGA_MHC_BARRIER_MEMSETS = EnvBool(False)
+    # "shared" is one buffer per node, mapped by every rank on it, with no lookup
+    # all-reduce (the ranks on a node must share a PID namespace); "per_rank" is
+    # one anonymous mapping per rank holding only its TP shard's rows, gathered
+    # with the all-reduce, and gets huge pages without shmem THP; "numa" (CUDA)
+    # shards the table over the node's GPUs like the peer shards, each shard a
+    # CUDA allocation on its GPU's host NUMA node mapped by every GPU of the node:
+    # no all-reduce, and pages the driver sizes whatever the shmem THP setting.
     SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT = EnvStr("shared")
     # Scheduler-side staging of shared host-table rows on GPUs without ATS
     # (engram_staging.py); pays off for large prefill batches.
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
-    # Keep each rank's engram row shard in exportable device memory (CUDA VMM,
-    # FABRIC handles across an NVLink domain) mapped by every rank of the TP group:
-    # a rank reads its own tokens' rows from the owning shard, with no id gather
-    # and no reduce-scatter. Takes precedence over the host table.
+    # Keep each rank's engram row shard in exportable device memory (CUDA VMM)
+    # mapped by every GPU of its node: a rank reads its own tokens' rows from the
+    # owning shard, with no id gather and no reduce-scatter. Takes precedence over
+    # the host table. Like the "shared" host layout, the shards span the node, not
+    # the TP group, so every node stores the same table in either role.
     SGLANG_OPT_DSV41_ENGRAM_PEER_SHARDS = EnvBool(False)
+    # With the tables a rank reads in place (peer shards, the shared or numa host
+    # layouts), a prefill step looks up every engram layer's rows on a side stream
+    # right after the hash, so the reads overlap the layers before each engram
+    # layer (EngramPrefetch); decode and verify steps look up at the layer.
+    SGLANG_OPT_DSV41_ENGRAM_PREFETCH = EnvBool(True)
+    # Opt-in: bucket each DP-attention decode/verify rank to its own local
+    # raw_bs CUDA graph instead of padding every rank to max_dp(bs) when
+    # MegaMoE handles variable per-rank token counts and no dp_gather runs
+    # (attn_tp=1, pp=1, enable_dp_lm_head, first_k_dense_replace=0, in-place
+    # Engram tables).
+    SGLANG_OPT_DP_LOCAL_DECODE_GRAPH_BUCKETING = EnvBool(False)
+    # Opt-in: also enable EngramPrefetch side-stream overlap on decode and
+    # target-verify steps (captured natively into full decode CUDA graphs as
+    # fork/join stream events, hiding host-NUMA engram_gather_peer behind
+    # preceding decoder layers).
+    SGLANG_OPT_DSV41_DECODE_ENGRAM_PREFETCH = EnvBool(False)
+    # Opt-in: cap the CTA count of engram_gather_peer (persistent grid over
+    # tokens, 0 = off / 1 CTA per token). With EngramPrefetch on high-batch
+    # decode (e.g. 1344-2016 verify tokens), launching T CTAs fills all SMs and
+    # stalls Layer 0 on the main stream (~1 ms/step); capping to e.g. 16 CTAs
+    # leaves >85% of SMs free so Layer 0-14 overlap the host-NUMA gather cleanly.
+    SGLANG_OPT_DSV41_ENGRAM_PERSISTENT_SMS = EnvInt(0)
 
     # Kernels and indexer
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)
@@ -2980,6 +3214,215 @@ class Envs:
     SGLANG_OPT_USE_AITER_BATCHED_GEMM = EnvBool(False)
     SGLANG_OPT_BF16_FP32_GEMM_ALGO = EnvStr("cublas")
     SGLANG_OPT_FUSE_WQA_WKV = EnvBool(True)
+    # DeepSeek V4.1 on CUDA: in a MegaAttention layer with a local indexer and no attention TP,
+    # one wq_b GEMM also makes the indexer's queries (its wq_b rows appended at load), as
+    # DeepInfer's q_b_proj does.
+    SGLANG_OPT_DSV41_MERGE_INDEX_Q = EnvBool(False)
+    # DeepSeek V4.1 on CUDA: in a kv_source layer (which owns a compressor and an indexer),
+    # one GEMM over the hidden state makes the compressor's projection and the indexer's
+    # head weights (weights_proj rows appended after load), as DeepInfer's current_hidden_proj.
+    SGLANG_OPT_DSV41_MERGE_INDEX_WEIGHTS = EnvBool(False)
+    # DeepSeek V4.1 on Blackwell with a FlashInfer MXFP8 wq_b in a MegaAttention layer: at
+    # the measured shapes where DeepGEMM's MXFP8 GEMM is faster (deepseek_v4.wq_b_deepgemm_rows),
+    # the q-norm writes DeepGEMM-packed scales and wq_b runs on DeepGEMM, as DeepInfer's does.
+    SGLANG_OPT_DSV41_WQ_B_DEEPGEMM = EnvBool(False)
+    # DSpark draft on Blackwell CUDA: project draft hidden states through an MXFP8
+    # DeepGEMM copy of the shared target lm_head (strictly draft-only; target verify
+    # keeps the exact BF16 head, so outputs remain lossless under greedy & sampling).
+    SGLANG_OPT_DSV41_DSPARK_MXFP8_LM_HEAD = EnvBool(False)
+    # DSpark draft-only frequency-ranked vocab subset JSON path (empty = OFF).
+    # Restricts draft lm_head, markov_w2, and MarkovSampleStep to Vs tokens (keeping
+    # markov_w1 full and target lm_head untouched) and passes orig_to_sub into
+    # rejection sampling so q(v)=0 outside the subset (mathematically lossless).
+    SGLANG_OPT_DSV41_DRAFT_VOCAB_SUBSET_PATH = EnvStr("")
+    # DSpark zero-lag GPU rp_topt packed ragged verify schedule on DP+MegaMoE (empty = OFF).
+    # Comma-separated "bs:target_tokens" breakpoints (e.g. "16:112,24:144,36:216,48:256,64:352,96:480,128:512").
+    # Requires SGLANG_RAGGED_VERIFY_MODE=compact; computes identical graph_num_tokens from
+    # DP-gathered global_num_reqs (zero extra DP collective, zero 2-step host confidence lag)
+    # and schedules per-request verify lengths on GPU from current-step fresh confidence.
+    SGLANG_OPT_DSV41_RP_TOPT_SPEC = EnvStr("")
+    # Opt-in: keep exact bs*width buckets on uniform-full rp_topt tiers (preserving
+    # uniform fast paths in layout staging, fused compressor, and indexer), snap
+    # compacted rp_topt tiers to 16-token granularity, and cap run_ragged graph_bs
+    # to max_fit_bs instead of capturing per-integer bs graphs. Default off.
+    SGLANG_OPT_DSV41_RP_TOPT_FINE_BUCKETS = EnvBool(False)
+    # Opt-in: reuse a 8-slot pre-allocated pinned host + device buffer ring in
+    # DraftBlockProposer for num_token_non_padded and DP global_num_tokens H2D
+    # copies, eliminating 4 per-step CachingHostAllocator allocations. Default off.
+    SGLANG_OPT_DSV41_DSPARK_DRAFT_PINNED_RING = EnvBool(False)
+    # DSpark online confidence-adaptive variable-length verification (adapted from
+    # DeepInfer csrc/engine/mtp_varlen.hpp@a679bb8). Default off; requires
+    # SGLANG_RAGGED_VERIFY_MODE=compact. Uses startup-profiled verify CUDA graph
+    # latency curve + zero-sync online slope/sampler estimators + N-2 lagged
+    # ConfidenceRelay to pick best total_q = argmax(expected_accepted / step_ms)
+    # on CPU, then assigns per-request verify lengths on GPU from fresh confidence.
+    SGLANG_OPT_DSV41_MTP_VARLEN_ONLINE = EnvBool(False)
+    # Token interval for fine-grained verify CUDA graph buckets when
+    # SGLANG_OPT_DSV41_MTP_VARLEN_ONLINE=1 (0 = default 16 up to 768, 32 above).
+    SGLANG_OPT_DSV41_MTP_VARLEN_BUCKET_INTERVAL = EnvInt(0)
+    # Optional minimum verify-token ratio floor [0.0, 1.0] for online MTP_VARLEN
+    # (default 0.0 = unconstrained DeepInfer argmax).
+    SGLANG_OPT_DSV41_MTP_VARLEN_MIN_VERIFY_RATIO = EnvFloat(0.0)
+    # Opt-in: allow TARGET_VERIFY_METADATA_GLUE CUDA graph capture/replay across
+    # all dynamic ragged verify token tiers (removing the bs<=4 tier cap) and use
+    # fused single-launch ragged layout staging + verify-window construction.
+    # Eliminates ~5 ms/step eager Python metadata prep on mid/large ragged tiers.
+    SGLANG_OPT_DSV41_MTP_VARLEN_GLUE_ALL_TIERS = EnvBool(False)
+    # Opt-in: size per-bucket ragged verify capture slots tightly (~ceil(num_tokens / 3.0))
+    # for online MTP_VARLEN instead of padding every bucket >= max_bs to max_bs dummy
+    # requests (which inflates attention/indexer/mamba metadata work 2-3x inside the
+    # verify CUDA graph and distorts startup perf-curve profiling). Default off.
+    SGLANG_OPT_DSV41_MTP_VARLEN_TIGHT_SLOTS = EnvBool(False)
+    # Minimum average verify length denominator used by tight_ragged_capture_slots
+    # when SGLANG_OPT_DSV41_MTP_VARLEN_TIGHT_SLOTS=1 (default 3.0; e.g. 3.5 trims
+    # dummy pad slots and 2D-padded indexer rows while keeping slots >= bs).
+    SGLANG_OPT_DSV41_MTP_VARLEN_TIGHT_SLOTS_MIN_AVG_LEN = EnvFloat(3.0)
+    # Opt-in: model long-context KV-bandwidth residual (forward_ms - baseline_ms)
+    # in OnlineMtpVarlenPlanner as a per-num_seqs constant offset rather than a
+    # linear per-token slope (prevents over-clipping verify budget at 128K context
+    # where 2D <6u> indexer and MLA read each request's KV cache once per request).
+    # Default off.
+    SGLANG_OPT_DSV41_MTP_VARLEN_CONST_RESIDUAL = EnvBool(False)
+    # Opt-in: exchange each rank's last online MTP_VARLEN graph_num_tokens asynchronously
+    # via the existing DP sync row (zero extra collective) so non-busiest DP ranks fill
+    # up to min(bs * (gamma + 1), dp_max_graph_tokens) instead of clipping draft tokens
+    # while sitting idle at lockstep MegaMoE barriers. Also guards ForwardRuntimeEstimator
+    # against MegaMoE barrier wait pollution on non-busiest ranks. Default off.
+    SGLANG_OPT_DSV41_MTP_VARLEN_DP_GLOBAL_FILL = EnvBool(False)
+    # Opt-in: use low-quantile (p15 over 32-step window) estimators for non-negative
+    # sampler_ms (draft+accept) and context_offset in OnlineMtpVarlenPlanner so EP24
+    # MegaMoE L0 barrier-spin noise does not inflate sampler_ms and oversize buckets.
+    # Default off.
+    SGLANG_OPT_DSV41_MTP_VARLEN_MIN_ESTIMATOR = EnvBool(False)
+    # Opt-in: keep compact ragged-verify target logits [M, V] and hidden states [M, H]
+    # compact end-to-end through top-k thresholds, block-wise rejection, and draft SWA
+    # KV commit inside DsparkSamplingAcceptGraph instead of scattering into [bs*stride, ...]
+    # scratch buffers. Bit-exact acceptance distribution; saves scatter + 33% accept/commit HBM.
+    SGLANG_OPT_DSV41_COMPACT_RAGGED_ACCEPT = EnvBool(False)
+    # Opt-in: accelerate EPLB multi-node redundant-row + active-replica CPU planning
+    # (fast Hall-check + optional rank-0 background pre-planning) to cut the periodic
+    # rebalance stop-the-world pause. Default off.
+    SGLANG_OPT_EPLB_FAST_PLAN = EnvBool(False)
+    # Opt-in: fuse ragged verify top-k length scheduling + qo_indptr into a single
+    # Triton launch with persistent scratch buffers, reuse scratch buffers in
+    # build_ragged_verify_window_triton, skip redundant kv_loc_plan._cols recomputation
+    # on non-translated FULL pools, and batch sampling-accept ragged buffer staging.
+    # 100% bit-exact, cuts CPU D->V launch gap. Default off.
+    SGLANG_OPT_DSV41_FAST_RAGGED_VERIFY_PREP = EnvBool(False)
+    # Opt-in: NumPy C-vectorized build_page_read_plan (releases Python GIL, pre-skips
+    # zero-stride entries) and zero-copy MooncakeReadEngine.batch_read descriptor checks
+    # to prevent background pull-importer GIL contention across lockstep EP decode ranks.
+    # Default off.
+    SGLANG_OPT_FAST_PULL_READ_PLAN = EnvBool(False)
+    # Opt-in: single-pass flag tracking, cached per-request cached_tokens_details, and
+    # finish-only spec_accept_sequence_digest in SchedulerOutputStreamer to cut per-step
+    # main-thread decode streaming CPU overhead. Default off.
+    SGLANG_OPT_FAST_OUTPUT_STREAMER = EnvBool(False)
+    # Opt-in: apply GB300-profiled bit-exact FP8xFP4 MegaMoE tile overrides for decode
+    # token counts (<=400 -> bm=128/sbm=32, 401..768 -> bm=192/sbm=32; leaves prefill
+    # >768 and explicit DG_MEGA_MOE_TILES untouched). Default off.
+    SGLANG_OPT_DEEPGEMM_MEGA_MOE_DECODE_TILES = EnvBool(False)
+    # Finer static speculative decode CUDA graph batch-size spacing above bs=64
+    # (0 = legacy default step 8 for 72..256; 2 or 4 = finer step across 64..160
+    # to eliminate 48-token verify padding jumps at high decode batch sizes while
+    # preserving all static glue/fold graphs with zero compact-verify overhead).
+    SGLANG_OPT_DSV41_FINE_DECODE_BS_STEP = EnvInt(0)
+    # Pass compiled_dims="nk" to deep_gemm.fp8_fp4_gemm_nt in gemm_nt_mxfp8_f8f8bf16
+    # (adapted from DeepInfer deepinfer/model_executor/layers/linear.py@a679bb8).
+    # Static N,K enables 2-CTA / multicast MMA tactics (bit-exact). Default off.
+    SGLANG_OPT_DEEPGEMM_COMPILED_DIMS_NK = EnvBool(False)
+    # Extend DeepGEMM MXFP8 routing to all decode/verify row counts M <= 3072
+    # (including fine 8/16-token ragged verify buckets, M=480, and DSpark draft
+    # dense projections where DeepGEMM beats FlashInfer on Blackwell). Default off.
+    SGLANG_OPT_DSV41_DECODE_ALL_M_DEEPGEMM = EnvBool(False)
+    # Use single-pass deep_gemm.tf32_hc_prenorm_gemm on the 4 non-fused mHC
+    # fallback seams (Layer 0, Engram layers, Draft Stage 0), matching mega_mhc
+    # and DeepInfer v4_modules/mhc_ops.py@a679bb8 instead of 2-pass compensated
+    # TF32 high+low split. Default off.
+    SGLANG_OPT_DSV41_MHC_SINGLE_PASS_TF32 = EnvBool(False)
+    # Use 1D ragged query indices in deep_gemm.fp8_fp4_paged_mqa_logits (adapted
+    # from DeepInfer v4_modules/index_attn.py@a679bb8) so ragged/MTP_VARLEN
+    # verify batches keep full per-request query grouping instead of falling back
+    # to rows_per_request=1. Default off.
+    SGLANG_OPT_DSV41_INDEXER_RAGGED_1D = EnvBool(False)
+    # Scatter compact ragged-verify FP4 indexer queries/weights/lens into a 2D
+    # [slots, num_draft_tokens] layout (zero-length padded slots) so DeepGEMM runs
+    # the fast 2D sm100_paged_mqa_logits<NextN> kernel (reading each request's KV
+    # cache once per request instead of once per query row under <1u>), then gather
+    # the compact top-k page indices and candidate blocks. Bit-exact logits,
+    # saves ~1.3-1.5 ms/step at 128K context on GB300. Default off.
+    SGLANG_OPT_DSV41_INDEXER_RAGGED_2D_PAD = EnvBool(False)
+    # DSpark target verify on CUDA: keep target verify next_token_logits in BF16 in the
+    # shared graph logits buffer (written directly by lm_head torch.mm out=buffer),
+    # eliminating the BF16->FP32 cast copy and halving HBM reads in top-k / rejection / argmax.
+    SGLANG_OPT_DSV41_BF16_VERIFY_LOGITS = EnvBool(False)
+    # DSpark block-wise top-k rejection on CUDA: compute per-row BF16 top-k thresholds via
+    # a bit-exact 2-pass Triton radix histogram instead of FlashInfer top_k + eager glue.
+    SGLANG_OPT_DSV41_FAST_TOPK_THRESHOLDS = EnvBool(False)
+    # DSpark V4.1 Markov draft head: store corrected draft step logits in BF16 when
+    # SGLANG_DSPARK_OPT_MARKOV_W2_BF16 is on (exact under MarkovSampleStep rounding,
+    # halving draft logits write + rejection resample read traffic).
+    SGLANG_OPT_DSV41_DSPARK_STEP_LOGITS_BF16 = EnvBool(False)
+    # DSpark draft + block-wise rejection: compute per-row draft logsumexp inside
+    # MarkovSampleStep (unsharded vocab) and pass it to BlockwiseRejection so
+    # _stats_kernel skips reading draft_logits.
+    SGLANG_OPT_DSV41_DSPARK_FUSED_DRAFT_LSE = EnvBool(False)
+    # DSpark draft attention on Blackwell CUDA: fuse wq_a+wkv into one MXFP8 GEMM
+    # consuming mHC's pre-quantized DeepGEMM/swizzled activation and fuse q_norm+
+    # MXFP8 quant for wq_b (strictly draft-only; target verify stays untouched).
+    SGLANG_OPT_DSV41_DSPARK_ATTN_MXFP8 = EnvBool(False)
+    # DSpark draft attention on Blackwell CUDA (flashmla_mega backend): run the
+    # same fused MegaAttention (norm+RoPE+FlashMLA+inv-RoPE+FP8 cast) +
+    # deep_gemm.fp8_einsum wo_a -> MXFP8 wo_b fast path as target MQALayer
+    # (adapted from DeepInfer v4_modules/attn.py@a679bb8, strictly draft-only).
+    SGLANG_OPT_DSV41_DSPARK_MEGA_ATTN = EnvBool(False)
+    # DSpark draft sampling: write lm_head base logits directly into the step
+    # logits buffer and accumulate markov_w2 in-place via addmm_, then sample
+    # with MarkovSampleStep(bias=None, logits_out=None) (adapted from DeepInfer
+    # mtp/dflash.py@a679bb8). Eliminates bias allocation and cuts per-step
+    # vocab-logit HBM traffic by >2x.
+    SGLANG_OPT_DSV41_DSPARK_INPLACE_MARKOV_W2 = EnvBool(False)
+    # SM100 V4.1 BF16 FP4 indexer cleanups: skip unused plan_topk_v2 when logits
+    # are bf16, expand low-ratio index page tables in int32, and write indexer
+    # head weights directly in bf16 from index_q_rope_pack_weights.
+    SGLANG_OPT_DSV41_INDEXER_BF16_CLEANUP = EnvBool(False)
+    # Lift the obsolete m <= 128 row cap on fused hc_combine_norm_mxfp8 (whose
+    # mxfp8_epilogue already tiles across 128-row scale blocks) and use parts=1
+    # for large batches (m > 48) so decode verify batches (192..256 rows) stay
+    # fused without 4x redundant combine+RMSNorm work.
+    SGLANG_OPT_DSV41_MHC_COMBINE_NORM_ALL_M = EnvBool(False)
+    # Under attention DP (attn_tp == 1) on DeepSeek-V4.1 CUDA, capture the
+    # post-verify sampled accept + top-k thresholds + engram history commit +
+    # overlapped project_commit_kv / store_commit_kv as one CUDA graph per
+    # batch bucket, without running unused greedy argmax inside the target
+    # verify graph.
+    SGLANG_OPT_DSV41_DP_SAMPLING_ACCEPT_GRAPH = EnvBool(False)
+    # DSpark verify on CUDA: fork draft project_commit_kv (main_proj + main_norm +
+    # CommitKvProj) onto a side stream right before accept_and_finalize so it hides
+    # behind memory-bound top-k + blockwise rejection without contending with target
+    # lm_head (same-step, no cross-step deferral, safe under attn_dp/HiCache/P-D).
+    SGLANG_OPT_DSV41_OVERLAP_COMMIT_KV_PROJ = EnvBool(False)
+    # DeepSeek-V4.1 Blackwell decode/verify: run large BF16-input MXFP8 dense
+    # projections (Engram.wkv and DSpark main_proj) through DeepGEMM when
+    # num_tokens <= 768 instead of FlashInfer (prefill > 768 stays on FlashInfer).
+    SGLANG_OPT_DSV41_DENSE_DEEPGEMM = EnvBool(False)
+    # DeepSeek-V4.1 Blackwell high-batch decode/verify (bs > 128, M in 769..3072):
+    # keep wq_b (32768/36864), DSpark main_proj, and Engram.wkv on DeepGEMM
+    # instead of falling off at M=768 onto FlashInfer CuTe-DSL (prefill > 3072
+    # still stays on FlashInfer), and extend fused mHC/wo_b MXFP8 producers up
+    # to M=4096 (for high-batch EP16/EP20 decode up to bs=384, g=6). Default off.
+    SGLANG_OPT_DSV41_HIGH_M_DEEPGEMM = EnvBool(False)
+    # DeepSeek-V4.1 decode CUDA graph hygiene: avoid empty alt_stream fork/join
+    # around MegaMoE when shared experts are fused (86 dead graph edges/step) and
+    # skip hc_stats_stream fork when residual.stats is already precomputed by
+    # mega_mhc (~80 dead graph edges/step).
+    SGLANG_OPT_DSV41_DECODE_GRAPH_HYGIENE = EnvBool(False)
+    # Lockstep cyclic GC for DP decode workers (0 = disabled, default): after
+    # startup/CUDA-graph capture, freeze & disable automatic CPython GC and run
+    # gc.collect() in lockstep every N forward passes on all ranks simultaneously
+    # (adapted from DeepInfer worker/base.py@a679bb8 to prevent staggered Gen-2
+    # GC pauses across 24 lockstep ranks).
+    SGLANG_OPT_LOCKSTEP_GC_INTERVAL = EnvInt(0)
     # DSpark decode: build the verify window and the draft anchor column in one
     # launch instead of two adds, assign_extend_cache_locs and a copy.
     SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE = EnvBool(False)
@@ -3274,6 +3717,47 @@ class Envs:
     SGLANG_WEIGHT_CACHE_READY_TEMPLATE = EnvStr(
         "/tmp/sglang_weight_cache_{device_uuid}.ready"
     )
+
+    # ===================================================================
+    # Memory Engine v2 (Mooncake Shared L2, Lookahead Prefetch,
+    # Decode Delta-Only Sharing, SWA ΔR≠0 Checkpointing & R-Eviction)
+    # ===================================================================
+    # Use a single batched batch_get_v2 (batch_get_into_multi_buffers) RPC
+    # per load batch on MooncakeDirectLinker instead of per-layer range gets.
+    SGLANG_MOONCAKE_LINKER_WHOLE_BATCH_LOAD = EnvBool(True)
+    # When Mooncake Shared L2 has FULL (C1/C2/INDEXER) pages up to F without
+    # trailing SWA at F, back off ceil(W/P) pages and replay SWA from F - R
+    # instead of discarding the entire F-page prefix.
+    SGLANG_MOONCAKE_LINKER_SWA_BRANCH_REPLAY = EnvBool(True)
+    # Number of upcoming prefill batches to look ahead in NextBatchHostPrefetch
+    # (applies to both MooncakeDirectLinker GPUDirect RDMA and HiCache H2D).
+    SGLANG_HICACHE_PREFETCH_LOOKAHEAD_BATCHES = EnvInt(2)
+    # On symmetric Decode imports, skip re-writing the imported prompt and
+    # instead asynchronously offload ONLY the newly generated output pages
+    # (+ trailing SWA) from Decode GPU HBM into Mooncake Shared L2.
+    SGLANG_DECODE_DELTA_ONLY_OFFLOAD = EnvBool(False)
+    # Keep and offload trailing SWA window pages at every radix branch point
+    # where the reference count changes (ΔR != 0) plus the request tail, and
+    # immediately free interior ΔR == 0 SWA pages.
+    SGLANG_SWA_DELTA_R_CHECKPOINT = EnvBool(False)
+    # Order retention/L1 eviction by Belady-optimal R-weighted score:
+    # (I[R>0], -(m(tau)/R), t_last) (or -(tau/R) under LRU), evicting FULL+SWA
+    # atomically when R == 0.
+    SGLANG_KV_RETENTION_R_WEIGHTED = EnvBool(False)
+    # Skip persisting/querying giant SWA pages (~5.7 MB/page on V4.1-Flash, 24x
+    # larger than FULL KV) in Mooncake Shared L2 and rely on SWA branch replay
+    # (replaying ceil(W/P) = 1 page = 256 tokens on the ~1.9% L2 hits). Cuts
+    # Mooncake L2 memory & write traffic by ~57% and eliminates 5.7 MB slab
+    # fragmentation while keeping exact GPU L1 SWA.
+    SGLANG_MOONCAKE_LINKER_SKIP_SWA = EnvBool(False)
+    # Soft-pin shared radix trie roots / branch nodes in Mooncake Shared L2
+    # (ReplicateConfig.soft_pin_action = SoftPinAction.ENABLE) so Mooncake's
+    # two-pass eviction always evicts unpinned ephemeral leaves first instead
+    # of wiping active GPU-L1-resident shared trie roots.
+    SGLANG_MOONCAKE_SOFT_PIN_SHARED_ROOTS = EnvBool(False)
+    # Prefix depth threshold (tokens) below which offloaded root nodes are
+    # automatically soft-pinned in Mooncake Shared L2 alongside split/hit nodes.
+    SGLANG_MOONCAKE_SOFT_PIN_MAX_DEPTH_TOKENS = EnvInt(65536)
 
 
 envs = Envs()

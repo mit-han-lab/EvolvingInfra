@@ -50,6 +50,7 @@ packages = [
     "evolving_infra.router.gateway",
     "evolving_infra.router.indexer",
     "evolving_infra.launch",
+    "evolving_infra.memory",
     "evolving_infra.planner",
     "evolving_infra.planner.managers",
     "evolving_infra.planner.observability",

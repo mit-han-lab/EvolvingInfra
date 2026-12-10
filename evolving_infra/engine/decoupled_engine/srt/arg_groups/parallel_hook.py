@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Adapted from SGLang python/sglang/srt/arg_groups/parallel_hook.py (commit 297e54fd10), modified for evolving-infra.
 """Server-argument resolution for context- and decode-context parallelism."""
 
 from __future__ import annotations
@@ -763,6 +764,19 @@ def handle_eplb_and_dispatch(server_args: Any):
     # sum their partial outputs, so the pick has to agree across ranks.
     needs_rank_invariant_dispatch = resolved_view(server_args).moe_a2a_backend == "none"
 
+    # Every engine of a node placement holds the same rows, on one node or
+    # several, so rebalancing switches active replicas instead of moving
+    # weights; over several nodes each expert runs on one of its copies.
+    if cfg.ep_placement_scope == "node" and cfg.ep_dispatch_algorithm is None:
+        declare_resolution(
+            server_args, "_handle_eplb_and_dispatch", ep_dispatch_algorithm="active"
+        )
+    if cfg.ep_dispatch_algorithm == "active" and cfg.ep_placement_scope != "node":
+        raise ValueError(
+            "--ep-dispatch-algorithm active chooses among the replicas of a node "
+            "placement; it needs --ep-placement-scope node."
+        )
+
     if (cfg.enable_eplb or (cfg.init_expert_location != "trivial")) and (
         cfg.ep_dispatch_algorithm is None
     ):
@@ -789,6 +803,45 @@ def handle_eplb_and_dispatch(server_args: Any):
 
     if cfg.enable_eplb and cfg.ep_join_mode != "scale":
         assert resolved_view(server_args).ep_size > 1
+
+    if cfg.ep_redundant_experts_mode == "runtime":
+        if cfg.ep_placement_scope != "node":
+            raise ValueError(
+                "--ep-redundant-experts-mode runtime rewrites redundant rows inside each "
+                "node around one base placement per node; it needs "
+                "--ep-placement-scope node."
+            )
+        if cfg.ep_dispatch_algorithm != "active":
+            raise ValueError(
+                "--ep-redundant-experts-mode runtime needs --ep-dispatch-algorithm "
+                "active (the default under --ep-placement-scope node)."
+            )
+
+    if cfg.ep_placement_scope == "node":
+        ep_size = resolved_view(server_args).ep_size
+        if ep_size % cfg.nnodes != 0:
+            raise ValueError(
+                f"--ep-placement-scope node repeats one node's placement on every "
+                f"node, so --ep-size ({ep_size}) must be a multiple of --nnodes "
+                f"({cfg.nnodes})."
+            )
+        ranks_per_node = ep_size // cfg.nnodes
+        if cfg.ep_redundant_experts_mode == "runtime" and (
+            cfg.ep_num_redundant_experts <= 0
+            or cfg.ep_num_redundant_experts % ranks_per_node != 0
+        ):
+            raise ValueError(
+                f"--ep-redundant-experts-mode runtime holds the redundant experts in "
+                f"the same number of rows on each of a node's {ranks_per_node} EP "
+                f"ranks: --ep-num-redundant-experts "
+                f"({cfg.ep_num_redundant_experts}) must be a positive multiple of "
+                f"{ranks_per_node}."
+            )
+        if cfg.elastic_ep_backend is not None or cfg.ep_join_mode is not None:
+            raise ValueError(
+                "--ep-placement-scope node needs a fixed set of nodes; it does not "
+                "support elastic EP."
+            )
 
 
 def handle_expert_distribution_metrics(server_args: Any):

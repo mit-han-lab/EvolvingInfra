@@ -143,6 +143,190 @@ fn content_to_string(content: Option<&serde_json::Value>) -> String {
     }
 }
 
+
+// === AgentX High-Throughput Segmented+Cached DeepSeek-V4.1 Thinking Encoder ===
+const SYSTEM: &str = "<｜System｜>";
+const THINK_START: &str = "<think>";
+const EFFORT_HIGH_HEADER: &str =
+    "Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
+
+struct Dsv41Specials {
+    header_ids: Vec<u32>,
+    eos_id: u32,
+    sys_id: u32,
+    usr_id: u32,
+    ast_id: u32,
+    thk_start_id: u32,
+    thk_end_id: u32,
+}
+
+static DSV41_SPECIALS: std::sync::OnceLock<Option<Dsv41Specials>> = std::sync::OnceLock::new();
+const SEG_CACHE_MAX_ENTRIES: usize = 4_194_304;
+static SEG_CACHE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SEG_CACHE_EVICTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn get_dsv41_specials(tokenizer: &dynamo_tokenizers::Tokenizer) -> Option<&'static Dsv41Specials> {
+    DSV41_SPECIALS
+        .get_or_init(|| {
+            let bos = super::adapter::encode(tokenizer, BOS).ok()?;
+            let eos = super::adapter::encode(tokenizer, EOS).ok()?;
+            let sys = super::adapter::encode(tokenizer, SYSTEM).ok()?;
+            let usr = super::adapter::encode(tokenizer, USER).ok()?;
+            let ast = super::adapter::encode(tokenizer, ASSISTANT).ok()?;
+            let thk_s = super::adapter::encode(tokenizer, THINK_START).ok()?;
+            let thk_e = super::adapter::encode(tokenizer, THINK_END).ok()?;
+            let hdr_body = super::adapter::encode(tokenizer, EFFORT_HIGH_HEADER).ok()?;
+            if bos.len() != 1
+                || eos.len() != 1
+                || sys.len() != 1
+                || usr.len() != 1
+                || ast.len() != 1
+                || thk_s.len() != 1
+                || thk_e.len() != 1
+            {
+                return None;
+            }
+            let mut header_ids = Vec::with_capacity(2 + hdr_body.len());
+            header_ids.push(bos[0]);
+            header_ids.push(sys[0]);
+            header_ids.extend_from_slice(&hdr_body);
+            Some(Dsv41Specials {
+                header_ids,
+                eos_id: eos[0],
+                sys_id: sys[0],
+                usr_id: usr[0],
+                ast_id: ast[0],
+                thk_start_id: thk_s[0],
+                thk_end_id: thk_e[0],
+            })
+        })
+        .as_ref()
+}
+
+pub fn dsv41_thinking_cache_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("SGL_ROUTER_DSV41_THINKING_CACHE")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
+}
+
+fn encode_segment_cached(
+    tokenizer: &dynamo_tokenizers::Tokenizer,
+    text: &str,
+    cache: &dashmap::DashMap<[u8; 32], std::sync::Arc<Vec<u32>>>,
+) -> Option<std::sync::Arc<Vec<u32>>> {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(text.as_bytes());
+    let key: [u8; 32] = h.finalize().into();
+    if let Some(hit) = cache.get(&key) {
+        return Some(std::sync::Arc::clone(hit.value()));
+    }
+    let ids = super::adapter::encode(tokenizer, text).ok()?;
+    let arc = std::sync::Arc::new(ids);
+    let n = SEG_CACHE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if n >= SEG_CACHE_MAX_ENTRIES {
+        if SEG_CACHE_EVICTING
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .is_ok()
+        {
+            cache.retain(|k, _| (k[0] & 3) != 0);
+            SEG_CACHE_COUNT.store(cache.len(), std::sync::atomic::Ordering::Relaxed);
+            SEG_CACHE_EVICTING.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+    cache.insert(key, std::sync::Arc::clone(&arc));
+    Some(arc)
+}
+
+pub fn encode_messages_dsv41_thinking(
+    tokenizer: &dynamo_tokenizers::Tokenizer,
+    messages: &serde_json::Value,
+    cache: &dashmap::DashMap<[u8; 32], std::sync::Arc<Vec<u32>>>,
+) -> Option<Vec<u32>> {
+    let sp = get_dsv41_specials(tokenizer)?;
+    let arr = messages.as_array()?;
+    if arr.is_empty() {
+        return Some(vec![sp.header_ids[0]]);
+    }
+    let mut merged: Vec<(String, String)> = Vec::with_capacity(arr.len());
+    for m in arr {
+        let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("");
+        let content = content_to_string(m.get("content"));
+        if role == "user" {
+            if let Some(prev) = merged.last_mut() {
+                if prev.0 == "user" {
+                    prev.1.push_str("\n\n");
+                    prev.1.push_str(&content);
+                    continue;
+                }
+            }
+        }
+        merged.push((role.to_string(), content));
+    }
+
+    let est_tokens: usize = sp.header_ids.len()
+        + merged.iter().map(|(_, c)| c.len() / 3 + 4).sum::<usize>();
+    let mut out = Vec::with_capacity(est_tokens);
+    out.extend_from_slice(&sp.header_ids);
+
+    let n = merged.len();
+    for (i, (role, content)) in merged.iter().enumerate() {
+        let is_last = i + 1 == n;
+        let next_role = if is_last { "" } else { merged[i + 1].0.as_str() };
+        match role.as_str() {
+            "system" => {
+                if i > 0 {
+                    out.push(sp.sys_id);
+                }
+                if !content.is_empty() {
+                    let seg = encode_segment_cached(tokenizer, content, cache)?;
+                    out.extend_from_slice(&seg);
+                }
+                if i > 0 && (is_last || next_role == "assistant") {
+                    out.push(sp.ast_id);
+                    out.push(if is_last { sp.thk_start_id } else { sp.thk_end_id });
+                }
+            }
+            "user" | "developer" => {
+                out.push(sp.usr_id);
+                if !content.is_empty() {
+                    let seg = encode_segment_cached(tokenizer, content, cache)?;
+                    out.extend_from_slice(&seg);
+                }
+                if is_last {
+                    out.push(sp.ast_id);
+                    out.push(sp.thk_start_id);
+                } else if next_role == "assistant" {
+                    out.push(sp.ast_id);
+                    out.push(sp.thk_end_id);
+                }
+            }
+            "assistant" => {
+                if !content.is_empty() {
+                    let seg = encode_segment_cached(tokenizer, content, cache)?;
+                    out.extend_from_slice(&seg);
+                }
+                out.push(sp.eos_id);
+            }
+            _ => {
+                if !content.is_empty() {
+                    let seg = encode_segment_cached(tokenizer, content, cache)?;
+                    out.extend_from_slice(&seg);
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

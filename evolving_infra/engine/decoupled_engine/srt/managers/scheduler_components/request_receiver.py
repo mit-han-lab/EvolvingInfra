@@ -50,19 +50,14 @@ from decoupled_engine.srt.utils import (
 
 if TYPE_CHECKING:
     from decoupled_engine.srt.configs.model_config import ModelConfig
-    from decoupled_engine.srt.rust_server.server import RustServer
     from decoupled_engine.srt.server_args import ServerArgs
-    from decoupled_engine.test.scripted_runtime.scheduler_hook import ScriptedSchedulerHook
-    from decoupled_engine.test.scripted_runtime.tokenizer_recv_proxy import (
-        ScriptedTokenizerRecvProxy,
-    )
 
 logger = logging.getLogger(__name__)
 
 
 @dataclass(kw_only=True, slots=True, frozen=True)
 class SchedulerRequestReceiver:
-    recv_from_tokenizer: Union[zmq.Socket, ScriptedTokenizerRecvProxy, RustServer]
+    recv_from_tokenizer: Any
     recv_from_rpc: Optional[zmq.Socket]
     recv_skipper: Any
     input_blocker: Any
@@ -72,7 +67,7 @@ class SchedulerRequestReceiver:
     max_recv_per_poll: int
     stream_output: Callable[..., None]
     get_last_batch: Callable[[], Any]
-    scripted_scheduler_hook: Optional[ScriptedSchedulerHook] = None
+    scripted_scheduler_hook: Any = None
     scheduler_stage_metrics: Optional[SchedulerStageMetricsRecorder] = None
     # SGLANG_HICACHE_SKIP_IDLE_SYNC (plain TP only): the source rank's
     # per-step HiCache sync decision rides the request broadcast

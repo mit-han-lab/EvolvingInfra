@@ -12,8 +12,10 @@ graph launch.
 Correctness contract:
 
 - The caller only routes here when the replay is padding-free
-  (raw_bs == padded bs) and TBO / pdmux / LoRA are off, so every
-  Python-visible branch inside the backends is constant per key.
+  (raw_bs == padded bs), or is a padded DSpark draft replay whose prep then
+  reads every input from the runner's padded slots, and TBO / pdmux / LoRA
+  are off, so every Python-visible branch inside the backends is constant
+  per key.
 - Python side effects (each backend's ``forward_metadata`` object) are
   snapshotted at capture time and re-installed on every replay; the graph
   replays only the device ops that refresh the tensors those objects point to.

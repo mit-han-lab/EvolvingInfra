@@ -251,12 +251,19 @@ def gemm_nt_mxfp8_f8f8bf16(
     m, k = lhs[0].shape
     n, _ = rhs[0].shape
     num_groups = 1
-    kernel_type = compile_utils.DeepGemmKernelType.GEMM_NT_F8F8BF16
+    kernel_type = compile_utils.DeepGemmKernelType.GEMM_NT_MXFP8_F8F8BF16
 
     _sanity_check_input(lhs)
     _sanity_check_input(rhs)
 
     disable_cast = lhs[1].dtype == torch.int and rhs[1].dtype == torch.int
+    # Adapted from DeepInfer deepinfer/model_executor/layers/linear.py@a679bb8:
+    # static N,K specialization unlocks 2-CTA / multicast tactics on Blackwell.
+    extra_kwargs = (
+        {"compiled_dims": "nk"}
+        if envs.SGLANG_OPT_DEEPGEMM_COMPILED_DIMS_NK.get()
+        else {}
+    )
 
     with compile_utils.deep_gemm_execution_hook(m, n, k, num_groups, kernel_type):
         deep_gemm.fp8_fp4_gemm_nt(
@@ -266,6 +273,7 @@ def gemm_nt_mxfp8_f8f8bf16(
             recipe_a=(1, 32),
             recipe_b=(1, 32),
             disable_ue8m0_cast=disable_cast,
+            **extra_kwargs,
         )
 
 

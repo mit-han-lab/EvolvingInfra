@@ -1,0 +1,47 @@
+# DeepSeek-V4.1-Flash on 12 GB300 nodes in DeepSeek's layout: 6 prefill workers of one node
+# each (EP4) and one decode worker over the other 6 nodes (EP24, 24 DP-attention ranks).
+# Every node holds the same experts in the same rows, 96 per GPU (--ep-placement-scope node),
+# so the decode worker holds each expert 6 times and dispatches to one replica of it, plus one
+# extra replica per GPU for the most loaded experts: 17 of each decode GPU's 96 experts are
+# active (--ep-dispatch-algorithm active, the default under the node scope). A rebalance
+# switches active replicas and never moves weights. Run without --planner:
+#   evolving-infra serve --config examples/gb300/v41-flash-6p1d-ep24.yaml --hosts <12 nodes>
+# A recorded expert distribution (--init-expert-location <file.pt>) places each node's experts
+# by load; the rows are then the same in every worker.
+base: v41-flash-6p6d-ep4.yaml
+engine_args:
+  - --ep-placement-scope=node
+roles:
+  prefill:
+    engine_args:
+      # Round config (not for a PR): 96 base rows and 4 runtime redundant rows per GPU, the same in every worker.
+      - --ep-num-redundant-experts=16
+      - --ep-redundant-experts-mode=runtime
+      # Every P-leg's prompt (~130K tokens at CC c=3072) enters through the worker's frontend. With one tokenizer
+      # manager (the engine's default) it ran at a full core on every prefill host at ~38 P-legs/s, and a P-leg
+      # took 0.32 s (p50; mean 0.44 s) from the router's placement to the scheduler, against ~0.04 s for its D-leg
+      # through the decode worker's 40 tokenizer workers.
+      - --tokenizer-worker-num=4
+  decode:
+    hosts_per_worker: 6
+    engine_args:
+      - --ep-size=24
+      - --ep-num-redundant-experts=16
+      - --ep-redundant-experts-mode=runtime
+      - --max-running-requests=3072        # 128 sequences per DP rank, as on an EP4 decode worker
+      - --chunked-prefill-size=73728       # 3,072 tokens per DP rank: the decode MegaMoE cap
+      # Its first host keeps the DP controller and the detokenizers (the launcher adds one per host,
+      # 6); its own tokenizer workers only answer health checks.
+      - --tokenizer-worker-num=2
+    engine_env:
+      # Keep MegaMoE active-slot storage packed per rank for both target and draft MoE under
+      # node-scoped EP24 active dispatch (no weights moved on rebalance).
+      SGLANG_OPT_DEEPGEMM_MEGA_MOE_ACTIVE_SLOTS: 1
+    # Every request's prompt arrives, and every decode step's output leaves, through a tokenizer
+    # worker: ~90 ms of CPU per real-trace request (0.32 us per prompt token + 0.21 ms per streamed
+    # step). On the decode worker's first host they shared the CPU (and ~80 GB of memory) with the
+    # 4 ranks every EP24 step waits for. They run on the 5 prefill hosts that do not run the router
+    # instead; the router sends the decode legs to them in turn. 8 each: with 5 each, at 3,072
+    # sessions every worker ran at 0.8-0.9 of a core (one thread), and the busiest host's queue set
+    # the first-token tail. These hosts have ~125 of their 144 cores idle.
+    remote_frontends: {hosts: [1, 2, 3, 4, 5], workers: 8, port: 30500}

@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Optional, Union
+from typing import Any, Optional
 
 import zmq
 
@@ -7,15 +7,10 @@ from decoupled_engine.srt.managers.scheduler_components.output_sender import Sen
 from decoupled_engine.srt.server_args import PortArgs
 from decoupled_engine.srt.utils.network import get_zmq_socket
 
-if TYPE_CHECKING:
-    from decoupled_engine.test.scripted_runtime.tokenizer_recv_proxy import (
-        ScriptedTokenizerRecvProxy,
-    )
-
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class SchedulerIpcChannels:
-    recv_from_tokenizer: Union[zmq.Socket, "ScriptedTokenizerRecvProxy"]
+    recv_from_tokenizer: Any
     recv_from_rpc: Optional[zmq.Socket]
     send_to_tokenizer: SenderWrapper
     send_to_detokenizer: SenderWrapper
@@ -29,22 +24,15 @@ class SchedulerIpcChannels:
         is_rank_zero: bool,
         skip_tokenizer_init: bool,
         metrics_enabled: bool,
-        enable_scripted_runtime: bool,
+        enable_scripted_runtime: bool = False,
     ) -> "SchedulerIpcChannels":
+        del enable_scripted_runtime
         context = zmq.Context(2)
 
         if is_rank_zero:
             recv_from_tokenizer = get_zmq_socket(
                 context, zmq.PULL, port_args.scheduler_input_ipc_name, False
             )
-            if enable_scripted_runtime:
-                from decoupled_engine.test.scripted_runtime.tokenizer_recv_proxy import (
-                    ScriptedTokenizerRecvProxy,
-                )
-
-                recv_from_tokenizer = ScriptedTokenizerRecvProxy(
-                    underlying=recv_from_tokenizer
-                )
             recv_from_rpc = get_zmq_socket(
                 context, zmq.DEALER, port_args.rpc_ipc_name, False
             )

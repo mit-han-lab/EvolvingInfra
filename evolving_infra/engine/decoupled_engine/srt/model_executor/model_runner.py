@@ -64,7 +64,9 @@ from decoupled_engine.srt.eplb.eplb_manager import EPLBManager
 from decoupled_engine.srt.eplb.expert_distribution import (
     ExpertDistributionMetrics,
     ExpertDistributionRecorder,
+    get_draft_expert_distribution_recorder,
     get_global_expert_distribution_recorder,
+    init_draft_expert_distribution_recorder,
     set_global_expert_distribution_recorder,
     should_advance_eplb_counter,
 )
@@ -78,9 +80,6 @@ from decoupled_engine.srt.eplb.expert_location import (
     set_global_expert_location_metadata,
 )
 from decoupled_engine.srt.eplb.expert_location_updater import ExpertLocationUpdater
-from decoupled_engine.srt.kernel_plugins.amd.binding import (
-    install_monokernel_forward,
-)
 from decoupled_engine.srt.kernel_plugins.nvidia.binding import install_megakernel
 from decoupled_engine.srt.kv_canary.api import install_canary
 from decoupled_engine.srt.kv_canary.runner.canary_manager import context_tuple
@@ -731,6 +730,9 @@ class ModelRunner:
         self.sampler = create_sampler()
         self.load_model()
         prepare_moe_topk(model=self.model, model_config=self.model_config)
+        if self.is_draft_worker:
+            # The draft model has published its placement; its graphs come later.
+            init_draft_expert_distribution_recorder()
 
         self.maybe_init_dwdp()
 
@@ -758,6 +760,9 @@ class ModelRunner:
             is_draft=self.is_draft_worker,
         )
         allocate_mega_moe_buffers(self.model)
+        # Runtime redundant rows: the shuffle's mirror, before the KV cache is sized.
+        if self.eplb_manager is not None:
+            self.eplb_manager.prepare_redundant_rows(self.model)
 
     def init_memory_saver_adapter(self):
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(
@@ -1348,11 +1353,6 @@ class ModelRunner:
             get_offloader().post_init()
 
         self.maybe_precompile_model_kernels_after_loading()
-        install_monokernel_forward(
-            model=self.model,
-            hf_config=self.model_config.hf_config,
-            capture_tail_hooks=self.capture_tail_hooks,
-        )
 
         # Register model for layerwise NVTX profiling if enabled
         if get_exec().comm.enable_layerwise_nvtx_marker:
@@ -1874,12 +1874,19 @@ class ModelRunner:
             if self.is_draft_worker
             else contextlib.nullcontext()
         )
+        # A draft's passes go to the draft's own recorder (a no-op one unless its
+        # MoE is an EPLB balancer group of its own).
+        pass_recorder = (
+            get_draft_expert_distribution_recorder()
+            if self.is_draft_worker
+            else recorder
+        )
 
         with (
             canary_ctx,
             step_span_ctx,
             record_ctx,
-            recorder.with_forward_pass(
+            pass_recorder.with_forward_pass(
                 self.forward_pass_id,
                 forward_batch,
             ) as recorder_outputs,

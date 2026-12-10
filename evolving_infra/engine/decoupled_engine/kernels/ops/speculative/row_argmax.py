@@ -25,7 +25,7 @@ def _argmax_partial_kernel(
     for off in tl.range(start, tl.minimum(start + per, N), BLOCK):
         idx = off + tl.arange(0, BLOCK)
         m = idx < tl.minimum(start + per, N)
-        v = tl.load(X + row * SX + idx, m, float("-inf"))
+        v = tl.load(X + row * SX + idx, m, float("-inf")).to(tl.float32)
         cur_v = tl.max(v, 0)
         # lowest index among the maxima of this tile
         cur_i = tl.min(tl.where(v == cur_v, idx, N), 0)
@@ -74,7 +74,7 @@ def _medium_argmax_partial_kernel(
     row, part = tl.program_id(0), tl.program_id(1)
     ix = part * BLOCK + tl.arange(0, BLOCK)
     valid = ix < N
-    v = tl.load(X + row * SX + ix, valid, float("-inf"))
+    v = tl.load(X + row * SX + ix, valid, float("-inf")).to(tl.float32)
     if DIVISOR is not None:
         divisor = tl.load(DIVISOR + row * SD + ix, valid, 1.0)
         v = tl.div_rn(v, divisor)
@@ -132,8 +132,12 @@ def _medium_row_argmax(x, divisor=None):
 
 
 def row_argmax(x: torch.Tensor) -> torch.Tensor:
-    """``x.argmax(dim=-1)`` for FP32 speculative logits with a wide vocab."""
-    assert x.dim() == 2 and x.dtype == torch.float32 and x.stride(1) == 1
+    """``x.argmax(dim=-1)`` for FP32/BF16 speculative logits with a wide vocab."""
+    assert (
+        x.dim() == 2
+        and x.dtype in (torch.float32, torch.bfloat16)
+        and x.stride(1) == 1
+    )
     rows, n = x.shape
     if rows > 64:
         return _medium_row_argmax(x)

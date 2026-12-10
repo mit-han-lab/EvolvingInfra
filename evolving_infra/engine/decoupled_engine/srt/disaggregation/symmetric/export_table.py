@@ -56,6 +56,10 @@ POOL_FULL = "full"  # allocator page index space; on DSv4 it carries no bytes
 POOL_SWA = "swa"  # SWA physical pages (DSv4: swa_page_size tokens each)
 POOL_C4 = "c4"  # DSv4 CSA pages + c4 indexer pages, addressed by the FULL page index
 POOL_C128 = "c128"  # DSv4 HCA pages, addressed by the FULL page index
+POOL_C1 = "c1"  # DSv4.1 ratio-1 KV + indexer pages, addressed by the FULL page index
+POOL_C2 = "c2"  # DSv4.1 ratio-2 KV + indexer pages, addressed by the FULL page index
+# The DSv4 pool of each compression ratio. Every one is addressed by the FULL page index.
+COMPRESSED_POOLS = {4: POOL_C4, 128: POOL_C128, 1: POOL_C1, 2: POOL_C2}
 # DSv4 request-scoped C128 state rows: FINAL only, never a chunk pool.
 POOL_STATE = state_pool_key(StateType.DSV4_REQUEST_STATE)
 
@@ -169,8 +173,9 @@ def make_generation_of(
 ) -> Callable[[str, Sequence[int]], List[int]]:
     """GpuLeaseTable(generation_of=...) callback: (pool, page_indices) -> the
     owner's current generation per page, from the allocator that owns the
-    pool's index space. c4/c128 share the FULL page index (and allocator);
-    SWA physical pages map to their allocator page by _swa_pages_per_page."""
+    pool's index space. The compressed pools (COMPRESSED_POOLS) share the FULL
+    page index (and allocator); SWA physical pages map to their allocator page
+    by _swa_pages_per_page."""
     full_alloc, swa_alloc = _sub_allocators(token_to_kv_pool_allocator)
     kvcache = token_to_kv_pool_allocator.get_kvcache()
     swa_ratio = _swa_pages_per_page(kvcache, page_size) if swa_alloc is not None else 1
@@ -180,7 +185,7 @@ def make_generation_of(
         # -1 = "no page on this side" (pool_pages_for_range swa_skip_before):
         # never an allocator index, reported with generation 0.
         live = [p for p in pages if p >= 0]
-        if pool in (POOL_FULL, POOL_C4, POOL_C128):
+        if pool == POOL_FULL or pool in COMPRESSED_POOLS.values():
             gens = page_generations(full_alloc, live, page_size)
         elif pool == POOL_SWA and swa_alloc is not None:
             gens = page_generations(
@@ -209,6 +214,45 @@ def enable_page_generation_tracking(token_to_kv_pool_allocator: Any) -> None:
 # -- Registration layouts -----------------
 
 
+def _dsv4_stage_ratios(kvcache: Any) -> List[int]:
+    return list(kvcache.compression_ratios[kvcache._stage_start : kvcache._stage_end])
+
+
+def _dsv4_page_pools(kvcache: Any) -> List[str]:
+    """The compressed pools a DSv4 cache registers and pages: c4 and c128
+    always, the ratio-1/2 pools when its stage has such layers (DSv4.1)."""
+    ratios = set(_dsv4_stage_ratios(kvcache))
+    return [POOL_C4, POOL_C128] + [COMPRESSED_POOLS[r] for r in (1, 2) if r in ratios]
+
+
+def _dsv4_pool_entries(kvcache: Any) -> Dict[str, List[int]]:
+    """kv_data_ptrs entry indices of each compressed pool, in the order
+    get_contiguous_buf_infos lists them: per ratio of `kvcache.kv_pools`, the
+    KV buffers and then the indexer's contiguous_page_row_buffers. The unified
+    layout keeps c4 KV + c4 indexer, then c128 KV."""
+    entries: Dict[str, List[int]] = {name: [] for name in _dsv4_page_pools(kvcache)}
+    if _is_unified_kv(kvcache):
+        ratios = _dsv4_stage_ratios(kvcache)
+        c4 = 2 * ratios.count(4)
+        entries[POOL_C4] = list(range(c4))
+        entries[POOL_C128] = list(range(c4, c4 + ratios.count(128)))
+        return entries
+    start = 0
+    for ratio, kv_pool in kvcache.kv_pools.items():
+        count = len(kv_pool.kv_buffer) if kv_pool is not None else 0
+        index_pool = kvcache.index_pools.get(ratio)
+        if index_pool is not None:
+            count += len(index_pool.contiguous_page_row_buffers())
+        if count:
+            if ratio not in COMPRESSED_POOLS:
+                raise NotImplementedError(
+                    f"symmetric-pd symmetric: DSv4 compression ratio {ratio} has no page pool"
+                )
+            entries.setdefault(COMPRESSED_POOLS[ratio], []).extend(range(start, start + count))
+        start += count
+    return entries
+
+
 def registration_pools_for(
     *, kvcache: Any, kv_args: Any
 ) -> Tuple[Optional[List[PoolLayout]], Dict[str, PoolRegion]]:
@@ -221,13 +265,18 @@ def registration_pools_for(
     page, as the page strides (mooncake/conn.py addresses
     `ptr + page_index * item_len`). DSv4:
 
-    kv_data_ptrs (get_contiguous_buf_infos) is ordered [c4 kv x c4_layer_num,
-    c4 indexer x c4_layer_num, c128 kv x c128_layer_num] and every entry is a
-    2D [num_pages, bytes_per_page] buffer, so kv_item_lens[e] is the page
-    stride. c4 and c128
-    pages are addressed by the FULL page index; "full" itself owns no bytes.
-    SWA pages live in the StateType.SWA state entries (get_state_buf_infos),
-    one page of swa_page_size tokens per index, and become the "swa" pool.
+    kv_data_ptrs (get_contiguous_buf_infos) holds, per compression ratio in the
+    pool's order, that ratio's KV layers and then its indexer buffers (DSv4: c4
+    and c128; DSv4.1: also ratios 1 and 2). Every entry is a 2D
+    [num_pages, bytes_per_page] buffer, so kv_item_lens[e] is the page stride,
+    and every ratio's pool (COMPRESSED_POOLS) is addressed by the FULL page
+    index; "full" itself owns no bytes. SWA pages live in the StateType.SWA
+    state entries (get_state_buf_infos), one page of swa_page_size tokens per
+    index, and become the "swa" pool: the target's SWA layers, then a DSpark or
+    NextN draft's, which setup_state_kv_args lists as a second StateType.SWA
+    component. The draft pool shares the target's SWA page indices, so one page
+    list moves both, and the reader's draft attends over the window its owner
+    wrote from the prompt's target hidden states.
     """
 
     if any(cls.__name__ == "DSATokenToKVPool" for cls in type(kvcache).__mro__):
@@ -255,33 +304,19 @@ def registration_pools_for(
             "symmetric-pd symmetric: DSv4 HiSparse c4 pages are remapped through a device "
             "mapping and are not addressable by the FULL page index"
         )
-    stage_ratios = list(
-        kvcache.compression_ratios[kvcache._stage_start : kvcache._stage_end]
-    )
-    c4_layer_num = sum(1 for r in stage_ratios if r == 4)
-    c128_layer_num = sum(1 for r in stage_ratios if r == 128)
     num_entries = len(kv_args.kv_data_ptrs)
-    if num_entries != 2 * c4_layer_num + c128_layer_num:
+    entries = _dsv4_pool_entries(kvcache)
+    expected = sum(len(e) for e in entries.values())
+    if num_entries != expected:
         raise NotImplementedError(
             f"symmetric-pd symmetric: DSv4 kv_data_ptrs has {num_entries} entries, expected "
-            f"{2 * c4_layer_num + c128_layer_num} (c4 kv + c4 indexer + c128 kv); "
+            f"{expected} (the KV and indexer buffers of each compression ratio); "
             "draft/MTP KV entries are not laid out yet"
         )
     item_lens = [int(n) for n in kv_args.kv_item_lens]
-    c4_entries = list(range(0, 2 * c4_layer_num))
-    c128_entries = list(range(2 * c4_layer_num, num_entries))
-    layouts = [
-        PoolLayout(name=POOL_FULL, entry_indices=[], page_nbytes=[]),
-        PoolLayout(
-            name=POOL_C4,
-            entry_indices=c4_entries,
-            page_nbytes=[item_lens[e] for e in c4_entries],
-        ),
-        PoolLayout(
-            name=POOL_C128,
-            entry_indices=c128_entries,
-            page_nbytes=[item_lens[e] for e in c128_entries],
-        ),
+    layouts = [PoolLayout(name=POOL_FULL, entry_indices=[], page_nbytes=[])] + [
+        PoolLayout(name=name, entry_indices=idx, page_nbytes=[item_lens[e] for e in idx])
+        for name, idx in entries.items()
     ]
     extra: Dict[str, PoolRegion] = {}
     if not _is_unified_kv(kvcache):
@@ -290,10 +325,10 @@ def registration_pools_for(
             raise NotImplementedError(
                 "symmetric-pd symmetric: DSv4 without a StateType.SWA component"
             )
-        i = state_types.index(StateType.SWA)
+        swa = [i for i, state_type in enumerate(state_types) if state_type == StateType.SWA]
         extra[POOL_SWA] = PoolRegion(
-            ptrs=[int(p) for p in kv_args.state_data_ptrs[i]],
-            page_nbytes=[int(n) for n in kv_args.state_item_lens[i]],
+            ptrs=[int(p) for i in swa for p in kv_args.state_data_ptrs[i]],
+            page_nbytes=[int(n) for i in swa for n in kv_args.state_item_lens[i]],
         )
     return layouts, extra
 
@@ -421,6 +456,8 @@ def pool_pages_for_range(
     token_end: int,
     page_size: int,
     swa_skip_before: int = 0,
+    include_generations: bool = True,
+    fast_reader_d2h: bool = False,
 ) -> List[PoolPages]:
     """Page indices per pool for `req`'s tokens [token_start, token_end).
 
@@ -432,12 +469,12 @@ def pool_pages_for_range(
     tombstoned prefix). Those SWA entries are reported as -1 with generation 0:
     importer._chunk_plan drops a pair the reader does not need and fails the
     import (layout_mismatch -> local recompute) when the reader needs a page
-    the owner cannot supply; the FULL / c4 / c128 lists are unaffected.
+    the owner cannot supply; the FULL and compressed-pool lists are unaffected.
 
     Same translation prefill.py uses for the push path (send_kv_chunk):
     req_to_token row -> `translate_kv_indices_for_transfer` (unified memory
-    virtual->physical) -> `kv_to_page_indices`. DSv4: the
-    c4 and c128 pools are addressed by the same page indices (and carry the
+    virtual->physical) -> `kv_to_page_indices`. DSv4: the compressed pools
+    (_dsv4_page_pools) are addressed by the same page indices (and carry the
     same generations) as FULL; SWA is reached through
     `translate_loc_from_full_to_swa` and paged by swa_page_size. State rows are
     not chunk pages (see state_indices_for).
@@ -456,6 +493,9 @@ def pool_pages_for_range(
 
     full_alloc, swa_alloc = _sub_allocators(token_to_kv_pool_allocator)
     cpu_rows = cpu_rows_of(req_to_token_pool)
+    kvcache = token_to_kv_pool_allocator.get_kvcache()
+    has_swa_pool = swa_alloc is not None and not _is_unified_kv(kvcache)
+
     if cpu_rows is not None:
         # Q4 runs only on the plain paged allocator (supported_reason): no
         # virtual ids, no SWA pool.
@@ -466,6 +506,50 @@ def pool_pages_for_range(
             int(p)
             for p in cpu_rows.page_ids(int(req.req_pool_idx), token_start, token_end)
         ]
+        swa_pages: Optional[List[int]] = None
+        swa_ratio = 1
+    elif fast_reader_d2h:
+        import torch
+
+        kv_indices = req_to_token_pool.req_to_token[
+            req.req_pool_idx, token_start:token_end
+        ]
+        kv_indices = token_to_kv_pool_allocator.translate_kv_indices_for_transfer(
+            kv_indices
+        )
+        full_reps = kv_indices[::page_size]
+        swa_pages = None
+        swa_ratio = 1
+        if has_swa_pool:
+            swa_ratio = _swa_pages_per_page(kvcache, page_size)
+            swa_page_tokens = page_size // swa_ratio
+            cut = min(
+                max(int(swa_skip_before) - token_start, 0),
+                token_end - token_start,
+            )
+            cut -= cut % swa_page_tokens
+            swa_tail_reps = kv_indices[cut::swa_page_tokens]
+            if swa_tail_reps.numel() > 0:
+                swa_reps = token_to_kv_pool_allocator.translate_loc_from_full_to_swa(
+                    swa_tail_reps
+                )
+                if full_reps.dtype != swa_reps.dtype:
+                    packed = torch.cat(
+                        (full_reps.to(torch.int64), swa_reps.to(torch.int64))
+                    )
+                else:
+                    packed = torch.cat((full_reps, swa_reps))
+                packed_np = packed.cpu().numpy()
+                n_full = int(full_reps.numel())
+                full_pages = (packed_np[:n_full] // page_size).tolist()
+                swa_pages = [-1] * (cut // swa_page_tokens) + (
+                    packed_np[n_full:] // swa_page_tokens
+                ).tolist()
+            else:
+                full_pages = (full_reps.cpu().numpy() // page_size).tolist()
+                swa_pages = [-1] * (cut // swa_page_tokens)
+        else:
+            full_pages = (full_reps.cpu().numpy() // page_size).tolist()
     else:
         kv_indices = req_to_token_pool.req_to_token[
             req.req_pool_idx, token_start:token_end
@@ -475,42 +559,56 @@ def pool_pages_for_range(
             kv_indices
         )
         full_pages = [int(p) for p in kv_to_page_indices(kv_indices, page_size)]
-    full_gens = page_generations(full_alloc, full_pages, page_size)
+        swa_pages = None
+        swa_ratio = 1
+
+    full_gens = (
+        page_generations(full_alloc, full_pages, page_size)
+        if include_generations
+        else []
+    )
     pools.append(
         PoolPages(pool=POOL_FULL, page_indices=full_pages, generations=full_gens)
     )
 
-    kvcache = token_to_kv_pool_allocator.get_kvcache()
-    if swa_alloc is not None and not _is_unified_kv(kvcache):
-        # Uniform lifecycle keeps SWA pages resident for the whole
-        # sequence, so the per-chunk window translation is well defined.
-        swa_ratio = _swa_pages_per_page(kvcache, page_size)
-        swa_page_tokens = page_size // swa_ratio
-        # D-role SWA-tail import: no SWA pages exist below swa_skip_before
-        # (the full->swa mapping there is cleared), so translate only the tail
-        # and pad the front with -1, one per SWA page the owner announces.
-        cut = min(max(int(swa_skip_before) - token_start, 0), token_end - token_start)
-        cut -= cut % swa_page_tokens
-        swa_indices = token_to_kv_pool_allocator.translate_loc_from_full_to_swa(
-            kv_indices[cut:]
-        )
-        swa_pages = [-1] * (cut // swa_page_tokens) + [
-            int(p) for p in kv_to_page_indices(swa_indices, swa_page_tokens)
-        ]
-        live = [p for p in swa_pages if p >= 0]
-        live_gens = page_generations(
-            swa_alloc, [p // swa_ratio for p in live], page_size
-        )
+    if has_swa_pool:
+        if swa_pages is None:
+            # Uniform lifecycle keeps SWA pages resident for the whole
+            # sequence, so the per-chunk window translation is well defined.
+            swa_ratio = _swa_pages_per_page(kvcache, page_size)
+            swa_page_tokens = page_size // swa_ratio
+            # D-role SWA-tail import: no SWA pages exist below swa_skip_before
+            # (the full->swa mapping there is cleared), so translate only the tail
+            # and pad the front with -1, one per SWA page the owner announces.
+            cut = min(
+                max(int(swa_skip_before) - token_start, 0),
+                token_end - token_start,
+            )
+            cut -= cut % swa_page_tokens
+            swa_indices = token_to_kv_pool_allocator.translate_loc_from_full_to_swa(
+                kv_indices[cut:]
+            )
+            swa_pages = [-1] * (cut // swa_page_tokens) + [
+                int(p) for p in kv_to_page_indices(swa_indices, swa_page_tokens)
+            ]
+        if include_generations:
+            live = [p for p in swa_pages if p >= 0]
+            live_gens = page_generations(
+                swa_alloc, [p // swa_ratio for p in live], page_size
+            )
+            swa_gens = [0] * (len(swa_pages) - len(live)) + live_gens
+        else:
+            swa_gens = []
         pools.append(
             PoolPages(
                 pool=POOL_SWA,
                 page_indices=swa_pages,
-                generations=[0] * (len(swa_pages) - len(live)) + live_gens,
+                generations=swa_gens,
             )
         )
 
     if _is_dsv4_pool(kvcache):
-        for pool in (POOL_C4, POOL_C128):
+        for pool in _dsv4_page_pools(kvcache):
             pools.append(
                 PoolPages(
                     pool=pool,
@@ -522,11 +620,21 @@ def pool_pages_for_range(
 
 
 def dst_pages_for_range(
-    *, include_state: bool = False, total_tokens: Optional[int] = None, **kwargs
+    *,
+    include_state: bool = False,
+    total_tokens: Optional[int] = None,
+    fast_reader_d2h: bool = False,
+    **kwargs,
 ) -> Dict[str, List[int]]:
     """Reader-side view of `pool_pages_for_range`: {pool: local page indices}.
     `include_state` merges the reader's `state_indices_for` rows under
-    POOL_STATE (import_queue._local_state_indices reads them from here)."""
+    POOL_STATE (import_queue._dst_pages_fn, for the last chunk)."""
+    if fast_reader_d2h:
+        kwargs = {
+            **kwargs,
+            "include_generations": False,
+            "fast_reader_d2h": True,
+        }
     out = {pp.pool: pp.page_indices for pp in pool_pages_for_range(**kwargs)}
     if include_state:
         out.update(
@@ -889,6 +997,24 @@ class ExportTable:
         entry.chunk_seq += 1
         return chunk
 
+    def _prompt_tail_hash_for(self, req: Req, total: int) -> Optional[str]:
+        """Return the Prefill-computed storage hash for page ``total // page_size - 1``
+        when it exactly matches ``total``'s full-page boundary, else ``None``."""
+        if self.page_size <= 0:
+            return None
+        prompt_pages = total // self.page_size
+        if prompt_pages <= 0:
+            return None
+        tail_hash = getattr(req, "decode_delta_prompt_tail_hash", None)
+        tail_pages = getattr(req, "decode_delta_prompt_tail_pages", None)
+        if (
+            isinstance(tail_hash, str)
+            and len(tail_hash) == 64
+            and tail_pages == prompt_pages
+        ):
+            return tail_hash
+        return None
+
     def finish_export(self, req: Req) -> FinalMeta:
         """Last chunk + first token: publish the remaining pages with is_last,
         write the aux slot and publish FINAL. The request is now EXPORTED."""
@@ -918,6 +1044,7 @@ class ExportTable:
                 if self.owner_cache_epoch_getter is not None
                 else None
             ),
+            prompt_tail_hash=self._prompt_tail_hash_for(req, total),
         )
         self.owner_plane.publish_final(final)
         entry.exported_at = self.clock()
@@ -955,58 +1082,93 @@ class ExportTable:
             req.swa_export_cache_retain_floor = retain_floor
         return retain_floor
 
+    @staticmethod
+    def _swa_live_floor(req: Req) -> int:
+        """Earliest token position that can hold live request-owned SWA slots.
+
+        For local-tree matches, ``cache_protected_len`` already covers the
+        matched prefix. For direct external-linker loads (Mooncake Shared L2),
+        ``cache_protected_len`` stays at the L1 device hit while
+        ``swa_valid_start`` / ``swa_external_evicted_floor`` record where
+        unmapped FULL-only pages end. Never rewind ``swa_evicted_seqlen`` below
+        this floor or ``SWARebuild`` would translate sentinel 0 slots into tree
+        nodes and corrupt SWA pool accounting.
+        """
+        return max(
+            int(req.cache_protected_len or 0),
+            int(getattr(req, "swa_valid_start", 0) or 0),
+            int(getattr(req, "swa_external_evicted_floor", 0) or 0),
+        )
+
     def swa_branch_window(self, req: Req) -> Optional[Tuple[int, int]]:
-        """[page_floor(B - 1 - max(W, P)), B) for a pending SWA branching point B
-        (Req.swa_branching_seqlen, set at match): the SWA window a standard
-        prefill's chunk insert caches at B. An export inserts nothing until its
-        reader is done, so trim_swa keeps this window for the release insert."""
+        """[max(page_floor(B - 1 - max(W, P)), live_floor), B) for a pending SWA
+        branching point B (Req.swa_branching_seqlen, set at match): the SWA
+        window a standard prefill's chunk insert caches at B. An export inserts
+        nothing until its reader is done, so trim_swa keeps this window for the
+        release insert."""
         branch = req.swa_branching_seqlen
-        if (
-            self.swa_tail_window is None
-            or branch is None
-            or branch <= req.cache_protected_len
-        ):
+        live_floor = self._swa_live_floor(req)
+        if self.swa_tail_window is None or branch is None or branch <= live_floor:
             return None
-        start = _window_floor(
-            branch, sliding_window_size=self.swa_tail_window, page_size=self.page_size
+        start = max(
+            _window_floor(
+                branch, sliding_window_size=self.swa_tail_window, page_size=self.page_size
+            ),
+            live_floor,
         )
         return start, branch
 
-    def insert_swa_branch_window(self, req: Req, insert: Callable[[], None]) -> None:
-        """Run ``insert``, the insert that caches the window trim_swa kept at the
-        branching point, with that window live again: the trim moved
-        swa_evicted_seqlen past it. The SWA between the window and where the
-        trim stopped is already freed, so the cursor goes back there afterwards,
-        and a window the insert did not take is freed."""
-        trimmed_to = req.kv.swa_evicted_seqlen
+    def _kept_swa_branch_window(self, req: Req) -> Optional[Tuple[int, int]]:
+        """The part of swa_branch_window that trim_swa keeps allocated once its
+        cursor has jumped past the window: [max(start, live_floor), B),
+        below swa_evicted_seqlen and still live. None before the jump."""
         window = self.swa_branch_window(req)
-        if window is not None and trimmed_to > window[0]:
-            req.kv.swa_evicted_seqlen = max(window[0], req.cache_protected_len)
-        insert()
-        req.kv.swa_evicted_seqlen = max(req.kv.swa_evicted_seqlen, trimmed_to)
-        self.free_swa_branch_window(req)
+        if window is None or req.kv.swa_evicted_seqlen < window[1]:
+            return None
+        lo = max(window[0], self._swa_live_floor(req))
+        if lo >= window[1]:
+            return None
+        return lo, window[1]
 
-    def free_swa_branch_window(self, req: Req) -> None:
-        """Free the window trim_swa kept at a pending branching point, for a
-        request that leaves the export without inserting it. The window lies
-        below swa_evicted_seqlen, where release_kv_cache frees the FULL side
-        only. The request then has no window to cache at the branching point."""
-        window = self.swa_branch_window(req)
-        if (
-            window is None
-            or not req.kv.holds_kv
-            or req.kv.swa_evicted_seqlen < window[1]
-        ):
+    @contextlib.contextmanager
+    def swa_branch_window_open(self, req: Req):
+        """Around the insert that ends at the branching point B, the first step
+        of an export's release insert: the window trim_swa kept below B is live
+        for that insert, as for a standard prefill's chunk insert at B.
+
+        trim_swa also freed [B, swa_evicted_seqlen), so the cursor goes back up
+        afterwards: the insert makes B the protected prefix and [B, cursor)
+        stays freed. A window the insert did not take is freed. Only that
+        insert may run inside, and only for a finished request, whose insert
+        frees no SWA by the cursor."""
+        kept = self._kept_swa_branch_window(req)
+        if kept is None:
+            yield
             return
-        start = max(window[0], req.kv.swa_dead_lo(self.page_size))
-        if start < window[1]:
-            self.token_to_kv_pool_allocator.free_swa_segment(
-                self.req_to_token_pool.req_to_token[
-                    req.kv.req_pool_idx, start : window[1]
-                ],
-                start_pos=start,
-            )
+        trimmed = req.kv.swa_evicted_seqlen
+        req.kv.swa_evicted_seqlen = kept[0]
+        try:
+            yield
+        finally:
+            req.kv.swa_evicted_seqlen = max(req.kv.swa_evicted_seqlen, trimmed)
+            self.drop_swa_branch_window(req)
+
+    def drop_swa_branch_window(self, req: Req) -> None:
+        """Free the window trim_swa kept at the branching point, and clear the
+        pending branch, when no insert takes the window. That happens when the
+        request aborts: freeing its row treats SWA below the cursor as freed
+        already. It also happens when the request goes on as a plain request:
+        its chunk insert at B would free SWA from B on, which trim_swa freed."""
+        kept = self._kept_swa_branch_window(req)
+        if kept is None:
+            return
+        start, end = kept
+        self.token_to_kv_pool_allocator.free_swa_segment(
+            self.req_to_token_pool.req_to_token[req.kv.req_pool_idx, start:end],
+            start_pos=start,
+        )
         req.swa_branching_seqlen = None
+        self.stats_swa_trimmed_tokens += end - start
 
     def trim_swa(self, req: Req, pre_len: int) -> None:
         """SWA-tail export: free the exporting request's SWA below both the
@@ -1017,12 +1179,12 @@ class ExportTable:
         prompt until the reader's DONE (no tree insert while exporting). The
         window at a pending branching point (swa_branch_window) stays: the
         frontier stops at it, then jumps past it, so it lies below
-        swa_evicted_seqlen while still allocated. The request leaves the export
-        through insert_swa_branch_window (the window is inserted) or
-        free_swa_branch_window (it is not)."""
+        swa_evicted_seqlen while still allocated. The cursor does not cover
+        it, so the release goes through swa_branch_window_open or
+        drop_swa_branch_window."""
         if self.swa_tail_window is None:
             return
-        held_from = max(req.kv.swa_evicted_seqlen, req.cache_protected_len)
+        held_from = max(req.kv.swa_evicted_seqlen, self._swa_live_floor(req))
         retain_floor = self.swa_retain_floor(req)
         window = self.swa_branch_window(req)
         kept = 0
@@ -1079,7 +1241,7 @@ class ExportTable:
         self._begun_locally.discard(req.transfer_id)
         self._free_aux(req)
         # The caller frees the request's KV without an insert.
-        self.free_swa_branch_window(req)
+        self.drop_swa_branch_window(req)
         return False
 
     # -- reader-first exports (F-C) ---------------------------------------

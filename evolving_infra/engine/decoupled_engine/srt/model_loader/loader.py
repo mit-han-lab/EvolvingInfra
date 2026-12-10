@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from https://github.com/vllm-project/vllm/blob/v0.6.3.post1/vllm/model_executor/model_loader/loader.py
+# Adapted from SGLang python/sglang/srt/model_loader/loader.py (commit 297e54fd10), modified for evolving-infra.
 
 from __future__ import annotations
 
@@ -41,9 +42,6 @@ import numpy as np
 import torch
 
 from decoupled_engine.srt.constants import GIB_BYTES
-from decoupled_engine.srt.kernel_plugins.amd.binding import (
-    monokernel_weights_iterator,
-)
 from decoupled_engine.srt.model_loader.post_load import stage_module_for_post_load
 from decoupled_engine.srt.model_loader.remote_instance_weight_loader_utils import (
     RemoteInstanceWeightLoaderBackend,
@@ -1059,7 +1057,6 @@ class DefaultModelLoader(BaseModelLoader):
                 for name, loaded_weight in weights
             )
 
-        weights = monokernel_weights_iterator(model=model, weights=weights)
         model.load_weights(weights)
         if (is_nvfp4_online or is_modelopt_fp4_online) and target_device.type == "cuda":
             torch.cuda.synchronize()
@@ -1810,7 +1807,7 @@ class PreshardedModelLoader(DefaultModelLoader):
         from decoupled_engine.srt.layers.dp_attention import get_moe_cp_size
 
         parallel = get_parallel()
-        return {
+        shard_config = {
             "tp": _safe(lambda: parallel.tp_size),
             "dp": _safe(get_moe_cp_size),
             "ep": _safe(lambda: parallel.moe_ep_size),
@@ -1828,6 +1825,10 @@ class PreshardedModelLoader(DefaultModelLoader):
             ),
             "structural_signature": self._compute_structural_signature(model_config),
         }
+        # Only a non-default scope enters the key, so existing dumps keep their names.
+        if get_exec().moe.ep_placement_scope != "group":
+            shard_config["ep_placement_scope"] = get_exec().moe.ep_placement_scope
+        return shard_config
 
     @staticmethod
     def _normalize_init_expert_location(value: Optional[str]) -> Optional[str]:
@@ -4237,9 +4238,7 @@ def get_model_loader(
         return GGUFModelLoader(load_config)
 
     if load_config.load_format == LoadFormat.EXPERT_PACK:
-        from decoupled_engine.srt.model_loader.expert_pack_loader import ExpertPackModelLoader
-
-        return ExpertPackModelLoader(load_config)
+        raise ValueError("LoadFormat.EXPERT_PACK is not included in this lean build.")
 
     if load_config.load_format == LoadFormat.LAYERED:
         return LayeredModelLoader(load_config)

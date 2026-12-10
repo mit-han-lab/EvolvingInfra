@@ -12,23 +12,21 @@ from decoupled_engine.kernels.ops.speculative.topk1 import (
 )
 from decoupled_engine.srt.configs.model_config import get_dsa_mtp_topk_width
 from decoupled_engine.srt.environ import envs
-from decoupled_engine.srt.hardware_backend.npu.graph_runner.eagle_draft_extend_npu_graph_runner import (
-    EAGLEDraftExtendNpuGraphRunner,
-)
-from decoupled_engine.srt.hardware_backend.npu.graph_runner.eagle_draft_npu_graph_runner import (
-    EAGLEDraftNpuGraphRunner,
-)
-from decoupled_engine.srt.hardware_backend.npu.graph_runner.npu_graph_runner import NPUGraphRunner
 from decoupled_engine.srt.kv_canary.runner.canary_manager import context_tuple
 from decoupled_engine.srt.layers.attention.flashinfer_backend import FlashInferAttnBackend
 from decoupled_engine.srt.layers.attention.index_topk_share import IndexTopKShareState
-from decoupled_engine.srt.layers.attention.qsa.config import parse_qsa_profile
-from decoupled_engine.srt.layers.attention.qwen_sparse_attn_backend import (
-    QSAMTPSharedSparseIndices,
-    QwenSparseAttnBackend,
-    QwenSparseMultiStepDraftBackend,
-)
 from decoupled_engine.srt.layers.attention.triton_backend import TritonAttnBackend
+
+EAGLEDraftExtendNpuGraphRunner = EAGLEDraftNpuGraphRunner = NPUGraphRunner = None
+
+
+def parse_qsa_profile(*_args, **_kwargs):
+    return None
+
+
+QSAMTPSharedSparseIndices = QwenSparseAttnBackend = QwenSparseMultiStepDraftBackend = type(
+    "_DisabledQSA", (), {}
+)
 from decoupled_engine.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from decoupled_engine.srt.layers.attention.trtllm_mla_backend import (
     TRTLLMMLABackend,

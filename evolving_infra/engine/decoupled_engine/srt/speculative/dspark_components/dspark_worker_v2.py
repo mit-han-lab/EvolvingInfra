@@ -54,6 +54,7 @@ from decoupled_engine.srt.speculative.dspark_components.dspark_config import (
 )
 from decoupled_engine.srt.speculative.dspark_components.dspark_deferred_commit import (
     DeferredContextCommit,
+    OverlappedCommitKvProj,
     defer_context_kv_refusal,
 )
 from decoupled_engine.srt.speculative.dspark_components.dspark_draft import (
@@ -84,12 +85,16 @@ from decoupled_engine.srt.speculative.dspark_components.dspark_synthetic_oracle 
     solve_chain_accept_prob,
 )
 from decoupled_engine.srt.speculative.dspark_components.dspark_verify import (
+    BLOCKWISE_TOP_K_MAX,
     CommitInjectCtx,
     DsparkVerifyEpilogue,
     TargetVerifyExecutor,
     target_model_type,
     target_uses_fused_argmax,
     verify_logits_adjustments_are_noop,
+)
+from decoupled_engine.srt.speculative.dspark_components.online_mtp_varlen import (
+    OnlineRuntimeProbe,
 )
 from decoupled_engine.srt.speculative.spec_sampling_mask import (
     SpeculativeSamplingMaskCapture,
@@ -172,6 +177,7 @@ class DSparkWorkerV2(BaseSpecWorker):
     num_folded_verify_ids_steps = 0
     num_relayed_in_graph_steps = 0
     _verify_inputs_ready = None
+    _online_runtime_probe = None
 
     def weight_update_runners(self) -> list[tuple[str, "ModelRunner"]]:
         return [("draft", self.draft_model_runner)] if self._hosts_draft else []
@@ -409,10 +415,37 @@ class DSparkWorkerV2(BaseSpecWorker):
             and not get_parallel().attn_dp_enabled
             and get_parallel().pp_size == 1
         )
+        dp_sampling_accept_graph = bool(
+            envs.SGLANG_OPT_DSV41_DP_SAMPLING_ACCEPT_GRAPH.get()
+            and target_is_dsv41
+            and (
+                self._verify_planner.mode_value == "static"
+                or self._verify_planner.dynamic_ragged_enabled
+            )
+            and self._draft_is_moe
+            and get_parallel().attn_dp_enabled
+            and get_parallel().attn_tp_size == 1
+            and get_parallel().pp_size == 1
+            and is_cuda()
+        )
+        self._online_runtime_probe = (
+            OnlineRuntimeProbe(self._verify_planner.online_mtp_planner)
+            if self._verify_planner.online_mtp_enabled
+            and self._verify_planner.online_mtp_planner is not None
+            and is_cuda()
+            else None
+        )
         # ROCm (V4.1 target only): inside a HIP graph the accept-site TP broadcasts
         # need the group's pynccl communicator
         if (
-            (self._verify_planner.is_compact_mode or static_epilogue_supported)
+            (
+                (
+                    self._verify_planner.is_compact_mode
+                    and not get_parallel().attn_dp_enabled
+                )
+                or static_epilogue_supported
+                or dp_sampling_accept_graph
+            )
             and self._decode_graph_allowed
             and (is_cuda() or (is_cuda_alike() and target_is_dsv41))
         ):
@@ -434,6 +467,8 @@ class DSparkWorkerV2(BaseSpecWorker):
                     static_epilogue_supported
                     and envs.SGLANG_OPT_DSV41_DSPARK_POST_FOLD.get()
                 ),
+                capture_io_only=dp_sampling_accept_graph
+                and not static_epilogue_supported,
                 commit_ctx=CommitInjectCtx(
                     draft_model=self.draft_model,
                     block_pos_offsets=self._block_pos_offsets,
@@ -449,6 +484,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                             )
                         )
                         if envs.SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH.get()
+                        or dp_sampling_accept_graph
                         else None
                     ),
                 ),
@@ -457,10 +493,12 @@ class DSparkWorkerV2(BaseSpecWorker):
                 self._verify_epilogue.capture_hook
             )
             if (
-                envs.SGLANG_OPT_DSV41_SAMPLING_ACCEPT_GRAPH.get()
-                and static_epilogue_supported
-                and is_cuda()
-            ):
+                (
+                    envs.SGLANG_OPT_DSV41_SAMPLING_ACCEPT_GRAPH.get()
+                    and static_epilogue_supported
+                )
+                or dp_sampling_accept_graph
+            ) and is_cuda():
                 self._sampling_accept_graph = DsparkSamplingAcceptGraph(
                     epilogue=self._verify_epilogue,
                     resolve_draft_sampler=lambda: self._draft_sampler,
@@ -469,6 +507,9 @@ class DSparkWorkerV2(BaseSpecWorker):
                     block_verification=get_spec().speculative_use_block_verification,
                     device=self.device,
                     rejection_noise=self._rejection_noise,
+                    support_top_k=dp_sampling_accept_graph,
+                    overlap_commit_kv=dp_sampling_accept_graph
+                    and envs.SGLANG_OPT_DSV41_OVERLAP_COMMIT_KV_PROJ.get(),
                 )
 
         oracle_accept_rate = server_args.synthetic_oracle_dspark_accept_rate
@@ -499,6 +540,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 f"{self._simulate_acc_len}."
             )
 
+        self._overlap_commit_kv = self._maybe_build_overlap_commit_kv()
         self._verify_executor = TargetVerifyExecutor(
             target_worker=self.target_worker,
             gamma=self.gamma,
@@ -511,6 +553,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             simulated_correct_len=self._simulated_correct_len,
             block_verification=get_spec().speculative_use_block_verification,
             rejection_noise=self._rejection_noise,
+            overlap_commit_kv=self._overlap_commit_kv,
         )
 
         self._forced_budget_frac: Optional[float] = None
@@ -631,6 +674,148 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
             if commit is not None:
                 commit.disarm()
+            if is_cuda():
+                self._prewarm_commit_kv_proj()
+        if self._verify_planner.dynamic_ragged_enabled and is_cuda():
+            self._prewarm_rp_topt_triton_kernels()
+
+    def _prewarm_commit_kv_proj(self) -> None:
+        """Warm ``draft_model.project_commit_kv`` (``main_proj`` + ``CommitKvProj``)
+        at startup before serving begins. ``project_commit_kv`` runs eagerly on a
+        side stream outside both Target and Draft CUDA graph capture, so without
+        this warmup ``main_proj`` (e.g. N=5120, K=15360) would skip DeepGEMM's
+        startup M-sweep pre-compilation and stall live decode with nvcc compiles
+        as batch size ramps."""
+        draft_model = getattr(self, "draft_model", None)
+        if draft_model is None or not hasattr(draft_model, "project_commit_kv"):
+            return
+        stages = getattr(draft_model, "stages", None)
+        if not stages or not hasattr(stages[0], "main_proj"):
+            return
+        main_proj = stages[0].main_proj
+        in_features = getattr(main_proj, "input_size", None)
+        if not in_features and hasattr(main_proj, "weight"):
+            in_features = int(main_proj.weight.shape[1])
+        if not in_features:
+            return
+        pool = getattr(self.draft_model_runner, "token_to_kv_pool", None)
+        if pool is None:
+            return
+        dtype = getattr(self.draft_model_runner, "dtype", torch.bfloat16)
+        dummy = torch.zeros((16, int(in_features)), dtype=dtype, device=self.device)
+        with torch.inference_mode():
+            draft_model.project_commit_kv(main_hidden=dummy, pool=pool)
+        torch.cuda.synchronize()
+        if get_parallel().tp_rank == 0:
+            logger.info(
+                "Pre-warmed DSpark project_commit_kv (main_proj K=%d, rows=16).",
+                int(in_features),
+            )
+
+    def _prewarm_rp_topt_triton_kernels(self) -> None:
+        """Pre-compile rp_topt's ragged-verify Triton kernels at startup so the
+        first pruned serving batch never pays 1+ s of cold JIT stalls."""
+        import triton
+
+        from decoupled_engine.kernels.ops.speculative.cache_locs import (
+            assign_extend_cache_locs_func,
+        )
+        from decoupled_engine.kernels.ops.speculative.dspark.dspark_schedule import (
+            ScheduleVerifyLensTopk,
+        )
+        from decoupled_engine.kernels.ops.speculative.dspark.dspark_verify_window import (
+            _ragged_finalize_kernel,
+            compact_row_index_triton,
+            compact_verify_ids_triton,
+            scatter_compact_to_strided_into,
+        )
+        from decoupled_engine.srt.speculative.ragged_verify import RaggedVerifyLayout
+
+        dev = self.device
+        stride = self.verify_num_draft_tokens
+        gamma = self.gamma
+        req_to_token = self.model_runner.req_to_token_pool.req_to_token
+        max_bs = max(get_exec().graph.cuda_graph_config.decode.bs)
+        warm_sizes = sorted({b for b in (17, 32, 36, 64, 128) if b <= max_bs} | {min(max_bs, 32)})
+        for bs in warm_sizes:
+            padded_total = max(bs * 4, 64)
+            for conf_dt in (torch.float32, torch.bfloat16):
+                conf = torch.full((bs, gamma), 0.7, dtype=conf_dt, device=dev)
+                vl = ScheduleVerifyLensTopk.execute(
+                    confidence=conf,
+                    budget=min(bs * 3, bs * gamma),
+                    cfg=self._verify_planner._schedule_cfg,
+                ).to(device=dev, dtype=torch.int32)
+            req_id, within, _valid = compact_row_index_triton(
+                verify_lens=vl, padded_total=padded_total, device=dev
+            )
+            zeros_i32 = torch.zeros(bs, dtype=torch.int32, device=dev)
+            ones_i32 = torch.ones(bs, dtype=torch.int32, device=dev)
+            real_cl = assign_extend_cache_locs_func(
+                req_pool_indices=zeros_i32,
+                req_to_token=req_to_token,
+                start_offset=zeros_i32,
+                end_offset=ones_i32,
+                batch_size=bs,
+                draft_token_num=stride,
+                device=dev,
+            )
+            prefix_i64 = torch.zeros(bs, dtype=torch.int64, device=dev)
+            pos_out = torch.empty(padded_total, dtype=torch.int64, device=dev)
+            cl_out = torch.empty(padded_total, dtype=real_cl.dtype, device=dev)
+            BLOCK = 256
+            _ragged_finalize_kernel[(triton.cdiv(padded_total, BLOCK),)](
+                req_id,
+                within,
+                prefix_i64,
+                real_cl,
+                pos_out,
+                cl_out,
+                bs,
+                padded_total,
+                real_cl.shape[0],
+                BLOCK=BLOCK,
+            )
+            dummy_layout = RaggedVerifyLayout.from_verify_lens_device(
+                verify_lens=vl, graph_num_tokens=padded_total
+            )
+            dbi = torch.zeros((bs, gamma), dtype=torch.int64, device=dev)
+            dtok = torch.zeros((bs, gamma), dtype=torch.int64, device=dev)
+            compact_verify_ids_triton(
+                draft_block_ids=dbi,
+                draft_tokens=dtok,
+                layout=dummy_layout,
+                device=dev,
+            )
+        vl8 = torch.full((8,), min(4, stride), dtype=torch.int32, device=dev)
+        for dt in (torch.bfloat16, torch.float32):
+            comp = torch.zeros((32, 1024), dtype=dt, device=dev)
+            out = torch.empty((8 * stride, 1024), dtype=dt, device=dev)
+            scatter_compact_to_strided_into(
+                compact=comp, verify_lens=vl8, out=out, stride=stride, fill_value=0.0
+            )
+        if envs.SGLANG_OPT_DSV41_COMPACT_RAGGED_ACCEPT.get():
+            from decoupled_engine.kernels.ops.speculative.dspark.commit_swa import (
+                build_compact_row_map,
+                committed_ring_swa_locations_compact,
+                committed_swa_locations_compact,
+            )
+
+            vl_w = torch.full((min(max_bs, 32),), min(4, stride), dtype=torch.int32, device=dev)
+            es_w, r2r_w, rwin_w = build_compact_row_map(vl_w, int(vl_w.sum().item()) + 16)
+            m_w = r2r_w.shape[0]
+            cl_w = torch.zeros((m_w,), dtype=torch.int64, device=dev)
+            pos_w = torch.zeros((m_w,), dtype=torch.int64, device=dev)
+            req_w = torch.zeros((vl_w.shape[0],), dtype=torch.int64, device=dev)
+            map_w = torch.zeros((16,), dtype=torch.int32, device=dev)
+            committed_swa_locations_compact(cl_w, map_w, vl_w, r2r_w, rwin_w)
+            committed_ring_swa_locations_compact(req_w, pos_w, vl_w, r2r_w, rwin_w, 64)
+        torch.cuda.synchronize()
+        if get_parallel().tp_rank == 0:
+            logger.info(
+                "Pre-warmed rp_topt ragged-verify Triton kernels for bs=%s.",
+                warm_sizes,
+            )
 
     def _defer_context_kv_eligible(self, static_epilogue_supported: bool) -> bool:
         """SGLANG_DSPARK_DEFER_CONTEXT_KV: only where nothing moves or reads draft KV
@@ -682,6 +867,22 @@ class DSparkWorkerV2(BaseSpecWorker):
     def _deferred_commit(self):
         epilogue = self._verify_epilogue
         return None if epilogue is None else epilogue.deferred_commit
+
+    def _maybe_build_overlap_commit_kv(self) -> Optional[OverlappedCommitKvProj]:
+        if not envs.SGLANG_OPT_DSV41_OVERLAP_COMMIT_KV_PROJ.get():
+            return None
+        if (
+            self._deferred_commit() is not None
+            or not self._draft_is_moe
+            or not is_cuda()
+            or not hasattr(self.draft_model, "project_commit_kv")
+            or not hasattr(self.draft_model, "store_commit_kv")
+        ):
+            return None
+        return OverlappedCommitKvProj(
+            device=self.device,
+            kv_injector=self._kv_injector,
+        )
 
     def _wire_deferred_commit(self, commit) -> None:
         """Draft side of SGLANG_DSPARK_DEFER_CONTEXT_KV: the draft graph forks the
@@ -902,14 +1103,23 @@ class DSparkWorkerV2(BaseSpecWorker):
         return batch_output
 
     def _idle_verify_ragged_layout(self, batch: ScheduleBatch):
-        if batch.global_num_tokens is None or not self._verify_planner.is_compact_mode:
+        if (
+            batch.global_num_tokens is None
+            or not self._verify_planner.is_compact_mode
+            or self._verify_planner.dynamic_ragged_enabled
+        ):
             return None
         global_bs = max(batch.global_num_tokens)
         if global_bs <= 0:
             return None
+        dp_tier = (
+            self._verify_planner.rp_topt_tier_num_tokens(global_bs)
+            if self._verify_planner.rp_topt_enabled
+            else self._dp_verify_tier_num_tokens(batch)
+        )
         return idle_ragged_layout(
             tier_num_reqs=global_bs,
-            dp_tier_num_tokens=self._dp_verify_tier_num_tokens(batch),
+            dp_tier_num_tokens=dp_tier,
             device=self.device,
             verify_num_draft_tokens=self.verify_num_draft_tokens,
             model_runner=self.model_runner,
@@ -1024,6 +1234,9 @@ class DSparkWorkerV2(BaseSpecWorker):
         prefix_lens = batch.seq_lens
 
         self._observers.begin_step()
+        probe = self._online_runtime_probe
+        if probe is not None:
+            probe.drain_completed()
 
         target_model = self.target_worker.model_runner.model
         anchor_ids = (
@@ -1071,6 +1284,11 @@ class DSparkWorkerV2(BaseSpecWorker):
             self._begin_simulated_step_ahead(
                 bs=bs, simulate_bonus_sampling_info=simulate_bonus_sampling_info
             )
+        draft_start_evt = draft_end_evt = None
+        if probe is not None:
+            draft_start_evt = probe.make_event()
+            draft_end_evt = probe.make_event()
+            draft_start_evt.record()
         with self._draft_context(), self._observers.segment(InfoSegment.DRAFT):
             proposal = self._proposer.propose(
                 batch=batch,
@@ -1082,6 +1300,8 @@ class DSparkWorkerV2(BaseSpecWorker):
                 sampling_info=sampling_info,
                 anchor_prepared=anchor_ids is not None,
             )
+        if draft_end_evt is not None:
+            draft_end_evt.record()
         if self._verify_inputs_ready is not None:
             self._stage_target_verify_metadata(
                 batch=batch,
@@ -1103,6 +1323,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             req_pool_indices=batch.req_pool_indices,
         )
 
+        dp_tier_tokens = self._dp_verify_tier_num_tokens(batch)
         layout = self._verify_planner.schedule_layout(
             req_pool_indices=batch.req_pool_indices,
             prefix_lens=prefix_lens,
@@ -1110,7 +1331,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             confidence=confidence,
             budget=verify_token_budget,
             global_num_reqs=global_num_reqs,
-            dp_tier_num_tokens=self._dp_verify_tier_num_tokens(batch),
+            dp_tier_num_tokens=dp_tier_tokens,
         )
         run_compact = self._verify_planner.should_run_compact(layout=layout)
 
@@ -1159,6 +1380,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         # the cuda graph off its own buffers, where the mask below never lands.
         fold_eligible = (
             self._verify_executor.verify_epilogue is not None
+            and not self._verify_executor.verify_epilogue.capture_io_only
             and proposal.folded
             # The epilogue's in-graph accept is greedy (AcceptGreedy);
             # sampling batches must take the eager accept path even when the
@@ -1185,6 +1407,32 @@ class DSparkWorkerV2(BaseSpecWorker):
                     ),
                 )
         prepare_mamba_track_for_verify(batch)
+        verify_start_evt = verify_end_evt = None
+        if probe is not None and run_compact and layout is not None:
+            verify_start_evt = probe.make_event()
+            verify_end_evt = probe.make_event()
+        allow_compact_accept = bool(
+            run_compact
+            and layout is not None
+            and not layout.is_uniform_full
+            and envs.SGLANG_OPT_DSV41_COMPACT_RAGGED_ACCEPT.get()
+            and self._verify_planner.dynamic_ragged_enabled
+            and not fold_eligible
+            and self._sampling_graph_eligible(
+                batch=batch,
+                proposal_folded=proposal.folded,
+                sampling_info=sampling_info,
+                simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+                draft_input=draft_input,
+            )
+            and self._rejection_noise is not None
+            and not get_spec().speculative_use_block_verification
+            and (
+                sampling_info is None
+                or getattr(sampling_info, "sampling_mask_batch_indices", None) is None
+            )
+            and not self._observers.needs_strided_target_logits
+        )
         with self._observers.segment(InfoSegment.TARGET_VERIFY):
             if run_compact:
                 target_verify, hidden_strided = self._verify_executor.run_compact(
@@ -1197,6 +1445,10 @@ class DSparkWorkerV2(BaseSpecWorker):
                     sampling_info=sampling_info,
                     verify_window=verify_window,
                     inject_gate=fold_eligible,
+                    verify_ids_2d=verify_ids_2d,
+                    verify_start_evt=verify_start_evt,
+                    verify_end_evt=verify_end_evt,
+                    allow_compact_accept=allow_compact_accept,
                 )
             else:
                 if (
@@ -1214,6 +1466,10 @@ class DSparkWorkerV2(BaseSpecWorker):
                 hidden_strided = None
         logits_output = target_verify.logits_output
         can_run_cuda_graph = target_verify.can_run_cuda_graph
+        accept_start_evt = accept_end_evt = None
+        if probe is not None and verify_end_evt is not None and can_run_cuda_graph:
+            accept_start_evt = verify_end_evt
+            accept_end_evt = probe.make_event()
         if batch.has_grammar:
             # run_compact scatters its rows back to (bs * chain_len), so the mask
             # lines up with the logits on both verify paths.
@@ -1237,102 +1493,233 @@ class DSparkWorkerV2(BaseSpecWorker):
         if (
             not folded_accept
             and can_run_cuda_graph
-            and not run_compact
             and self._sampling_graph_eligible(
                 batch=batch,
                 proposal_folded=proposal.folded,
                 sampling_info=sampling_info,
                 simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+                draft_input=draft_input,
             )
         ):
-            region_accept = self._sampling_accept_graph.run(
-                bs=bs, target_logits=logits_output.next_token_logits
+            target_runner = self.target_worker.model_runner.decode_cuda_graph_runner
+            if not run_compact:
+                replayed_graph_bs = (
+                    getattr(target_runner, "bs", None)
+                    if target_runner is not None
+                    else None
+                )
+                draft_cache_loc = (
+                    self._kv_injector.ids_for(verify_window.kv_loc_plan)
+                    if self.draft_model_runner.kv_index_translator.is_translating
+                    or self.target_worker.model_runner.kv_index_translator.is_translating
+                    else None
+                )
+                with self._draft_context():
+                    region_accept = self._sampling_accept_graph.run(
+                        bs=bs,
+                        target_logits=logits_output.next_token_logits,
+                        target_hidden=logits_output.hidden_states,
+                        sampling_info=sampling_info,
+                        draft_input=draft_input,
+                        replayed_graph_bs=replayed_graph_bs,
+                        draft_cache_loc=draft_cache_loc,
+                    )
+            elif self._verify_planner.dynamic_ragged_enabled and layout is not None:
+                if self._verify_executor._last_verify_was_compact:
+                    cap_slots = (
+                        target_runner._ragged_capture_slots(layout.graph_num_tokens)
+                        if target_runner is not None
+                        else bs
+                    )
+                    if (
+                        self.draft_model_runner.kv_index_translator.is_translating
+                        or self.target_worker.model_runner.kv_index_translator.is_translating
+                    ):
+                        compact_cache_loc = self._kv_injector.ids_for(
+                            verify_window.kv_loc_plan,
+                            cols=self._verify_executor._last_compact_window_index,
+                        )
+                    else:
+                        compact_cache_loc = self._verify_executor._last_compact_cache_loc
+                    with self._draft_context():
+                        region_accept = self._sampling_accept_graph.run_ragged_compact(
+                            bs=bs,
+                            graph_bs=cap_slots,
+                            num_tokens=layout.graph_num_tokens,
+                            verify_ids_2d=verify_ids_2d,
+                            prefix_lens=prefix_lens,
+                            req_pool_indices=batch.req_pool_indices,
+                            compact_positions=self._verify_executor._last_compact_positions,
+                            compact_cache_loc=compact_cache_loc,
+                            verify_lens=layout.verify_lens,
+                            target_logits_buf=self._verify_executor._last_compact_logits_buf,
+                            target_hidden_buf=self._verify_executor._last_compact_hidden_buf,
+                            sampling_info=sampling_info,
+                            draft_input=draft_input,
+                        )
+                else:
+                    capture_bs = (
+                        getattr(target_runner, "capture_bs", None)
+                        if target_runner is not None
+                        else None
+                    )
+                    cache_loc = self._kv_injector.ids_for(verify_window.kv_loc_plan)
+                    with self._draft_context():
+                        region_accept = self._sampling_accept_graph.run_ragged(
+                            bs=bs,
+                            verify_ids_2d=verify_ids_2d,
+                            prefix_lens=prefix_lens,
+                            req_pool_indices=batch.req_pool_indices,
+                            positions_2d=verify_window.positions_2d,
+                            cache_loc=cache_loc,
+                            verify_lens=layout.verify_lens,
+                            target_logits_buf=self._verify_executor._last_compact_logits_buf,
+                            target_hidden_buf=self._verify_executor._last_compact_hidden_buf,
+                            sampling_info=sampling_info,
+                            draft_input=draft_input,
+                            capture_bs=capture_bs,
+                        )
+        if (
+            run_compact
+            and layout is not None
+            and region_accept is None
+            and self._verify_executor._last_verify_was_compact
+        ):
+            hidden_strided = self._verify_executor.materialize_strided_from_compact(
+                layout=layout,
+                logits_output=logits_output,
+                sampling_info=sampling_info,
             )
         # The accept and its commits ran in a graph: the verify graph's fold or the
         # sampling-accept region replayed right after it.
         graph_accept = folded_accept or region_accept is not None
-        if region_accept is not None:
-            epilogue.note_static_verify(bs)
-            accept = region_accept
-        else:
-            accept = self._verify_executor.accept_and_finalize(
-                folded_accept=folded_accept,
-                bs=bs,
-                verify_ids_2d=verify_ids_2d,
-                target_logits=logits_output.next_token_logits,
-                draft_block=draft_block,
-                sampling_info=sampling_info,
-                draft_input=draft_input,
-                layout=layout,
-                prefix_lens=prefix_lens,
-                draft_tokens=draft_tokens,
-                simulate_bonus_sampling_info=simulate_bonus_sampling_info,
-                oracle_markers=oracle_markers,
+        overlap_started = False
+        if (
+            not graph_accept
+            and self._overlap_commit_kv is not None
+            and (
+                (run_compact and hidden_strided is not None)
+                or (not run_compact and logits_output.hidden_states is not None)
             )
-        engram_in_graph = (
-            folded_accept and not run_compact and epilogue.folds_engram_commit
-        ) or (
-            region_accept is not None and self._sampling_accept_graph.committed_engram
-        )
-        # The static verify graph committed the engram history when it folded the accept.
-        if not engram_in_graph:
-            self.model_runner.ngram_embedding_manager.update_after_verify(
-                verify_ids_2d=verify_ids_2d,
-                req_pool_indices=batch.req_pool_indices,
-                commit_lens=accept.commit_lens,
-            )
-        sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
-            sampling_info,
-            next_token_logits=logits_output.next_token_logits,
-            draft_input=draft_input,
-            draft_token_num=self.verify_num_draft_tokens,
-            bs=bs,
-            greedy_mask=draft_block.greedy_mask,
-        )
-        if sampling_mask_capture is not None:
-            logits_output.sampling_mask_output = sampling_mask_capture.build_output(
-                out_tokens=accept.out_tokens,
-                commit_lens=accept.commit_lens,
-            )
-        if batch.return_logprob:
-            compute_spec_logprobs(
-                batch,
-                logits_output,
-                accept.out_tokens.reshape(-1),
-                chain_stride=self.verify_num_draft_tokens,
-            )
-
-        relay = self._future_relay_in_graph(
-            run_compact=run_compact, folded_accept=graph_accept
-        )
-        if relay is not None:
-            relay.published_seq_lens = accept.new_seq_lens
-        if on_publish is not None:
-            if confidence is not None:
-                on_publish(accept.new_seq_lens, confidence=confidence)
+        ):
+            with self._draft_context():
+                overlap_started = self._overlap_commit_kv.start(
+                    hidden_strided
+                    if run_compact
+                    else logits_output.hidden_states[: bs * self.verify_num_draft_tokens]
+                )
+        try:
+            if region_accept is not None:
+                epilogue.note_static_verify(bs)
+                accept = region_accept
             else:
-                on_publish(accept.new_seq_lens)
-
-        self._commit_target_mamba_states_after_verify(
-            batch=batch,
-            seq_lens_pre_verify=prefix_lens,
-            seq_lens_post_verify=accept.new_seq_lens,
-            commit_lens=accept.commit_lens,
-        )
-
-        folded_commit = graph_accept and epilogue.folds_commit
-        # Consume in this step: every decode graph size shares one aux output,
-        # which the next target forward overwrites (resolve_aux_hidden_states_width).
-        if not folded_commit:
-            self._verify_executor.commit_hidden(
-                batch=batch,
-                layout=layout,
-                hidden_strided=hidden_strided,
-                verify_window=verify_window,
-                logits_output=logits_output,
-                commit_lens=accept.commit_lens,
+                accept = self._verify_executor.accept_and_finalize(
+                    folded_accept=folded_accept,
+                    bs=bs,
+                    verify_ids_2d=verify_ids_2d,
+                    target_logits=logits_output.next_token_logits,
+                    draft_block=draft_block,
+                    sampling_info=sampling_info,
+                    draft_input=draft_input,
+                    layout=layout,
+                    prefix_lens=prefix_lens,
+                    draft_tokens=draft_tokens,
+                    simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+                    oracle_markers=oracle_markers,
+                )
+            engram_in_graph = (
+                folded_accept and not run_compact and epilogue.folds_engram_commit
+            ) or (
+                region_accept is not None
+                and self._sampling_accept_graph.committed_engram
+            )
+            # The static verify graph committed the engram history when it folded the accept.
+            if not engram_in_graph:
+                self.model_runner.ngram_embedding_manager.update_after_verify(
+                    verify_ids_2d=verify_ids_2d,
+                    req_pool_indices=batch.req_pool_indices,
+                    commit_lens=accept.commit_lens,
+                )
+            sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
+                sampling_info,
+                next_token_logits=logits_output.next_token_logits,
+                draft_input=draft_input,
+                draft_token_num=self.verify_num_draft_tokens,
                 bs=bs,
-                run_compact=run_compact,
+                greedy_mask=draft_block.greedy_mask,
+            )
+            if sampling_mask_capture is not None:
+                logits_output.sampling_mask_output = sampling_mask_capture.build_output(
+                    out_tokens=accept.out_tokens,
+                    commit_lens=accept.commit_lens,
+                )
+            if batch.return_logprob:
+                compact_logprobs = (
+                    run_compact
+                    and layout is not None
+                    and self._verify_executor._last_verify_was_compact
+                )
+                compute_spec_logprobs(
+                    batch,
+                    logits_output,
+                    accept.out_tokens.reshape(-1),
+                    chain_stride=self.verify_num_draft_tokens,
+                    chain_extend_start_loc=(
+                        layout.extend_start_loc if compact_logprobs else None
+                    ),
+                    chain_verify_lens=(
+                        layout.verify_lens if compact_logprobs else None
+                    ),
+                )
+
+            relay = self._future_relay_in_graph(
+                run_compact=run_compact, folded_accept=graph_accept
+            )
+            if relay is not None:
+                relay.published_seq_lens = accept.new_seq_lens
+            if on_publish is not None:
+                if confidence is not None:
+                    on_publish(accept.new_seq_lens, confidence=confidence)
+                else:
+                    on_publish(accept.new_seq_lens)
+
+            self._commit_target_mamba_states_after_verify(
+                batch=batch,
+                seq_lens_pre_verify=prefix_lens,
+                seq_lens_post_verify=accept.new_seq_lens,
+                commit_lens=accept.commit_lens,
+            )
+
+            folded_commit = graph_accept and epilogue.folds_commit
+            # Consume in this step: every decode graph size shares one aux output,
+            # which the next target forward overwrites (resolve_aux_hidden_states_width).
+            if not folded_commit:
+                self._verify_executor.commit_hidden(
+                    batch=batch,
+                    layout=layout,
+                    hidden_strided=hidden_strided,
+                    verify_window=verify_window,
+                    logits_output=logits_output,
+                    commit_lens=accept.commit_lens,
+                    bs=bs,
+                    run_compact=run_compact,
+                    can_run_cuda_graph=can_run_cuda_graph,
+                )
+        finally:
+            if overlap_started:
+                self._overlap_commit_kv.discard()
+        if accept_end_evt is not None and probe is not None and layout is not None:
+            accept_end_evt.record()
+            probe.record_step(
+                num_seqs=bs,
+                graph_size=layout.graph_num_tokens,
+                draft_start=draft_start_evt,
+                draft_end=draft_end_evt,
+                verify_start=verify_start_evt,
+                verify_end=verify_end_evt,
+                accept_start=accept_start_evt,
+                accept_end=accept_end_evt,
+                dp_max_graph_tokens=int(dp_tier_tokens or 0),
             )
         logits_output.hidden_states = None
 
@@ -1389,20 +1776,33 @@ class DSparkWorkerV2(BaseSpecWorker):
         proposal_folded: bool,
         sampling_info,
         simulate_bonus_sampling_info,
+        draft_input=None,
     ) -> bool:
         """An all-sampled static step the sampling-accept region reproduces exactly."""
-        return (
-            self._sampling_accept_graph is not None
-            and proposal_folded
-            and self._verify_planner.mode_value == "static"
-            and sampling_info is not None
-            and not sampling_info.is_any_greedy
-            and not sampling_info.need_top_k_sampling
-            and not sampling_info.need_top_p_sampling
-            and verify_logits_adjustments_are_noop(sampling_info)
-            and simulate_bonus_sampling_info is None
-            and not batch.has_grammar
-        )
+        if (
+            self._sampling_accept_graph is None
+            or not proposal_folded
+            or (
+                self._verify_planner.mode_value != "static"
+                and not self._verify_planner.dynamic_ragged_enabled
+            )
+            or sampling_info is None
+            or sampling_info.is_any_greedy
+            or sampling_info.need_top_p_sampling
+            or not verify_logits_adjustments_are_noop(sampling_info)
+            or simulate_bonus_sampling_info is not None
+            or batch.has_grammar
+        ):
+            return False
+        if sampling_info.need_top_k_sampling:
+            return bool(
+                self._sampling_accept_graph._support_top_k
+                and draft_input is not None
+                and self._rejection_noise is not None
+                and not get_spec().speculative_use_block_verification
+                and int(draft_input.max_top_k) <= BLOCKWISE_TOP_K_MAX
+            )
+        return True
 
     def _future_relay_in_graph(self, *, run_compact: bool, folded_accept: bool):
         """The FutureMap relay this step's static graph already scattered into

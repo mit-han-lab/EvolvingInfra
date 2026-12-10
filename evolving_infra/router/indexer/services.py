@@ -22,6 +22,43 @@ import sys
 import time
 import urllib.request
 
+# Query adapter processes (deployment key "query_processes").
+QUERY_PROCESSES = 8
+# Each event bridge binds OS-assigned loopback ports (ZMQ's wildcard port): a fixed port can be held by
+# another process on the host when the bridge starts, and one bridge that cannot bind stops the whole
+# directory. The bridge reports the endpoints it bound in its stats file.
+BRIDGE_ENDPOINT = "tcp://127.0.0.1:*"
+
+
+def bridge_endpoints(stats_path, healthy, timeout_s=90.0, poll_s=0.05):
+    """The (pub, replay) endpoints one event bridge bound, from its ready stats.
+
+    Args:
+        stats_path: The bridge's --stats-file. kv_event_bridge.py writes it with state "ready" and the
+            bound endpoints once both sockets are bound, or with state "failed".
+        healthy: Liveness check of the supervisor's children; raises when one has exited.
+        timeout_s: Start-up deadline.
+        poll_s: Interval between reads.
+
+    Returns:
+        The bound pub and replay endpoints. Raises RuntimeError when the bridge failed (or a child
+        exited), TimeoutError after the deadline.
+    """
+    deadline = time.monotonic() + timeout_s
+    while True:
+        healthy()
+        try:
+            stats = json.loads(Path(stats_path).read_text())
+        except (OSError, ValueError):
+            stats = {}  # not written yet
+        if stats.get("state") == "ready":
+            return stats["downstream_pub"], stats["downstream_replay"]
+        if stats.get("state") == "failed":
+            raise RuntimeError(f"event bridge failed to start: see {Path(stats_path).name} and its log")
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"event bridge not ready after {timeout_s:g} s: {stats_path}")
+        time.sleep(poll_s)
+
 
 def request(url, body=None):
     """Send one JSON request to a local directory service.
@@ -61,8 +98,9 @@ def run(cfg, output):
     eagle = cfg.get("eagle")
     if type(eagle) is not bool or cfg["block_size"] <= 0:
         raise ValueError("the deployment needs a boolean eagle flag and a positive block size")
+    # The bridges' ports are OS-assigned (BRIDGE_ENDPOINT); bridge_pub_port / bridge_replay_port, if a
+    # deployment still gives them, are not used.
     ports = [cfg["indexer_port"], cfg["query_port"]]
-    ports += [w[k] for w in workers for k in ("bridge_pub_port", "bridge_replay_port")]
     if len(set(ports)) != len(ports) or any(type(p) is not int or not 0 < p < 65536 for p in ports):
         raise ValueError("local service ports must be unique and in 1..65535")
     output.mkdir(parents=True, exist_ok=True)
@@ -123,26 +161,35 @@ def run(cfg, output):
                 time.sleep(0.2)
 
     try:
-        registrations = []
+        bridges = []
         for worker in workers:
-            pub = f"tcp://127.0.0.1:{worker['bridge_pub_port']}"
-            replay = f"tcp://127.0.0.1:{worker['bridge_replay_port']}"
             name = f"bridge-{worker['instance_id']}"
+            stats = output / f"{name}-stats.json"
+            stats.unlink(missing_ok=True)  # only this bridge's own ready stats count
             spawn(name, ["-m", "evolving_infra.router.indexer.kv_event_bridge",
                          "--upstream-pub", worker["events_endpoint"],
                          "--upstream-replay", worker["replay_endpoint"],
-                         "--downstream-pub", pub, "--downstream-replay", replay,
+                         "--downstream-pub", BRIDGE_ENDPOINT, "--downstream-replay", BRIDGE_ENDPOINT,
                          "--topic", worker.get("topic", ""),
-                         "--stats-file", str(output / f"{name}-stats.json")])
-            registrations.append(dict(instance_id=worker["instance_id"], endpoint=pub,
-                replay_endpoint=replay, model_name=cfg["model_name"], block_size=cfg["block_size"]))
+                         "--stats-file", str(stats)])
+            bridges.append((worker, stats))
         spawn("indexer", ["-m", "dynamo.indexer", "--port", str(cfg["indexer_port"]),
                           "--block-size", str(cfg["block_size"]), "--threads", str(cfg.get("threads", 4))])
+        # The indexer subscribes to the endpoints each bridge bound.
+        registrations = []
+        for worker, stats in bridges:
+            pub, replay = bridge_endpoints(stats, healthy)
+            registrations.append(dict(instance_id=worker["instance_id"], endpoint=pub,
+                replay_endpoint=replay, model_name=cfg["model_name"], block_size=cfg["block_size"]))
         upstream = f"http://127.0.0.1:{cfg['indexer_port']}"
         replies = [dict(request=body, response=retry(upstream + "/register", body)) for body in registrations]
-        spawn("query", ["-m", "evolving_infra.router.indexer.eagle_indexer_query", "--port", str(cfg["query_port"]),
-                        "--upstream", upstream, "--block-size", str(cfg["block_size"]),
-                        "--eagle" if eagle else "--no-eagle"])
+        # One adapter process spends ~10 ms of Python per 100k-token query, and a router gives
+        # up after --kv-indexer-timeout-ms. The processes share query_port (SO_REUSEPORT).
+        for i in range(cfg.get("query_processes", QUERY_PROCESSES)):
+            spawn(f"query-{i}", ["-m", "evolving_infra.router.indexer.eagle_indexer_query",
+                                 "--port", str(cfg["query_port"]), "--upstream", upstream,
+                                 "--block-size", str(cfg["block_size"]),
+                                 "--eagle" if eagle else "--no-eagle", "--reuse-port"])
         query_url = f"http://127.0.0.1:{cfg['query_port']}"
         retry(query_url + "/health")
         temporary = output / "ready.json.tmp"

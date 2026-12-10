@@ -1147,6 +1147,17 @@ class Req(ReqDllmMixin):
         # Full-KV-derived boundary whose SWA window should be inserted after
         # the current prefill pass.
         self.swa_branching_seqlen: Optional[int] = None
+        # SWA branch replay (MatchResult.swa_branch_replay): the matched prefix
+        # has no SWA window. Its first extend sets swa_valid_start to its own
+        # start, the first position whose SWA KV this request's attention reads.
+        # Adapted from DeepInfer csrc/engine/input_metadata/
+        # prepare_tensor_input_v4.cpp (swa_valid_start)@a679bb8.
+        self.swa_branch_replay = False
+        self.swa_valid_start = 0
+        # MatchResult.swa_branch_node: the node ending at the branch point,
+        # FULL on the host tier only. The load-back restores it with the reused
+        # prefix and leaves the request anchored on it (init_load_back).
+        self.swa_branch_node = None
         # An export ending inside an image must retain the SWA window before
         # the image-safe cache boundary, including during its release insert.
         self.swa_export_cache_retain_floor: Optional[int] = None
@@ -1269,6 +1280,9 @@ class Req(ReqDllmMixin):
         # time and used to estimate uncached tokens / sort by longest prefix for
         # load reporting.
         self.num_matched_prefix_tokens = 0
+        # EI, FCFS chunk sharing: its cap matched this waiting request once for
+        # its estimate (SchedulePolicy._match_for_chunk_share).
+        self.chunk_share_matched = False
         # Tokens loaded from storage backend (L3) during prefetch for this request
         self.storage_hit_length = 0
         self.storage_hit_start: Optional[int] = None
@@ -1328,6 +1342,10 @@ class Req(ReqDllmMixin):
         # it is chunked, and decrement whenever chunked request is
         # processed.
         self.inflight_middle_chunks = 0
+        # EI, FCFS chunk sharing's pass allowance (SGLANG_PREFILL_CHUNK_SHARE_ALLOWANCE):
+        # the tokens of other prompts that may still join this request's chunks.
+        # None without the cap.
+        self.chunk_share_left: Optional[float] = None
 
         # For retraction
         self.is_retracted = False
@@ -1679,6 +1697,8 @@ class Req(ReqDllmMixin):
             or self.swa_host_hit_length > 0
             or self.mamba_host_hit_length > 0
             or self.auxiliary_swa_host_hit_length > 0
+            # An SWA branch replay's branch node, past the reused prefix.
+            or self.swa_branch_node is not None
         )
 
     def materialized_host_hit_len(self) -> int:
@@ -2305,10 +2325,12 @@ class Req(ReqDllmMixin):
         self.routed_experts = None
         self.indexer_topk = None
         self.last_node = None
+        self.swa_branch_node = None
         self.kv.cache_protected_len = 0
         self.kv.cache_inserted_len = 0
         self.kv_rotation_base = None
         self.num_matched_prefix_tokens = 0
+        self.chunk_share_matched = False
         self.lock = None
         self.swa_lag_lock = None
         self.swa_branching_seqlen = None
@@ -3141,6 +3163,12 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         seq_lens = [r.extend_end for r in reqs]
         orig_seq_lens = [max(r.extend_end, len(r.origin_input_ids)) for r in reqs]
         prefix_lens = [r.prefix_len for r in reqs]
+        for r in reqs:
+            if r.swa_branch_replay:
+                # The prefix as admitted (after any host load-back) has no SWA
+                # window; ForwardBatch floors this request's windows here.
+                r.swa_valid_start = r.prefix_len
+                r.swa_branch_replay = False
         extend_lens = [r.extend_len for r in reqs]
         extend_logprob_start_lens = [
             compute_extend_logprob_start_len(
@@ -4154,6 +4182,37 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 device=self.device, non_blocking=True
             )
 
+    def _make_filter_keep_indices_device(self, keep_indices: List[int]) -> torch.Tensor:
+        if not envs.SGLANG_OPT_DECODE_FAST_BATCH_PREP.get() or not is_pin_memory_available(
+            self.device
+        ):
+            return torch.tensor(
+                keep_indices,
+                dtype=torch.int64,
+                pin_memory=is_pin_memory_available(self.device),
+            ).to(self.device, non_blocking=True)
+        # 4-slot ring of reusable pinned host buffers eliminates per-finish
+        # cudaHostAlloc/cudaFreeHost churn while keeping 2-step overlap H2D safe.
+        n = len(keep_indices)
+        ring: Optional[List[torch.Tensor]] = getattr(self, "_filter_keep_cpu_ring", None)
+        idx = getattr(self, "_filter_keep_cpu_ring_idx", 0)
+        if ring is None:
+            cap = max(64, n)
+            ring = [
+                torch.empty((cap,), dtype=torch.int64, pin_memory=True)
+                for _ in range(4)
+            ]
+            self._filter_keep_cpu_ring = ring
+        buf = ring[idx]
+        if buf.numel() < n:
+            cap = max(n, buf.numel() * 2)
+            buf = torch.empty((cap,), dtype=torch.int64, pin_memory=True)
+            ring[idx] = buf
+        self._filter_keep_cpu_ring_idx = (idx + 1) & 3
+        view = buf[:n]
+        view.numpy()[:] = keep_indices
+        return view.to(self.device, non_blocking=True)
+
     def filter_batch(
         self,
         reqs_to_exclude: Optional[Union[Req, List[Req]]] = None,
@@ -4165,11 +4224,19 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 reqs_to_exclude = [reqs_to_exclude]
             elif reqs_to_exclude is None:
                 reqs_to_exclude = []
-            keep_indices = [
-                i
-                for i in range(len(self.reqs))
-                if not self.reqs[i].finished() and self.reqs[i] not in reqs_to_exclude
-            ]
+            if reqs_to_exclude and envs.SGLANG_OPT_DECODE_FAST_BATCH_PREP.get():
+                exclude_set = set(reqs_to_exclude)
+                keep_indices = [
+                    i
+                    for i in range(len(self.reqs))
+                    if not self.reqs[i].finished() and self.reqs[i] not in exclude_set
+                ]
+            else:
+                keep_indices = [
+                    i
+                    for i in range(len(self.reqs))
+                    if not self.reqs[i].finished() and self.reqs[i] not in reqs_to_exclude
+                ]
 
         if keep_indices is None or len(keep_indices) == 0:
             # Filter out all requests. Stale tensors are left as-is: is_empty()
@@ -4183,11 +4250,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             # No need to filter
             return
 
-        keep_indices_device = torch.tensor(
-            keep_indices,
-            dtype=torch.int64,
-            pin_memory=is_pin_memory_available(self.device),
-        ).to(self.device, non_blocking=True)
+        keep_indices_device = self._make_filter_keep_indices_device(keep_indices)
 
         if self.model_config.is_encoder_decoder:
             self.encoder_lens = self.encoder_lens[keep_indices_device]
@@ -4391,6 +4454,37 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         if _is_hip and envs.SGLANG_AMD_USE_FLYDSL_MEGA_MOE.get():
             due_this_forward = (self.forward_iter or 0) % eviction_interval == 0
             return lambda req: due_this_forward
+        if (
+            envs.SGLANG_OPT_DECODE_FAST_BATCH_PREP.get()
+            and self.tree_cache.page_size > 1
+            and self.tree_cache.supports_prefix_sharing()
+        ):
+            page_size = self.tree_cache.page_size
+            eff_window = (
+                (max(sliding_window_size, page_size) + page_size - 1) // page_size
+            ) * page_size
+
+            retain_floor_fn = getattr(self.tree_cache, "swa_retain_floor", None)
+
+            def _page_aligned_due(req: Req) -> bool:
+                pre_len = req.seqlen - 1
+                evicted = req.kv.get_evicted_seqlen(ComponentType.SWA)
+                if pre_len - sliding_window_size < evicted + eviction_interval:
+                    return False
+                # Match free_swa_out_of_window_slots exactly: still enter when
+                # swa_dead_lo advances evicted_seqlen, otherwise skip calls whose
+                # page-floored evict_threshold (clamped by retain_floor) frees 0
+                # whole pages.
+                if evicted < req.kv.swa_dead_lo(page_size):
+                    return True
+                evict_threshold = pre_len - eff_window
+                if retain_floor_fn is not None:
+                    retain_floor = retain_floor_fn(req)
+                    if retain_floor is not None and retain_floor < evict_threshold:
+                        evict_threshold = retain_floor
+                return (evict_threshold // page_size) * page_size > evicted
+
+            return _page_aligned_due
         return lambda req: (
             req.seqlen - 1 - sliding_window_size
             >= req.kv.get_evicted_seqlen(ComponentType.SWA) + eviction_interval

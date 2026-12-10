@@ -18,8 +18,10 @@ python -m evolving_infra.router.indexer --config deployment.json --output new-lo
 ```
 
 [dynamo-services.example.json](dynamo-services.example.json) shows the
-deployment file: each worker gives an instance ID, event/replay endpoints, two
-unique local bridge ports and an optional topic. This command does not install
+deployment file: each worker gives an instance ID, event/replay endpoints and an
+optional topic. Each worker's bridge binds two OS-assigned loopback ports and
+writes them to its stats file; the supervisor registers those with the indexer
+(fixed `bridge_pub_port` / `bridge_replay_port` keys are ignored). This command does not install
 Dynamo or start an engine. Check `ready.json` and supervisor liveness together:
 readiness is historical evidence once the supervisor has exited.
 
@@ -28,7 +30,10 @@ startup, which makes the frontend exit when it runs in the same environment.
 
 ## Semantics
 
-The Router queries the adapter at `query_port`. `"eagle"` names the engines'
+The Router queries the adapter at `query_port`. `"query_processes"` adapter
+processes (default 8) share that port through SO_REUSEPORT. One process spends
+about 10 ms of Python per 100k-token query, and a Router gives up on the query
+after `--kv-indexer-timeout-ms` and places by load. `"eagle"` names the engines'
 page hashing: EAGLE overlapping windows (`true`) or plain pages (`false`). The
 adapter hashes `token_ids` with that form and forwards prepared `block_hashes`
 unchanged, both to Dynamo's `/query_by_hash`; Dynamo's own `/query` takes

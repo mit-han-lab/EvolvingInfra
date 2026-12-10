@@ -403,6 +403,8 @@ def prefill_graph_tolerates_sum_len() -> bool:
 
     The graph body is captured with MAX_LEN geometry, so a graph that recorded
     a DP gather/scatter only replays correctly when every rank uses one bucket.
+    DeepSeek-V4's graphs need one bucket without a captured gather too
+    (``DpFlags.prefill_graph_shared_bucket``).
     """
     from decoupled_engine.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
     from decoupled_engine.srt.layers.cp.utils import is_mla_cp_enabled
@@ -410,7 +412,8 @@ def prefill_graph_tolerates_sum_len() -> bool:
 
     if not get_moe_a2a_backend().is_megamoe():
         return False
-    if get_flags().dp.prefill_graph_has_dp_gather:
+    dp = get_flags().dp
+    if dp.prefill_graph_has_dp_gather or dp.prefill_graph_shared_bucket:
         return False
     return not (is_dsa_enable_prefill_cp() or is_mla_cp_enabled())
 
@@ -793,9 +796,14 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # For ngram embedding
     ngram_embedding_info: Optional[NgramEmbeddingInfo] = None
     encoder_swa_replay: bool = False
-    # Encoder replay folded into the extend: per-row window floor [num_tokens]
-    # int64 (the request's replay start, 0 for other requests).
+    # Per-row floor of the encoder layers' SWA window [num_tokens] int64: the
+    # first position a row reads SWA KV from. An extend's rows get their
+    # request's Req.swa_valid_start (SWA branch replay); the encoder replay fold
+    # gives its hits their replay start. 0 elsewhere; None when all rows are 0.
     encoder_swa_row_floor: Optional[torch.Tensor] = None
+    # The same floor per request (Req.swa_valid_start, CPU), for the sparse
+    # prefill's chunk cache; None when every request's is 0.
+    swa_valid_starts: Optional[List[int]] = None
     encoder_swa_compress_rows: Optional[torch.Tensor] = None  # non-replay rows, int64
 
     # DeepSeek-V4.1 engram, extend only: the n - 1 tokens before each request's
@@ -971,6 +979,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         spec_mrope_positions: Optional[torch.Tensor] = None,
         kv_loc_plan: Optional[KVLocPlan] = None,
         write_cols: Optional[Cols] = None,
+        precomputed_write_ids: Optional[torch.Tensor] = None,
     ):
         # init_new must not mutate the input ScheduleBatch; per-forward
         # overrides go through explicit keyword arguments.
@@ -1144,7 +1153,12 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         translator = model_runner.kv_index_translator
         if kv_loc_plan is None:
             kv_loc_plan = translator.own_plan(ret)
-        kv_loc_plan.bind(ret, translator, cols=write_cols)
+        kv_loc_plan.bind(
+            ret,
+            translator,
+            cols=write_cols,
+            precomputed_write_ids=precomputed_write_ids,
+        )
 
         if envs.SGLANG_KV_CANARY_ENABLE_TOKEN_ORACLE.get():
             hashed = _hash_rids_to_tensor(
@@ -1262,6 +1276,13 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             if ret.positions is None:
                 ret.positions = positions
             ret.extend_logprob_start_lens_cpu = extend_logprob_start_lens
+            if isinstance(extend_seq_lens, list):
+                floors = [getattr(req, "swa_valid_start", 0) for req in batch.reqs]
+                if any(floors):
+                    ret.swa_valid_starts = floors
+                    ret.encoder_swa_row_floor = _swa_valid_start_rows(
+                        floors, extend_seq_lens, device
+                    )
 
         if model_runner.ngram_embedding_manager.enabled:
             ret._init_ngram_embedding_info(batch, device)
@@ -1755,6 +1776,39 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             return original
         return self.forward_mode
 
+    def _materialize_idle_extend(self, num_tokens: int) -> None:
+        """Fabricate one dummy request of ``num_tokens`` rows on an empty (idle)
+        rank of a MAX_LEN step (see prepare_mlp_sync_batch).
+
+        Its device fields are filled on the device. A tensor built from a host
+        list is a pageable host-to-device copy, which holds the scheduler thread
+        until the stream drains. Here that is the previous forward, and under
+        MegaMoE that forward waits for every DP rank's launches. So an idle
+        rank could start launching only after the whole previous step had
+        finished, which left the GPUs idle at every step boundary."""
+        dev = self.seq_lens.device
+        self.extend_num_tokens = num_tokens
+        self.extend_seq_lens = torch.full(
+            (1,), num_tokens, dtype=torch.int32, device=dev
+        )
+        self.extend_prefix_lens = torch.zeros(1, dtype=self.seq_lens.dtype, device=dev)
+        self.extend_start_loc = torch.zeros(1, dtype=torch.int32, device=dev)
+        self.seq_lens = torch.full(
+            (1,), num_tokens, dtype=self.seq_lens.dtype, device=dev
+        )
+        # orig_seq_lens is not padded by _pad_inputs_to_size, so fabricate it to
+        # match the dummy request (the breakable prefill CUDA graph runner reads
+        # it).
+        self.orig_seq_lens = torch.full(
+            (1,), num_tokens, dtype=self.orig_seq_lens.dtype, device=dev
+        )
+        self.seq_lens_sum = int(num_tokens)
+        if self.seq_lens_cpu is not None:
+            self.seq_lens_cpu = torch.tensor([num_tokens], dtype=self.seq_lens.dtype)
+        self.extend_prefix_lens_cpu = [0]
+        self.extend_seq_lens_cpu = [int(num_tokens)]
+        self.extend_logprob_start_lens_cpu = [0]
+
     def prepare_mlp_sync_batch(self, model_runner: ModelRunner):
         from decoupled_engine.srt.batch_overlap.two_batch_overlap import TboForwardBatchPreparer
 
@@ -1885,34 +1939,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 # attention runs them as real 1-token extends, while the mamba
                 # layers read back through the relabel via logical_forward_mode.
                 if self.seq_lens.shape[0] == 0:
-                    dev = self.seq_lens.device
-                    self.extend_num_tokens = num_tokens
-                    self.extend_seq_lens = torch.tensor(
-                        [num_tokens], dtype=torch.int32, device=dev
-                    )
-                    self.extend_prefix_lens = torch.zeros(
-                        1, dtype=self.seq_lens.dtype, device=dev
-                    )
-                    self.extend_start_loc = torch.zeros(
-                        1, dtype=torch.int32, device=dev
-                    )
-                    self.seq_lens = torch.tensor(
-                        [num_tokens], dtype=self.seq_lens.dtype, device=dev
-                    )
-                    # orig_seq_lens is not padded by _pad_inputs_to_size, so
-                    # fabricate it to match the dummy request (the breakable
-                    # prefill CUDA graph runner reads it).
-                    self.orig_seq_lens = torch.tensor(
-                        [num_tokens], dtype=self.orig_seq_lens.dtype, device=dev
-                    )
-                    self.seq_lens_sum = int(num_tokens)
-                    if self.seq_lens_cpu is not None:
-                        self.seq_lens_cpu = torch.tensor(
-                            [num_tokens], dtype=self.seq_lens.dtype
-                        )
-                    self.extend_prefix_lens_cpu = [0]
-                    self.extend_seq_lens_cpu = [int(num_tokens)]
-                    self.extend_logprob_start_lens_cpu = [0]
+                    self._materialize_idle_extend(num_tokens)
                     bs = self.batch_size = 1
                     # Keep idle fabricated rows masked. Bump the GLOBAL scalar;
                     # the LOCAL count is derived from it downstream.
@@ -2422,6 +2449,21 @@ def compute_position_torch(
     extend_start_loc = torch.zeros_like(extend_seq_lens)
     extend_start_loc[1:] = torch.cumsum(extend_seq_lens[:-1], dim=0)
     return positions.to(torch.int64), extend_start_loc
+
+
+def _swa_valid_start_rows(
+    floors: List[int], extend_seq_lens: List[int], device
+) -> torch.Tensor:
+    """Each extend row's SWA window floor: its request's swa_valid_start (an SWA
+    branch replay). A floor at or below a row's window start changes nothing, so
+    decode rows in an extend batch keep their windows."""
+    rows = torch.repeat_interleave(
+        torch.tensor(floors, dtype=torch.int64),
+        torch.tensor(extend_seq_lens, dtype=torch.int64),
+    )
+    if is_pin_memory_available(device):
+        rows = rows.pin_memory()
+    return rows.to(device, non_blocking=True)
 
 
 def _hash_rids_to_tensor(*, rids: List[str], device: torch.device) -> torch.Tensor:

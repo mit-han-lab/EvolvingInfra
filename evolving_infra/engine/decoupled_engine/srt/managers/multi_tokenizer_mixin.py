@@ -646,12 +646,26 @@ class MultiTokenizerRouter:
         self.receive_from_worker = get_zmq_socket(
             context, zmq.PULL, port_args.tokenizer_worker_ipc_name, True
         )
+        # Tokenizer workers on other hosts (SGLANG_REMOTE_FRONTENDS) reach the
+        # router over TCP; they register, pause and send requests the same way.
+        self.receive_from_remote_workers = None
+        if port_args.tokenizer_worker_tcp_name:
+            self.receive_from_remote_workers = get_zmq_socket(
+                context, zmq.PULL, port_args.tokenizer_worker_tcp_name, True
+            )
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
         self._thread.start()
         self._task = asyncio.run_coroutine_threadsafe(
             self.router_worker_obj(), self._loop
         )
+        if self.receive_from_remote_workers is not None:
+            self._remote_task = asyncio.run_coroutine_threadsafe(
+                print_exception_wrapper(
+                    lambda: self.router_worker_obj(self.receive_from_remote_workers)
+                ),
+                self._loop,
+            )
         self._handle_task = asyncio.run_coroutine_threadsafe(
             print_exception_wrapper(self.handle_loop), self._loop
         )
@@ -695,10 +709,13 @@ class MultiTokenizerRouter:
         # Drain anything already queued before the fd was registered.
         self.load_snapshot_reader.poll()
 
-    async def router_worker_obj(self):
-        """Forward path: workers → scheduler, with pause/continue broadcast."""
+    async def router_worker_obj(self, receive_socket=None):
+        """Forward path: workers → scheduler, with pause/continue broadcast.
+        ``receive_socket``: the local workers' socket by default, or the remote
+        workers' TCP socket."""
+        receive_socket = receive_socket or self.receive_from_worker
         while True:
-            recv_obj = await async_sock_recv(self.receive_from_worker)
+            recv_obj = await async_sock_recv(receive_socket)
 
             if isinstance(recv_obj, TokenizerWorkerRegistrationReq):
                 if recv_obj.worker_ipc_name not in self.all_worker_ipcs:
@@ -750,11 +767,15 @@ class MultiTokenizerRouter:
 class MultiDetokenizerRouter:
     """Route scheduler outputs to one of N DetokenizerManager workers.
 
-    Each request is pinned to a worker by hashing its ``http_worker_ipc`` with
-    ``zlib.crc32`` (deterministic across runs), so all outputs of the same rid
-    always land on the same detokenizer and ``decode_status`` stays consistent.
-    With a single tokenizer worker no ``http_worker_ipc`` is stamped, and the
-    ``rid`` is hashed instead.
+    Each request is pinned to a worker by hashing its ``rid`` with
+    ``zlib.crc32``, so all outputs of the same rid always land on the same
+    detokenizer and ``decode_status`` stays consistent, and the requests of
+    every tokenizer worker spread over all detokenizers. Pinning a whole
+    tokenizer worker (its ``http_worker_ipc``) to one detokenizer splits the
+    load by how the worker names hash: remote frontends' names carry random
+    TCP ports, and at CC c=3072 one of 6 detokenizers took 15 of 42 workers,
+    ran out of CPU and held those requests' first tokens for seconds. An
+    output without a rid goes by its ``http_worker_ipc``.
     """
 
     def __init__(self, ipc_name_list: List[str], port_args: PortArgs):
@@ -772,8 +793,8 @@ class MultiDetokenizerRouter:
     def _send(self, ipc_name: str, obj: Any) -> None:
         self.socket_mapping.send_output(ipc_name, obj, is_tokenizer=False)
 
-    def _pick_for(self, http_worker_ipc: Optional[str], rid: str) -> str:
-        return self._pick(rid if http_worker_ipc is None else http_worker_ipc)
+    def _pick_for(self, http_worker_ipc: Optional[str], rid: Optional[str]) -> str:
+        return self._pick(http_worker_ipc if rid is None else rid)
 
     def _send_batch(self, recv_obj: BaseBatchReq) -> None:
         ipcs = recv_obj.http_worker_ipcs

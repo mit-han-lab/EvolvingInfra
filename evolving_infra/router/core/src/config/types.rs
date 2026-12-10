@@ -754,7 +754,7 @@ impl PartialEq for SymmetricPdForecast {
 
 /// `--global-queue`: the settings of the symmetric_pd global waiting queue.
 /// The CLI sets only the default; tests build shorter guards in code.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GlobalQueueConfig {
     /// A request held this long (ms) goes to its cost argmin P, also
     /// without room: a safety bound (300000), not a tuned value.
@@ -763,6 +763,71 @@ pub struct GlobalQueueConfig {
     /// room while its forecast drain is at most its lead C / R + T_react (needs
     /// [`SymmetricPdCostFunctionConfig::forecast`]).
     pub room: crate::global_queue::GlobalQueueRoom,
+    /// `--global-queue-policy` (default `hrrn`): `hrrn`, `sptf-aging`, or
+    /// `tiered-sptf`.
+    pub policy: crate::global_queue::GlobalQueuePolicy,
+    /// `--global-queue-hold-all` (default `false`): hold ALL arrivals (including
+    /// high-prefix-hit requests) in the central global queue instead of
+    /// bypassing cached requests (`bound_to_owner`) straight into per-rank FCFS.
+    pub hold_all: bool,
+    /// `--global-queue-max-inflight-tokens`: optional per-DP-rank in-flight
+    /// uncached token quota (e.g., 48000–64000). Idle ranks (`active == 0`)
+    /// always remain work-conserving.
+    pub max_inflight_tokens: Option<u64>,
+    /// `--global-queue-max-inflight-prefill-ms`: optional per-DP-rank in-flight
+    /// predicted prefill compute-time quota in milliseconds (e.g., 2200–2500 ms
+    /// for 32K BCG saturation). Idle ranks (`active == 0`) stay work-conserving.
+    pub max_inflight_prefill_ms: Option<u64>,
+    /// `--global-queue-aging-tau-ms` (default 2000): aging time constant
+    /// (ms) for `sptf-aging` and `tiered-sptf` (`(1 + (waited / tau)^p) / S`).
+    pub aging_tau_ms: u64,
+    /// `--global-queue-aging-power` (default `1.0`): exponent `p` on
+    /// `(waited / tau)^p`. Values `> 1.0` enable superlinear bounded-tail aging.
+    pub aging_power: f64,
+    /// `--global-queue-aging-knee-ms`: optional piecewise quadratic tail-rescue
+    /// knee in milliseconds (e.g., `12000`). Preserves pure fast-path ordering
+    /// for `waited <= knee` while adding `((waited - knee) / 2)^2` above `knee`
+    /// to bound `TTFT p99` and drain cold waves smoothly without `95%` FIFO.
+    pub aging_knee_ms: Option<u64>,
+    /// `--global-queue-service-floor-ms`: optional lower clamp (ms) on
+    /// effective service time `S_eff` in `sptf-aging`.
+    pub service_floor_ms: Option<u64>,
+    /// `--global-queue-service-cap-ms`: optional upper clamp (ms) on effective
+    /// service time `S_eff` in `sptf-aging`.
+    pub service_cap_ms: Option<u64>,
+    /// `--global-queue-cold-wave-fifo`: optional explicit override for the
+    /// compute-time cold-wave FIFO fair-share lane. When `None` (default),
+    /// automatically disabled whenever bounded-tail aging (`aging_knee_ms`,
+    /// `aging_power > 1.0`, or `service_cap_ms`) is active.
+    pub cold_wave_fifo: Option<bool>,
+    /// `--global-queue-work-stealing` (default `false`): allow under-quota P
+    /// ranks to steal the highest-priority held request when its preferred rank
+    /// is at quota.
+    pub work_stealing: bool,
+    /// `--global-queue-drop-budget-s`: optional hard safety drop timeout (s)
+    /// for requests waiting in the global queue. When `None`, defaults to
+    /// `max(max_wait * 2 + 10s, 3600s)` when Router v2 queue features
+    /// (`hold_all`, explicit quotas, or SPTF policies) are enabled, and
+    /// `max_wait * 2 + 10s` for legacy HRRN.
+    pub drop_budget_s: Option<u64>,
+}
+
+impl GlobalQueueConfig {
+    /// Build [`crate::global_queue::GlobalQueueWalkOptions`] from this config.
+    #[inline]
+    pub fn walk_options(&self) -> crate::global_queue::GlobalQueueWalkOptions {
+        crate::global_queue::GlobalQueueWalkOptions {
+            policy: self.policy,
+            aging_tau_s: self.aging_tau_ms as f64 / 1000.0,
+            aging_power: self.aging_power,
+            aging_knee_s: self.aging_knee_ms.map(|ms| ms as f64 / 1000.0),
+            service_floor_s: self.service_floor_ms.map(|ms| ms as f64 / 1000.0),
+            service_cap_s: self.service_cap_ms.map(|ms| ms as f64 / 1000.0),
+            cold_wave_fifo: self.cold_wave_fifo,
+            work_stealing: self.work_stealing,
+            fifo_turn: false,
+        }
+    }
 }
 
 impl Default for GlobalQueueConfig {
@@ -770,6 +835,18 @@ impl Default for GlobalQueueConfig {
         Self {
             max_wait_ms: crate::global_queue::DEFAULT_HRRN_MAX_WAIT_MS,
             room: crate::global_queue::GlobalQueueRoom::Tokens,
+            policy: crate::global_queue::GlobalQueuePolicy::Hrrn,
+            hold_all: false,
+            max_inflight_tokens: None,
+            max_inflight_prefill_ms: None,
+            aging_tau_ms: crate::global_queue::DEFAULT_AGING_TAU_MS,
+            aging_power: 1.0,
+            aging_knee_ms: None,
+            service_floor_ms: None,
+            service_cap_ms: None,
+            cold_wave_fifo: None,
+            work_stealing: false,
+            drop_budget_s: None,
         }
     }
 }
@@ -819,6 +896,31 @@ impl From<SymmetricPdDSelect> for crate::scheduler::placement::DSelect {
     }
 }
 
+/// `--symmetric-pd-affinity-bound`: when `cache-first` P selection lets a cached prompt leave
+/// the worker that holds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum SymmetricPdAffinityBound {
+    /// When the workers' in-flight P-legs are imbalanced (`--symmetric-pd-balance-*`).
+    #[value(name = "requests")]
+    Requests,
+    /// Only to a worker with spare capacity for the prompt.
+    #[value(name = "work")]
+    Work,
+    /// Never.
+    #[value(name = "holder")]
+    Holder,
+}
+
+impl From<SymmetricPdAffinityBound> for crate::scheduler::placement::AffinityBound {
+    fn from(v: SymmetricPdAffinityBound) -> Self {
+        match v {
+            SymmetricPdAffinityBound::Requests => Self::Requests,
+            SymmetricPdAffinityBound::Work => Self::Work,
+            SymmetricPdAffinityBound::Holder => Self::Holder,
+        }
+    }
+}
+
 /// symmetric P/D router configuration. `Some` on
 /// `ModelConfig::symmetric_pd` exactly when `--policy symmetric_pd`.
 #[derive(Debug, Clone, PartialEq)]
@@ -861,6 +963,9 @@ pub struct SymmetricPdConfig {
     pub kv_session_retention: bool,
     /// Optional engine API/admin key file for background retention controls.
     pub kv_session_key_file: Option<std::path::PathBuf>,
+    /// Optional exact integer `R(block)` reference-count tracker scope
+    /// (`--kv-block-refcount` / `--kv-block-refcount-scope`). `None` = off.
+    pub kv_block_refcount_scope: Option<crate::backend::block_refcount::RefcountScope>,
     /// With external role control: a worker reassigned from decode to prefill
     /// takes no new legs for up to this long while its D-legs finish, then has
     /// the rest migrated and takes prefill legs. `None`: it takes them at once.
@@ -919,6 +1024,7 @@ impl Default for SymmetricPdConfig {
             external_role_control: false,
             kv_session_retention: false,
             kv_session_key_file: None,
+            kv_block_refcount_scope: None,
             role_drain_timeout: None,
             gateway_cache_aware: None,
             cost_function: None,

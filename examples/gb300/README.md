@@ -41,6 +41,77 @@ Each node finds itself in `--hosts`. The first one also runs the KV directory, t
 `ready`, replay the workload from it as in [benchmarks/replay](../../benchmarks/replay/README.md)
 and score it with `benchmarks/replay/score.py <dir> --skip-s 1800 --window-s 3600`.
 
+## DeepSeek-V4.1-Flash
+
+[`v41-flash.yaml`](v41-flash.yaml) serves DeepSeek-V4.1-Flash with one worker per 4-GPU node:
+DP attention over the node's 4 GPUs, experts over the same 4 GPUs (EP4, DeepGEMM Mega MoE),
+DSpark speculative decoding with 5 drafts, and DeepSeek's EPLB values for each starting role
+(`roles`). A decode worker writes a finished request's KV through to its host tier with staged
+batch Copy-Engine DMA (`SGLANG_HICACHE_WRITE_BACK_SM_COPY=0`, `SGLANG_OPT_HICACHE_STAGED_BATCH_ALL_SIZES=1`,
+unpaced `SGLANG_HICACHE_WRITE_PACE_BYTES=0`), avoiding SM wave contention across lockstep ranks and
+512 MiB write-pacer backlog drains while each pass keeps host-tier room ahead of it
+(`SGLANG_HICACHE_HOST_HEADROOM_TOKENS`), so no rank's step carries a host-tier eviction. The finished request's release itself (its prompt's tree insert and backup) runs right
+after the next launch, at most 128 K prompt tokens of releases a pass
+(`SGLANG_FINISH_RELEASE_TOKENS_PER_PASS`), not between the forward's wait and that launch. A new
+request's import admission runs there too, once a pass, not at its arrival
+(`SGLANG_SYMMETRIC_ADMIT_AFTER_LAUNCH`). The releases, the host-tier top-up and the pacing run only
+while the rank is still ahead of its GPU (`SGLANG_FLUSH_SLACK_MAX_HOLD`). They share 3 ms a pass with the import
+admission, so they do not pile up on one rank after one launch (`SGLANG_POST_LAUNCH_BUDGET_MS`). A decode worker also gathers each decode pass's DP-attention sync rows one pass ahead
+(`SGLANG_DP_SYNC_AHEAD`), so no rank's launch waits for another rank's import or finish work;
+prefill workers keep the per-pass sync. Every node keeps the Engram tables in its host memory,
+sharded over its 4 GPUs, in either role ([DeepSeek-V4.1 Engram tables](../../docs/configuration.md#deepseek-v41-engram-tables)), so
+their 51 GB per GPU go to the KV cache. A prefill worker reads an exported chunk's page ids and
+generations on a copy-engine side stream (`SGLANG_SYMMETRIC_PUBLISH_ASYNC_READBACK`), writes each
+chunk's KV through to its host tier with unpaced staged batch Copy-Engine DMA
+(`SGLANG_HICACHE_WRITE_BACK_SM_COPY=0`, `SGLANG_OPT_HICACHE_STAGED_BATCH_ALL_SIZES=1`,
+`SGLANG_HICACHE_WRITE_PACE_BYTES=0`), and drains exported chunk releases in the same step's GPU
+forward shadow (`SGLANG_OPT_DEFER_EXPORT_RELEASE=1`, `SGLANG_FINISH_RELEASE_TOKENS_PER_PASS=8388608`,
+`SGLANG_FLUSH_SLACK_MAX_HOLD=0`) with zero prefix-hit delay. Decode uses compact 3,072-token/rank
+MegaMoE buffers with decode-tuned Blackwell tiles (`SGLANG_OPT_DEEPGEMM_MEGA_MOE_DECODE_TILES=1`),
+fine 4-request CUDA graph steps (`SGLANG_OPT_DSV41_FINE_DECODE_BS_STEP=4`), explicit per-rank SWA
+prefix tails (`--swa-prefix-tails=5450`), persistent-SM Engram gather, DeepGEMM static `compiled_dims="nk"`,
+and GIL-free pull read-plan / output-streamer host paths.
+[`v41-flash-6p6d-ep4.yaml`](v41-flash-6p6d-ep4.yaml) is a static split on 12 nodes,
+6 prefill and 6 decode workers, with the EOS masked for trace replay. Its engines log a
+`ReqTimeStats` line per finished request: on a prefill worker the request's prefill leg ends
+when its prefill completes, so its entry time plus its queue and forward durations is the time
+to the first token at prefill completion. Run it without `--planner`:
+
+```bash
+evolving-infra serve --config examples/gb300/v41-flash-6p6d-ep4.yaml --hosts <node0>,...,<node11>
+```
+
+The router places each prefill leg on one DP rank of a prefill worker with its cost function,
+pricing every (worker, DP rank) by its queue, its prefix hit and a fetch from the rank that holds
+the prefix (each rank has its own peer KV servicer; [placement](../../docs/placement.md)), with
+the token-count wait and no global queue, the copy price and rate measured (`auto`), and a
+fetch's time as measured on GB300 with this config under load, in DeepSeek's 12-node layout on
+the CC trace (`--fetch-fixed-ms 135`, `--fetch-ms-per-100k-tokens 35`). It
+chooses the decode worker at arrival (`--pd-late-decode=off`): late decode choice needs workers
+without DP attention. Each worker's DP controller sends a prefill leg to the rank the router
+names and places decode legs on its DP ranks
+([symmetric P/D, DP attention](../../evolving_infra/engine/decoupled_engine/srt/disaggregation/symmetric/README.md#dp-attention)),
+and sends control messages to every DP rank (`--enable-dp-attention-local-control-broadcast`),
+so a scheduler pass does not broadcast them over all of the worker's ranks.
+
+[`v41-flash-6p1d-ep24.yaml`](v41-flash-6p1d-ep24.yaml) runs DeepSeek's own layout on the same
+12 nodes: 6 prefill workers of one node and one decode worker over the other 6
+(`roles.decode.hosts_per_worker: 6`, EP24 with 24 DP-attention ranks). Every node holds the
+same 96 experts per GPU in the same rows (`--ep-placement-scope node`). The decode worker
+dispatches each expert to one of its 6 copies, plus one extra replica per GPU for the most
+loaded experts, so 17 of each GPU's 96 experts are active; a rebalance switches the active
+replicas without moving weights ([expert placement over several nodes](../../docs/configuration.md#expert-placement-over-several-nodes)).
+Run it without `--planner`:
+
+```bash
+evolving-infra serve --config examples/gb300/v41-flash-6p1d-ep24.yaml --hosts <node0>,...,<node11>
+```
+
+Because `--ep-placement-scope=node` holds the same 96 experts per GPU on every node (zero cross-node
+weight moves), the same 12 nodes can also run asymmetric P:D splits tuned to workload concurrency:
+[`v41-flash-7p1d-ep20.yaml`](v41-flash-7p1d-ep20.yaml) (7P + 1×EP20 D for high concurrency `c=6k–7.7k`)
+and [`v41-flash-5p1d-ep28.yaml`](v41-flash-5p1d-ep28.yaml) (5P + 1×EP28 D for low-TPOT `c=3k–4k`).
+
 ## On one node
 
 ```bash

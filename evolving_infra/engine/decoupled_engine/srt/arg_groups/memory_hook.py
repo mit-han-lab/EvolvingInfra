@@ -187,14 +187,6 @@ def handle_gpu_memory_settings(server_args: Any):
     ):
         decode_cuda_graph_config.max_bs = cfg.max_running_requests
 
-    from decoupled_engine.srt.arg_groups.model_overrides.qwen3_vl import (
-        expand_multimodal_decode_graph_to_running_limit,
-    )
-
-    expand_multimodal_decode_graph_to_running_limit(
-        server_args, decode_cuda_graph_config, gpu_mem
-    )
-
     # ------------------------------------------------------------------
     # CUDA graph batch-size materialization
     # ------------------------------------------------------------------

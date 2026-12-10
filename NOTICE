@@ -20,6 +20,11 @@ licensed under the Apache License, Version 2.0:
   Files that carry an "SGLang Authors" header keep it; files written for evolving-infra carry
   an "evolving-infra Authors" header and are also under the Apache License, Version 2.0.
 
+Parts of evolving_infra/engine/decoupled_engine/ are adapted from DeepInfer
+(https://github.com/deepseek-ai/DeepInfer, commit a679bb8), by DeepSeek-AI, licensed under the
+Apache License, Version 2.0. Each file with adapted code says so in its header ("Adapted from
+DeepInfer <path>@a679bb8").
+
 Some files under evolving_infra/engine/decoupled_engine/kernels/ come from other projects through
 SGLang and keep their own license terms:
 
@@ -30,9 +35,61 @@ SGLang and keep their own license terms:
   THIRDPARTYNOTICES.txt for the third-party code it includes.
 - Other files keep the copyright and license headers they were imported with.
 
+Parts of evolving_infra/engine/decoupled_engine/ are adapted from DeepInfer, DeepSeek's inference
+framework, licensed under the Apache License, Version 2.0, at commit
+a679bb86ce36e883a98a97733492b686e5b9a08e. Each adapted part says so where it is ("Adapted from
+DeepInfer <path>@a679bb8"):
+
+- The DeepSeek-V4.1 attention's merged query projection (srt/models/deepseek_v4.py,
+  srt/layers/attention/dsv4/dsv41_sparse.py), from
+  deepinfer/model_executor/models/v4_modules/attn.py.
+- The DeepSeek-V4.1 kv_source layers' merged compressor and indexer head-weight projection
+  (srt/layers/attention/dsv4/dsv41_sparse.py), from
+  deepinfer/model_executor/models/v4_modules/attn.py.
+- The SWA branch replay of a prefix match (srt/mem_cache/unified_radix_cache.py,
+  srt/managers/schedule_batch.py): a hit without an SWA window backs off one
+  recomputation window and the request's SWA window starts at the hit, from
+  doc/inference_deployment_qa.md and the swa_valid_start floor of
+  csrc/engine/input_metadata/prepare_tensor_input_v4.cpp.
+- Opt-in lockstep GC freeze and periodic collection (srt/managers/scheduler.py),
+  adapted from deepinfer/worker/base.py.
+- Opt-in DSparkAttention MegaAttention + fp8_einsum path (srt/models/deepseek_v4_dspark.py),
+  adapted from deepinfer/model_executor/models/v4_modules/attn.py.
+- Opt-in DSpark in-place markov_w2 bias accumulation (srt/models/dspark.py,
+  srt/speculative/dspark_components/dspark_draft.py), adapted from
+  deepinfer/model_executor/models/mtp/dflash.py.
+- Opt-in online confidence-adaptive variable-length verification (MTP_VARLEN)
+  (srt/speculative/dspark_components/online_mtp_varlen.py,
+  srt/speculative/dspark_components/dspark_planner.py,
+  srt/speculative/dspark_components/dspark_worker_v2.py,
+  srt/model_executor/runner/decode_cuda_graph_runner.py), adapted from
+  csrc/engine/mtp_varlen.hpp, deepinfer/worker/cuda_graph_runner.py, and
+  deepinfer/worker/worker.py.
+- Opt-in DeepGEMM dense MXFP8 ``compiled_dims="nk"`` specialization
+  (srt/layers/deep_gemm_wrapper/entrypoint.py), adapted from
+  deepinfer/model_executor/layers/linear.py.
+- Opt-in single-pass TF32 mHC prenorm fallback
+  (kernels/ops/layernorm/mhc.py, srt/models/deepseek_v4_mhc.py), adapted from
+  deepinfer/model_executor/models/v4_modules/mhc_ops.py.
+- Opt-in 1D ragged paged MQA indexer grouping
+  (kernels/ops/attention/dsv4/index_logits.py,
+  srt/layers/attention/dsv4/metadata.py,
+  srt/layers/attention/deepseek_v4_backend.py), adapted from
+  deepinfer/model_executor/models/v4_modules/index_attn.py.
+
 docker/patches/mooncake-rdma-polling-only.patch modifies Mooncake
 (https://github.com/kvcache-ai/Mooncake, Apache License 2.0), which the runtime
 image downloads and builds; no Mooncake source is included.
+
+This product includes software adapted from DeepInfer, DeepSeek's inference framework, at
+commit a679bb86ce36e883a98a97733492b686e5b9a08e, licensed under the Apache License, Version 2.0.
+Each adapted file says so in its header ("Adapted from DeepInfer ..."):
+
+- evolving_infra/engine/decoupled_engine/srt/eplb/eplb_algorithms/deepinfer_global.py and
+  evolving_infra/engine/decoupled_engine/srt/eplb/redundant_rows.py, from
+  deepinfer/model_executor/eplb/policy.py.
+- evolving_infra/engine/decoupled_engine/srt/eplb/node_shuffle.py, from
+  deepinfer/model_executor/eplb/shuffle.py and deepinfer/model_executor/eplb/__init__.py.
 
 The router (evolving_infra/router/core/) links the dynamo-tokenizers crate (lib/tokenizers) of
 NVIDIA Dynamo (https://github.com/ai-dynamo/dynamo, commit 1efdd4dcb901), Copyright 2025-2026

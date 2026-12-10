@@ -145,6 +145,29 @@ if PREFILL_TILE_BUDGET_MODE not in {"legacy", "compact"}:
 WAITING_QUEUE_PREFIX_MATCH_MAX = 128
 # Bound the walk cost using scheduling passes, which agree across TP ranks.
 WAITING_PREFIX_REFRESH_INTERVAL = 32
+# EI, FCFS chunk sharing: the most waiting requests one pass looks at beside a
+# running chunk (the cap's estimate and the admission scan's skips).
+CHUNK_SHARE_SCAN = 32
+
+
+def chunk_share_allowance(req: Req) -> Optional[float]:
+    """EI, FCFS chunk sharing's pass allowance for a request that has just become
+    the chunked request: SGLANG_PREFILL_CHUNK_SHARE_ALLOWANCE x its uncached
+    tokens (the whole prompt beyond its cached prefix) may join its passes, so it
+    ends at most that fraction later than under plain FCFS. None without the cap
+    or without sharing."""
+    alpha = envs.SGLANG_PREFILL_CHUNK_SHARE_ALLOWANCE.get()
+    if alpha <= 0 or envs.SGLANG_PREFILL_CHUNK_SHARE.get() <= 0:
+        return None
+    return alpha * (len(req.full_untruncated_fill_ids) - req.prefix_len)
+
+
+def spend_chunk_share(owner: Optional[Req], admitted: List[Req]) -> None:
+    """The requests admitted into a pass beside the chunk that owns it spend that
+    chunk's pass allowance (chunk_share_allowance), by their tokens in the pass."""
+    if owner is None or owner.chunk_share_left is None:
+        return
+    owner.chunk_share_left -= sum(r.extend_len for r in admitted if r is not owner)
 
 
 def _ceil_div(value: int, divisor: int) -> int:
@@ -547,6 +570,81 @@ class SchedulePolicy:
             return None
         # Page alignment keeps continuation boundaries allocator-compatible.
         return (budget - reserved) // page_size * page_size
+
+    def chunk_share_limit(
+        self, chunked_req: Req, waiting_queue: List[Req], budget: int, page_size: int
+    ) -> Optional[int]:
+        """EI, FCFS chunk sharing (SGLANG_PREFILL_CHUNK_SHARE > 0): cap the active
+        chunk so the waiting requests that fit whole beside it join this pass, taken
+        in arrival order and skipping the ones that do not fit; none is reordered.
+        The chunk keeps at least the share of the budget (page-aligned, at least one
+        page). The scheduler's admission scan skips the same requests while the chunk
+        runs on (CHUNK_SHARE_SCAN bounds both scans). A waiting request not matched
+        yet is matched once for its estimate (_match_for_chunk_share). Returns None
+        when off or when no waiting request fits."""
+        share = envs.SGLANG_PREFILL_CHUNK_SHARE.get()
+        if (
+            share <= 0
+            or self.policy != CacheAgnosticPolicy.FCFS
+            or budget < 2 * page_size
+        ):
+            return None
+        floor = max(page_size, _ceil_div(int(budget * min(share, 1.0)), page_size) * page_size)
+        room = budget - floor
+        # The pass allowance (SGLANG_PREFILL_CHUNK_SHARE_ALLOWANCE): what other
+        # prompts may still take of this request's passes. Spent: whole passes.
+        left = getattr(chunked_req, "chunk_share_left", None)
+        if left is not None:
+            if left < page_size:
+                return None
+            room = min(room, int(left) // page_size * page_size)
+        remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
+        reserved = 0
+        for req in waiting_queue[:CHUNK_SHARE_SCAN]:
+            self._match_for_chunk_share(req)
+            # The last match's estimate: a stale (short) match only makes a request
+            # look larger, so it is not reserved and keeps waiting, as under FCFS.
+            work = self._shortest_prefill_work(req)
+            charge = _ceil_div(work, page_size) * page_size
+            if work >= remaining or reserved + charge > room:
+                continue
+            reserved += charge
+        if not reserved:
+            return None
+        return (budget - reserved) // page_size * page_size
+
+    def _match_for_chunk_share(self, req: Req) -> None:
+        """Match a waiting request's prefix once for chunk sharing's estimate.
+
+        Under FCFS on a cache without fast matching, nothing matches a waiting
+        request before the admission scan reaches it, and while a chunk takes
+        whole passes the scan reaches none. A short uncached suffix on a long
+        cached prefix would then count at its full prompt length, never be
+        reserved, and wait for every chunk of the prompt ahead. Matched once
+        here, a probe match as the arrival prefetch's (admission matches it
+        again). A request matched already (an arrival prefetch, an earlier scan)
+        or with its storage prefetch in flight keeps its estimate."""
+        tree_cache = getattr(self, "tree_cache", None)
+        if tree_cache is None or getattr(req, "chunk_share_matched", True):
+            return
+        req.chunk_share_matched = True
+        if req.num_matched_prefix_tokens > 0:
+            return
+        ongoing = getattr(tree_cache, "has_ongoing_prefetch", None)
+        if ongoing is not None and ongoing(getattr(req, "cache_request_handle", None)):
+            return
+        req.init_next_round_input(tree_cache, cow_mamba=False)
+        if envs.SGLANG_OPT_PREFILL_CHUNK_SHARE_FAST_SKIP.get():
+            insert_epoch = getattr(tree_cache, "insert_epoch", None)
+            if (
+                insert_epoch is not None
+                and not getattr(req, "output_ids", None)
+                and getattr(req, "multimodal_inputs", None) is None
+                and not getattr(req, "is_retracted", False)
+                and not getattr(getattr(req, "kv", None), "holds_mamba", False)
+                and getattr(req, "storage_hit_length", 0) == 0
+            ):
+                req._chunk_share_match_epoch = insert_epoch
 
     @staticmethod
     def _sort_by_longest_prefix(
@@ -1786,10 +1884,16 @@ class PrefillAdder:
 
             if req.needs_host_load_back():
                 load_max_new = min(max_new, admission.max_new_tokens)
+                # An SWA branch replay also loads its branch node, past the match.
+                load_node = (
+                    req.swa_branch_node
+                    if req.swa_branch_node is not None
+                    else req.best_match_node
+                )
                 # Reclaim can write back device victims and evict host leaves.
                 # Pin the selected host/aux match until load-back owns its locks.
                 with (
-                    self._lock_node(req.best_match_node, lock_host=True)
+                    self._lock_node(load_node, lock_host=True)
                     if isinstance(self.tree_cache, UnifiedRadixCache)
                     else nullcontext()
                 ):
@@ -1808,7 +1912,7 @@ class PrefillAdder:
                         full_transfer = (
                             self.tree_cache.tree_core.build_hicache_transfers(
                                 ComponentType.FULL,
-                                req.best_match_node,
+                                load_node,
                                 CacheTransferPhase.LOAD_BACK,
                             )[0]
                         )

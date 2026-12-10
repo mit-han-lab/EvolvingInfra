@@ -5,9 +5,11 @@ With ``--disaggregation-mode symmetric`` and ``--symmetric-preset paper`` (the
 default), resolution first turns on the features of the paper's configuration
 that the other flags leave off (:func:`plan_features`): the host KV tier, the
 prefill work snapshot, late decode choice computing before the decode is
-bound, the peer KV servicer and pulls (when the RDMA devices are known), KV
-session retention (FULL-only models and DeepSeek-V4) and host dedup for the model's attention
-kind (single-node TP). ``--symmetric-preset none`` leaves the flags as given.
+bound, the peer KV servicer and pulls (when the RDMA devices are known; one
+servicer per DP rank under DP attention; not with ``--disable-peer-kv``), KV
+session retention (FULL-only models and DeepSeek-V4) and host dedup for the
+model's attention kind (single-node TP). ``--symmetric-preset none`` leaves the
+flags as given.
 
 Each switch below is an environment variable that is off on its own. When the
 server arguments select the feature it belongs to, resolution turns it on,
@@ -226,11 +228,21 @@ def _free_port() -> int:
         return sock.getsockname()[1]
 
 
+def _positive_int(environ: Optional[Mapping[str, str]], name: str) -> bool:
+    if not environ:
+        return False
+    try:
+        return int(environ.get(name, "").strip() or "0") > 0
+    except ValueError:
+        return False
+
+
 def plan_features(
     cfg: Any,
     model: Optional[Mapping[str, Any]] = None,
     free_port: Callable[[], int] = _free_port,
     ratio_unset: bool = False,
+    environ: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
     """The server-argument fields of the paper's configuration still off.
 
@@ -249,7 +261,8 @@ def plan_features(
         and not getattr(cfg, "enable_dp_attention", False)
         and (getattr(cfg, "attn_dp_size", 1) or 1) == 1
     )
-    if not cfg.enable_hierarchical_cache:
+    external_linker = bool(getattr(cfg, "enable_unified_cache_external_linker", False))
+    if not cfg.enable_hierarchical_cache and not external_linker:
         fields["enable_hierarchical_cache"] = True
     if not getattr(cfg, "enable_prefill_work_snapshot", False):
         fields["enable_prefill_work_snapshot"] = True
@@ -267,8 +280,26 @@ def plan_features(
         if getattr(cfg, "disaggregation_late_d_allocation_trigger", "lead") == "lead":
             fields["disaggregation_late_d_allocation_trigger"] = "first_chunk"
     devices = ib_devices(getattr(cfg, "disaggregation_ib_device", None))
+    # The servicer listens on one port per GPU (its TP rank) and a reader dials
+    # the port a hint names plus its own attention-TP rank: one servicer per
+    # (DP rank, attention-TP rank) under DP attention. Data-parallel replicas
+    # without DP attention repeat the TP ranks, and pipeline or context
+    # parallel ranks have no servicer of their own. A worker that never
+    # prefills a P-leg (--disable-peer-kv, a static split's decode worker)
+    # neither serves nor takes pulls, and runs neither part.
+    attention_dp = bool(getattr(cfg, "enable_dp_attention", False)) or (
+        (getattr(cfg, "attn_dp_size", 1) or 1) > 1
+    )
+    servicer_ranks = (
+        getattr(cfg, "pp_size", 1) == 1
+        and getattr(cfg, "attn_cp_size", 1) == 1
+        and (getattr(cfg, "dp_size", 1) == 1 or attention_dp)
+    )
     if (
         devices
+        and servicer_ranks
+        and not external_linker
+        and not getattr(cfg, "disable_peer_kv", False)
         and not getattr(cfg, "enable_peer_kv_servicer", False)
         and getattr(cfg, "hicache_storage_backend", None) is None
     ):
@@ -279,7 +310,7 @@ def plan_features(
         )
         if getattr(cfg, "peer_kv_servicer_max_leased_gb", 16.0) == 16.0:
             fields["peer_kv_servicer_max_leased_gb"] = 64.0
-    if model is not None:
+    if model is not None and not external_linker:
         dedup = model.get("dedup")
         if (
             dedup
@@ -294,11 +325,13 @@ def plan_features(
             fields["hicache_ratio"] = 4.445 if servicer else 4.0
             # The paper's ratio is a fixed setting: keep host-pool auto-sizing off for it.
             fields["hicache_host_memory_fraction"] = None
+    if model is not None and not external_linker:
         if (
-            model.get("retention")
+            model.get("retention", model.get("full_only"))
             and not getattr(cfg, "enable_kv_session_retention", False)
             and not getattr(cfg, "disable_radix_cache", False)
             and getattr(cfg, "radix_eviction_policy", "lru") == "lru"
+            and not _positive_int(environ, "SGLANG_FINISH_RELEASE_TOKENS_PER_PASS")
         ):
             fields["enable_kv_session_retention"] = True
     return fields
@@ -371,6 +404,7 @@ def apply_symmetric_defaults(server_args: Any) -> None:
             view,
             model_info(server_args),
             ratio_unset=getattr(server_args, "hicache_ratio", None) is None,
+            environ=os.environ,
         )
     if features:
         declare_resolution(server_args, "_apply_symmetric_features", **features)

@@ -7,7 +7,6 @@
   "query_port": 30910,
   "workers": [
     {"instance_id": 1, "events_endpoint": "tcp://prefill0:22510",
-     "replay_endpoint": "tcp://prefill0:23510", "bridge_pub_port": 24510,
-     "bridge_replay_port": 25510, "topic": ""}
+     "replay_endpoint": "tcp://prefill0:23510", "topic": ""}
   ]
 }

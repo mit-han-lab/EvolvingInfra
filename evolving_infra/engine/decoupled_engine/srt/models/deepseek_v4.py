@@ -56,14 +56,9 @@ from decoupled_engine.srt.distributed.device_communicators.pynccl_allocator impo
 from decoupled_engine.srt.environ import envs
 from decoupled_engine.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from decoupled_engine.srt.eplb.expert_location import ModelConfigForExpertLocation
-from decoupled_engine.srt.hardware_backend.npu.dsv4.dsv4_rope import (
-    Dsv4NpuRoPE,
-    prime_rope_cos_sin,
-    rope_cos_sin,
-)
-from decoupled_engine.srt.hardware_backend.npu.utils import (
-    use_npu_arch35_mxfp8_wo_a,
-)
+Dsv4NpuRoPE = prime_rope_cos_sin = rope_cos_sin = None
+def use_npu_arch35_mxfp8_wo_a(*_args, **_kwargs) -> bool:
+    return False
 from decoupled_engine.srt.layers.attention.dsa.utils import (
     is_dsa_enable_prefill_cp,
 )
@@ -88,7 +83,12 @@ from decoupled_engine.srt.layers.dp_attention import (
     is_allocation_symmetric,
     is_dp_attention_enabled,
 )
-from decoupled_engine.srt.layers.engram import Engram, EngramHasher, EngramLayout
+from decoupled_engine.srt.layers.engram import (
+    Engram,
+    EngramHasher,
+    EngramLayout,
+    EngramPrefetch,
+)
 from decoupled_engine.srt.layers.layer_boundary import append_stages, get_attn_tp_context
 from decoupled_engine.srt.layers.layer_boundary.residual import batch as residual_batch
 from decoupled_engine.srt.layers.layernorm import RMSNorm
@@ -149,7 +149,7 @@ from decoupled_engine.srt.model_loader.weight_utils import (
 )
 from decoupled_engine.srt.models import deepseek_v4_boundary as hc_boundary
 from decoupled_engine.srt.models import deepseek_v4_mhc as mhc
-from decoupled_engine.srt.models.dbrx import ReplicatedLinear
+from decoupled_engine.srt.layers.linear import ReplicatedLinear
 from decoupled_engine.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (
     is_cross_layer_mhc_fusion_enabled,
 )
@@ -196,6 +196,7 @@ from decoupled_engine.srt.runtime_context import (
     get_device,
     get_exec,
     get_forward,
+    get_lora,
     get_parallel,
     get_platform,
 )
@@ -962,11 +963,18 @@ bcg_deepseek_v4_write_tail_source_kv = eager_on_graph(
 
 
 def deepseek_v4_engram_hash_ids(
-    hasher, input_ids: torch.Tensor, out: torch.Tensor
+    hasher,
+    input_ids: torch.Tensor,
+    out: torch.Tensor,
+    prefetch: Optional[EngramPrefetch] = None,
+    *rows: torch.Tensor,
 ) -> None:
     # The hasher reads per-request rows, so it cannot run inside the CUDA graph.
     forward_batch = get_tc_piecewise_forward_context().forward_batch
     out.copy_(hasher(input_ids, forward_batch))
+    if prefetch is not None:
+        # The replay's ids: start their lookups into the graph's row buffers.
+        prefetch.issue(out, list(rows))
 
 
 bcg_deepseek_v4_engram_hash_ids = eager_on_graph(True)(deepseek_v4_engram_hash_ids)
@@ -1002,9 +1010,172 @@ bcg_deepseek_v4_exit_late_layer_tail = eager_on_graph(True)(
 )
 
 
+# wq_b's MXFP8 GEMM in the served decode engine (GB300, 1P1D, kernel profiles at fixed decode
+# batches), DeepGEMM against FlashInfer CuTe-DSL as the engine runs it (standalone FlashInfer timings
+# do not reproduce the engine's): the row counts of the decode graph tiers (6 verify rows per
+# sequence) where DeepGEMM was faster by more than 0.5 us per call, per output width (32768: the
+# attention's queries; 36864: with the indexer's queries merged). Tiers 30-88 were profiled; at 32,
+# 52 and 60, which one kernel did not reach, its neighbouring tiers' times stand in. The tiers every
+# 2 sequences (46, 50, 54, 58, 62) lie between profiled tiers where DeepGEMM was faster on both
+# sides: FlashInfer runs one pinned tactic per power-of-two row bucket and slows past 256 rows
+# (tier 42 is 252 rows and keeps it). Every other shape, prefill included, keeps FlashInfer.
+_WQ_B_DEEPGEMM_ROWS = {
+    32768: frozenset(
+        {
+            260,
+            264,
+            270,
+            276,
+            280,
+            288,
+            290,
+            300,
+            310,
+            312,
+            320,
+            324,
+            336,
+            340,
+            348,
+            360,
+            372,
+            384,
+            400,
+            432,
+            440,
+            480,
+            528,
+            560,
+            576,
+            640,
+            672,
+            768,
+        }
+    ),
+    36864: frozenset(
+        {
+            180,
+            192,
+            264,
+            276,
+            288,
+            300,
+            312,
+            324,
+            336,
+            348,
+            360,
+            372,
+            384,
+            432,
+            528,
+            576,
+            672,
+            768,
+        }
+    ),
+}
+
+
+def wq_b_deepgemm_rows(rows: int, width: int) -> bool:
+    """Whether wq_b's GEMM with this many rows and output columns runs on DeepGEMM
+    (SGLANG_OPT_DSV41_WQ_B_DEEPGEMM)."""
+    if (
+        envs.SGLANG_OPT_DSV41_DECODE_ALL_M_DEEPGEMM.get()
+        and width in (16384, 32768, 36864)
+        and 64 <= rows <= 3072
+    ):
+        return True
+    allowed = _WQ_B_DEEPGEMM_ROWS.get(width)
+    if allowed is None:
+        return False
+    if rows in allowed:
+        return True
+    if envs.SGLANG_OPT_DSV41_HIGH_M_DEEPGEMM.get() and 768 < rows <= 3072:
+        return True
+    return False
+
+
+def merged_index_q_rows(
+    config, layer_id: int, compress_ratio: int, attn_tp_size: int, quant_config
+) -> int:
+    """Rows of the V4.1 indexer's query projection that this layer's wq_b also holds, or 0.
+
+    Adapted from DeepInfer deepinfer/model_executor/models/v4_modules/attn.py@a679bb8, whose
+    q_b_proj appends the indexer's q_B rows: both queries project the same q_lora, so one GEMM
+    makes both and the indexer reads its columns of the output. Merged where the layer owns a
+    V4.1 indexer (ratio 1/2, an index source layer) and runs MegaAttention on CUDA, whose
+    FlashMLA kernel reads the queries by token stride, so the attention part needs no copy;
+    without attention TP or CP decode attention TP, which split wq_b's rows over ranks but not
+    the indexer's; with weights whose scales follow the output rows (FP8 block or MXFP8), and
+    without LoRA, which targets the indexer's own wq_b.
+    """
+    parallel = get_parallel()
+    if not (
+        envs.SGLANG_OPT_DSV41_MERGE_INDEX_Q.get()
+        and _is_cuda
+        and getattr(config, "model_type", None) == "deepseek_v41"
+        and compress_ratio in (1, 2)
+        and layer_id in getattr(config, "index_source_layer_ids", ())
+        and attn_tp_size == 1
+        and not (parallel.enable_cp_decode_attn_tp and parallel.attn_cp_size > 1)
+        and get_exec().kernel.dsv4_attn_backend == "flashmla_mega"
+        and (quant_config is None or quant_config.get_name() in ("fp8", "mxfp8"))
+        and not (get_lora().enable_lora or get_lora().lora_paths)
+    ):
+        return 0
+    return config.index_n_heads * config.index_head_dim
+
+
+def merge_index_head_weights_enabled(self_attn) -> bool:
+    """Whether this layer's compressor GEMM also makes its V4.1 indexer's head weights
+    (DeepseekV41Compressor.merge_index_head_weights): a kv_source layer, which owns both,
+    on CUDA with the fused ratio-1/2 write kernels, which read the projection's columns
+    of the merged output in place; once, after the weights load."""
+    compressor = getattr(self_attn, "compressor", None)
+    return (
+        envs.SGLANG_OPT_DSV41_MERGE_INDEX_WEIGHTS.get()
+        and _is_cuda
+        and isinstance(compressor, DeepseekV41Compressor)
+        and isinstance(getattr(self_attn, "indexer", None), DeepseekV41Indexer)
+        and compressor.use_fused_compress
+        and compressor.merged_weight is None
+    )
+
+
+class MergedIndexQWeights:
+    """Load-time merge of wq_b with the indexer's wq_b in the layers that hold both
+    (merged_index_q_rows): each checkpoint tensor of the pair (the weight, and its scale
+    for a quantized checkpoint) waits for its other half, then the two load as one, the
+    attention's rows first."""
+
+    def __init__(self, layer_prefixes: Iterable[str]):
+        self.layer_prefixes = frozenset(layer_prefixes)  # e.g. "model.layers.2.self_attn"
+        self.pending: dict[str, dict[str, torch.Tensor]] = {}
+
+    def target(self, name: str) -> Optional[Tuple[str, str]]:
+        """(merged parameter, part) for a merged layer's wq_b / indexer.wq_b tensor, else None."""
+        for part, infix in (("index", ".indexer.wq_b."), ("q", ".wq_b.")):
+            prefix, sep, suffix = name.rpartition(infix)
+            if sep and prefix in self.layer_prefixes:
+                return f"{prefix}.wq_b.{suffix}", part
+        return None
+
+    def add(self, param_name: str, part: str, tensor: torch.Tensor) -> Optional[torch.Tensor]:
+        """The merged tensor once both parts of param_name are in, else None."""
+        bucket = self.pending.setdefault(param_name, {})
+        assert part not in bucket, f"duplicate {part} part for {param_name}"
+        bucket[part] = tensor
+        if len(bucket) < 2:
+            return None
+        del self.pending[param_name]
+        return torch.cat([bucket["q"], bucket["index"]], dim=0)
+
+
 class MqaAttentionBase(nn.Module):
-    # Class-level default for subclasses that read it without running __init__.
+    # Class-level defaults for subclasses that read them without running __init__.
     wo_a_fp8: bool = False
+    merged_index_q_rows: int = 0
 
     def __init__(
         self,
@@ -1019,6 +1190,7 @@ class MqaAttentionBase(nn.Module):
         wo_a_keeps_quant_config: Optional[bool] = None,
         wo_b_reduce_results: Optional[bool] = None,
         rope_original_seq_len: Optional[int] = None,
+        merge_index_q: bool = False,
     ) -> None:
         super().__init__()
         self.is_dsv41 = getattr(config, "model_type", None) == "deepseek_v41"
@@ -1116,9 +1288,17 @@ class MqaAttentionBase(nn.Module):
                 prefix=add_prefix("wkv", prefix),
             )
         self.q_norm = RMSNorm(self.q_lora_rank, eps=self.eps)
+        # The local indexer's query rows follow the attention's (merged_index_q_rows).
+        self.merged_index_q_rows: int = (
+            merged_index_q_rows(
+                config, layer_id, self.compress_ratio, self.attn_tp_size, quant_config
+            )
+            if merge_index_q
+            else 0
+        )
         self.wq_b = ColumnParallelLinear(
             self.q_lora_rank,
-            self.n_heads * self.head_dim,
+            self.n_heads * self.head_dim + self.merged_index_q_rows,
             bias=False,
             quant_config=quant_config,
             prefix=add_prefix("wq_b", prefix),
@@ -1387,6 +1567,7 @@ class MQALayer(MqaAttentionBase):
             quant_config,
             prefix,
             compress_ratio=compress_ratio_override,
+            merge_index_q=True,
         )
 
         active_rope_scaling = None
@@ -1495,7 +1676,11 @@ class MQALayer(MqaAttentionBase):
                     head_dim=self.head_dim,
                     quant_config=quant_config,
                     prefix=add_prefix("indexer", prefix),
+                    merged_q=self.merged_index_q_rows > 0,
                 )
+        assert not self.merged_index_q_rows or isinstance(
+            self.indexer, DeepseekV41Indexer
+        ), "a merged wq_b needs the V4.1 indexer that reads its query columns"
 
         self.attn_mqa = RadixAttention(
             self.n_local_heads,
@@ -1512,6 +1697,8 @@ class MQALayer(MqaAttentionBase):
             and _is_cuda
             and get_exec().kernel.dsv4_attn_backend == "flashmla_mega"
         )
+        # MegaAttention reads the merged output's query columns in place.
+        assert not self.merged_index_q_rows or self.use_mega_attention
         self.mega_cos_sin_cache = None
         if self.use_mega_attention:
             from decoupled_engine.kernels.ops.attention.dsv4.rope import (
@@ -1527,6 +1714,10 @@ class MQALayer(MqaAttentionBase):
             )
             if self.fuse_wqa_wkv:
                 self.wqkv_a.deepgemm_mxfp8_input = True
+            # wq_b also keeps DeepGEMM-packed weight scales (packed after setup_mega_attention's
+            # row permutation, which runs first), so _normalize_q_lora can hand it a DeepGEMM pair.
+            if self.is_dsv41 and envs.SGLANG_OPT_DSV41_WQ_B_DEEPGEMM.get():
+                self.wq_b.deepgemm_mxfp8_input = True
 
         self.use_fused_qk_norm_rope = _is_hip and _hip.use_fused_qk_norm_rope(self)
         # Static eligibility; token count and wo_b's output format are checked
@@ -1569,10 +1760,13 @@ class MQALayer(MqaAttentionBase):
         )
         if self.mega_wq_b_permuted:
             method = self.wq_b.quant_method
+            # Only the attention's query rows take the kernel's layout; a merged
+            # indexer's rows after them keep the checkpoint order.
+            rows = self.n_local_heads * self.head_dim
             if method.use_mxfp8:
                 for param in (self.wq_b.weight, self.wq_b.weight_scale_inv):
-                    param.data.copy_(
-                        interleave_query_rows(param.data, self.n_local_heads)
+                    param.data[:rows].copy_(
+                        interleave_query_rows(param.data[:rows], self.n_local_heads)
                     )
                 method._process_mxfp8_linear_weight_scale(self.wq_b)
             else:
@@ -1580,13 +1774,16 @@ class MQALayer(MqaAttentionBase):
                 sf = self.wq_b.weight_scale_inv.data.repeat_interleave(
                     block_n // 16, dim=0
                 )
-                sf = (
-                    sf.view(self.n_local_heads, 32, -1)
+                sf[: rows // 16] = (
+                    sf[: rows // 16]
+                    .view(self.n_local_heads, 32, -1)
                     .transpose(0, 1)
-                    .reshape(sf.shape)
+                    .reshape(rows // 16, -1)
                 )
-                self.wq_b.weight.data.copy_(
-                    interleave_query_rows(self.wq_b.weight.data, self.n_local_heads)
+                self.wq_b.weight.data[:rows].copy_(
+                    interleave_query_rows(
+                        self.wq_b.weight.data[:rows], self.n_local_heads
+                    )
                 )
                 self.wq_b.weight_scale_inv.data = sf.contiguous()
                 method.weight_block_size = [16, block_k]
@@ -1766,6 +1963,17 @@ class MQALayer(MqaAttentionBase):
             ):
                 from decoupled_engine.kernels.ops.layernorm.rmsnorm_mxfp8 import rmsnorm_mxfp8
 
+                if self.wq_b.deepgemm_mxfp8_input and wq_b_deepgemm_rows(
+                    q.shape[0], self.wq_b.weight.shape[0]
+                ):
+                    # A (q, DeepGEMM-packed scale) pair: Fp8LinearMethod.apply runs DeepGEMM.
+                    y, quant, scale = rmsnorm_mxfp8(
+                        q,
+                        self.q_norm.weight,
+                        self.q_norm.variance_epsilon,
+                        deepgemm_scales=True,
+                    )
+                    return y, (quant, scale)
                 y, quant, scale = rmsnorm_mxfp8(
                     q, self.q_norm.weight, self.q_norm.variance_epsilon
                 )
@@ -1823,6 +2031,25 @@ class MQALayer(MqaAttentionBase):
         # Fused warp-per-(token, head) rmsnorm-self + RoPE + write to q_out.
         fused_q_norm_rope(q, q_out, self.eps, self.freqs_cis, positions)
         return q_out
+
+    def _compute_q_b_and_index_q(
+        self,
+        q_for_wqb: torch.Tensor,
+        positions: torch.Tensor,
+        q_out: Optional[torch.Tensor],
+        q_lora: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """The attention's queries, and what the indexer reads where it takes q_lora:
+        q_lora itself, or, with a merged wq_b, the indexer's columns of the same GEMM
+        output (rows a wider stride apart; DeepseekV41Indexer.project_q)."""
+        if not self.merged_index_q_rows:
+            return self._compute_q_b(q_for_wqb, positions, q_out), q_lora
+        q, _ = self.wq_b(q_for_wqb)
+        q, index_q = q.split(
+            [q.shape[-1] - self.merged_index_q_rows, self.merged_index_q_rows], dim=-1
+        )
+        # Merged layers run MegaAttention, which reads the queries in place.
+        return q.view(-1, self.n_local_heads, self.head_dim), index_q
 
     def _compute_kv_to_cache(
         self,
@@ -1994,18 +2221,25 @@ class MQALayer(MqaAttentionBase):
         if self.indexer is not None:
             stream_sources.wait_stream(current_stream)
 
-        q = self._compute_q_b(q_for_wqb, positions, q_out)
+        q, index_q = self._compute_q_b_and_index_q(q_for_wqb, positions, q_out, q_lora)
         if self.indexer is not None:
+            if self.merged_index_q_rows:
+                # Its queries come out of the GEMM just issued: the indexer waits for
+                # it only after issuing its head weights, which overlap it.
+                self.indexer.merged_q_ready = current_stream.record_event()
             # Forked above, right after q_lora; recorded here, after the Q chain.
             with torch.cuda.stream(stream_sources):
                 attn_backend.forward_low_ratio_sources(
                     layer=self,
                     x=x,
-                    q_lora=q_lora,
+                    q_lora=index_q,
                     positions=positions,
                     forward_batch=forward_batch,
                     run_compressor=False,
                 )
+            if self.merged_index_q_rows:
+                # Unused when the sources returned early (an idle batch).
+                self.indexer.merged_q_ready = None
 
         with torch.cuda.stream(stream_kv):
             self._compute_kv_to_cache(
@@ -2478,7 +2712,10 @@ class MQALayer(MqaAttentionBase):
                     self, q_lora, q_for_wqb, positions, q_out, unified, use_cp
                 )
             else:
-                q = self._compute_q_b(q_for_wqb, positions, q_out)
+                # q_lora now feeds only the indexer below.
+                q, q_lora = self._compute_q_b_and_index_q(
+                    q_for_wqb, positions, q_out, q_lora
+                )
                 fuse_q_rope = False
             if unified:
                 # unified_kv prefill: keep bf16 kv; the backend writes
@@ -3857,6 +4094,21 @@ class DeepseekV4Model(nn.Module):
                 self.engram_layout,
                 image_token_id=_engram_image_token_id(config),
             )
+        # The side stream of EngramPrefetch; the first forward lists the Engram
+        # layers it serves. Default priority: at high priority a host lookup's
+        # blocks crowd out layer 0's (8K-token steps 88.2 ms, not 82.5).
+        self.engram_stream = (
+            device_module.Stream()
+            if _is_cuda
+            and self.engram_layout is not None
+            and (
+                envs.SGLANG_OPT_DSV41_ENGRAM_PREFETCH.get()
+                or envs.SGLANG_OPT_DSV41_DECODE_ENGRAM_PREFETCH.get()
+            )
+            else None
+        )
+        self._engram_prefetch_layers: Optional[list] = None
+        self._engram_decode_prefetch_layers: Optional[list] = None
 
         if not _is_cuda:
             self.use_fused_mhc_post_pre = (
@@ -3976,6 +4228,55 @@ class DeepseekV4Model(nn.Module):
                 "decoder SWA bounded replay tail misses prompt-logprob rows"
             )
 
+    def _engram_prefetch(
+        self, forward_batch: ForwardBatch, in_graph: bool
+    ) -> Optional[EngramPrefetch]:
+        """An EngramPrefetch for a prefill forward (and optionally decode/verify
+        when SGLANG_OPT_DSV41_DECODE_ENGRAM_PREFETCH is set) when every Engram
+        table reads in place and (for prefill) precedes any bounded-replay tail;
+        None keeps the lookups at the layers."""
+        is_prefill = forward_batch.forward_mode.is_extend_without_speculative()
+        if is_prefill:
+            if not envs.SGLANG_OPT_DSV41_ENGRAM_PREFETCH.get():
+                return None
+            if self._engram_prefetch_layers is None:
+                ids = [
+                    i
+                    for i in range(self.start_layer, self.end_layer)
+                    if self.layers[i].engram is not None
+                ]
+                before_tail = self.late_layer_start is None or (
+                    ids and max(ids) < self.late_layer_start
+                )
+                self._engram_prefetch_layers = (
+                    [self.layers[i].engram for i in ids] if before_tail else []
+                )
+            engrams = self._engram_prefetch_layers
+        else:
+            if (
+                not envs.SGLANG_OPT_DSV41_DECODE_ENGRAM_PREFETCH.get()
+                or forward_batch.forward_mode.is_idle()
+            ):
+                return None
+            if getattr(self, "_engram_decode_prefetch_layers", None) is None:
+                self._engram_decode_prefetch_layers = [
+                    self.layers[i].engram
+                    for i in range(self.start_layer, self.end_layer)
+                    if self.layers[i].engram is not None
+                ]
+            engrams = self._engram_decode_prefetch_layers
+        if (
+            self.engram_stream is None
+            or (
+                is_prefill
+                and check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
+            )
+            # Scheduler-staged rows replace the lookup; staging is set up after load.
+            or not EngramPrefetch.applies(engrams)
+        ):
+            return None
+        return EngramPrefetch(self.engram_stream, engrams, in_graph=in_graph)
+
     def _forward_layers_hc_pre_from_prev(
         self,
         positions: torch.Tensor,
@@ -3988,10 +4289,17 @@ class DeepseekV4Model(nn.Module):
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[LateLayerTail]]:
         assert self.pp_group.world_size == 1, "pre-mix hand-off across PP is not wired"
         hash_ids = None
+        prefetch = None
         cp_extend = (
             is_cp_active(forward_batch) and forward_batch.forward_mode.is_extend()
         )
         if self.engram_hasher is not None:
+            in_graph = (
+                not cp_extend
+                and forward_batch.forward_mode.is_extend()
+                and is_in_breakable_cuda_graph()
+            )
+            prefetch = self._engram_prefetch(forward_batch, in_graph)
             if cp_extend:
                 # n-gram hashing needs each token's predecessors: hash the whole prompt
                 total = int(forward_batch.attn_cp_metadata.total_seq_lens)
@@ -4005,13 +4313,19 @@ class DeepseekV4Model(nn.Module):
                     hash_ids = torch.cat(
                         [hash_ids, hash_ids.new_zeros(pad_rows, *hash_ids.shape[1:])]
                     )
-            elif (
-                forward_batch.forward_mode.is_extend() and is_in_breakable_cuda_graph()
-            ):
+            elif in_graph:
                 hash_ids = self.engram_hasher.new_hash_ids(input_ids)
-                bcg_deepseek_v4_engram_hash_ids(self.engram_hasher, input_ids, hash_ids)
+                # The break hashes each replay's tokens and starts their lookups.
+                rows = prefetch.new_rows(hash_ids) if prefetch is not None else ()
+                bcg_deepseek_v4_engram_hash_ids(
+                    self.engram_hasher, input_ids, hash_ids, prefetch, *rows
+                )
+                del rows
             else:
                 hash_ids = self.engram_hasher(input_ids, forward_batch)
+            if prefetch is not None and not in_graph:
+                # Every Engram layer's lookup overlaps the layers before it.
+                prefetch.issue(hash_ids)
         tail = None
         if (
             self.late_layer_start is not None
@@ -4188,14 +4502,20 @@ class DeepseekV4Model(nn.Module):
                     )
             engram = self.layers[i].engram
             if engram is not None:
-                # No local name holds the pre-Engram residual: it would stay alive
-                # until the next Engram layer.
+                # No local name holds the pre-Engram residual or the looked-up rows:
+                # they would stay alive until the next Engram layer.
                 hidden_states = engram(
                     state.residual,
                     hash_ids[:, engram.layer_hash_index],
                     forward_batch,
                     input_ids=input_ids,
                     cp_all_tokens=cp_extend,
+                    rows=(
+                        prefetch.wait(engram.layer_hash_index)
+                        if prefetch is not None
+                        and engram.layer_hash_index in prefetch
+                        else None
+                    ),
                 )
                 state = state.with_residual(hidden_states)
                 if _is_cuda:
@@ -5123,6 +5443,8 @@ class DeepseekV4ForCausalLM(nn.Module):
                 self_attn.indexer.compressor.apply_ape_hotfix()
             self_attn.refresh_attn_sink_cache()
             layer.refresh_mhc_norm_weight_cache()
+            if merge_index_head_weights_enabled(self_attn):
+                self_attn.compressor.merge_index_head_weights(self_attn.indexer)
         layers = self.model.layers
         for i, layer in enumerate(layers):
             if isinstance(layer, DeepseekV4PlatformDecoderLayer):
@@ -5331,6 +5653,11 @@ class DeepseekV4ForCausalLM(nn.Module):
 
         fuse_wqa_wkv = envs.SGLANG_OPT_FUSE_WQA_WKV.get()
         cache_wqkv_a_weight: dict[str, dict[str, torch.Tensor]] = {}
+        merged_index_q = MergedIndexQWeights(
+            name
+            for name, module in self.named_modules()
+            if getattr(module, "merged_index_q_rows", 0)
+        )
         skipped_by_group: dict[str, int] = {}
         # V4 checkpoints must load every compressor / indexer tensor.
         is_dsv41 = getattr(self.config, "model_type", None) == "deepseek_v41"
@@ -5617,6 +5944,23 @@ class DeepseekV4ForCausalLM(nn.Module):
                                     )
                                     loaded_params.add(param_name)
                                     cache_wqkv_a_weight.pop(param_name)
+                            elif (target := merged_index_q.target(name)) is not None:
+                                param_name, part = target
+                                fused_weight = merged_index_q.add(
+                                    param_name,
+                                    part,
+                                    _clone_if_runai_streamed_tensor(loaded_weight),
+                                )
+                                if fused_weight is not None:
+                                    param = params_dict[param_name]
+                                    maybe_executor_submit(
+                                        executor=executor,
+                                        futures=futures,
+                                        use_async=use_async_loading,
+                                        func=auto_weight_loader(param),
+                                        func_args=(param, fused_weight),
+                                    )
+                                    loaded_params.add(param_name)
                             else:
                                 if (
                                     "k_scale" in name or "v_scale" in name
@@ -5653,6 +5997,7 @@ class DeepseekV4ForCausalLM(nn.Module):
 
         assert len(cache_compressor_weight) == 0
         assert len(cache_wqkv_a_weight) == 0, cache_wqkv_a_weight.keys()
+        assert not merged_index_q.pending, merged_index_q.pending.keys()
         if skipped_by_group:
             log_info_on_rank0(
                 logger,
@@ -5722,10 +6067,12 @@ class DeepseekV4ForCausalLM(nn.Module):
 # class unchanged. Do not re-add an EntryClass here — the model registry rejects
 # duplicate class names.
 # EntryClass = [DeepseekV4ForCausalLM]  # see deepseek_v4_vl.py
-# The deepseek_v4_vl.py wrapper also serves DeepSeek-V4.1 (text and vision).
-# TODO: make its vision tower, processor and vision_n_layers checks leave
-# model_type "deepseek_v41" to this class's in-model ViT (self.vision,
+# The deepseek_v4_vl.py wrapper also serves DeepSeek-V4.1: for model_type
+# "deepseek_v41" it builds no vision tower of its own and hands the forward,
+# image padding and weights to this class's in-model ViT (self.vision,
 # prepare_language_model_inputs).
+# TODO: register the V4.1 image processor for model_type "deepseek_v41"
+# (multimodal/processors/deepseek_v4_vl.py serves the wrapper's V4 layout).
 
 
 def _dequant_fp8(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:

@@ -603,11 +603,15 @@ class SchedulerSymmetricMixin:
             self.tree_cache, "dsv4_uniform_cache_lifecycle", False
         ):
             from decoupled_engine.srt.disaggregation.symmetric.planes import advertised_host
+            from decoupled_engine.srt.mem_cache.peer_kv_servicer import servicer_group_port
 
-            owner_peer_kv_addr = (
-                f"{advertised_host(self.server_args)}:"
-                f"{self.server_args.peer_kv_servicer_port}"
+            # This DP rank's own servicer (its attention-TP rank 0's port).
+            port = servicer_group_port(
+                self.server_args.peer_kv_servicer_port,
+                get_parallel().tp_rank,
+                get_parallel().attn_tp_rank,
             )
+            owner_peer_kv_addr = f"{advertised_host(self.server_args)}:{port}"
         late_d_mode = getattr(get_disagg(), "disaggregation_late_d", LATE_D_OFF)
         self.export_table = ExportTable(
             owner_plane,
@@ -898,9 +902,27 @@ class SchedulerSymmetricMixin:
         # The router advertises rank-0 endpoints; every TP rank talks to its
         # own peer rank (homogeneous TP), so rewrite the
         # address to this rank's channel (planes.plane_bind_addrs convention).
-        from decoupled_engine.srt.disaggregation.symmetric.planes import rank_addr
+        from decoupled_engine.srt.disaggregation.symmetric.planes import (
+            dp_pairing,
+            import_dp_rank,
+            rank_addr,
+        )
 
-        tp_rank = get_parallel().tp_rank
+        parallel = get_parallel()
+        tp_rank = parallel.tp_rank
+        if dp_pairing(parallel):
+            # DP attention: the D-leg sits on import_dp_rank of its worker (the
+            # DP controller put it there); this rank publishes to that reader.
+            # An import keeps the owner worker's rank-0 channel until the
+            # owner's first publication names its rank (pull/importer.py).
+            if export_mark is not None and not export_mark.candidates:
+                export_mark.reader_addr = rank_addr(
+                    export_mark.reader_addr,
+                    import_dp_rank(export_mark.transfer_id, parallel.attn_dp_size),
+                )
+                return export_mark, import_mark, None
+            if export_mark is None:
+                return export_mark, import_mark, None
         if export_mark is not None and export_mark.candidates:
             # Late D stage 2: every candidate reader, before any bind.
             for cand in export_mark.candidates:
@@ -1142,9 +1164,13 @@ class SchedulerSymmetricMixin:
             # An admitted chunk must continue even when prefill admission is
             # full; retain its slot until its final chunk joins the batch.
             occupied += 1
-        ready, failed = self.import_queue.pop_ready(
-            max_ready=max(0, capacity - occupied)
-        )
+        max_ready = max(0, capacity - occupied)
+        sync_ahead_cap = getattr(self, "_sync_ahead_cap", None)
+        if sync_ahead_cap is not None:
+            # SGLANG_DP_SYNC_AHEAD: this pass runs on the rows this rank sent one
+            # pass ago; its batch must fit the request count it sent.
+            max_ready = min(max_ready, max(0, sync_ahead_cap - occupied))
+        ready, failed = self.import_queue.pop_ready(max_ready=max_ready)
         with phase("sym.import.fallback"):
             for req, reason in failed:
                 self._symmetric_import_fallback(req, reason)
@@ -1159,6 +1185,16 @@ class SchedulerSymmetricMixin:
         # once per pass, after batch formation; it clears defer_admission for
         # a pass that must walk here (memory-blocked late-D claim, the escape
         # in admit_after_launch.py).
+        headroom_on = getattr(self.import_queue, "headroom_on", None)
+        if headroom_on is not None and headroom_on():
+            # SGLANG_SYMMETRIC_IMPORT_HEADROOM_TOKENS: free pages ahead of the
+            # next import, evicted in a pass with no import work of its own.
+            self.import_queue.top_up_headroom(busy=bool(ready))
+        end_pass = getattr(self.import_queue, "end_pass", None)
+        if end_pass is not None:
+            # The next pass's admissions (at arrival, then here) count afresh
+            # (SGLANG_SYMMETRIC_IMPORT_ADMITS_PER_PASS).
+            end_pass()
         binder = getattr(self, "_sym_late_binder", None)
         if binder is not None:
             # Late D: after the BEGIN pickup and the walk.
@@ -1775,7 +1811,7 @@ class SchedulerSymmetricMixin:
         if reason == COMPUTE_ABORT:
             self._symmetric_stop_computed(req, reason)
             if req.is_holding_kv:
-                self.export_table.free_swa_branch_window(req)
+                self.export_table.drop_swa_branch_window(req)
                 release_kv_cache(req, self.tree_cache, checkpoint=False)
             return
         if reason == LATE_READER_GONE:
@@ -1828,10 +1864,10 @@ class SchedulerSymmetricMixin:
             # Its next chunk inserts are the standard ones: the recorded chunk
             # ends no longer describe how its prompt enters the tree.
             req.release_insert_chunk_ends = None
-            # A plain request has no SWA below swa_evicted_seqlen: a window the
-            # trim kept there is freed, and no chunk insert caches SWA at the
-            # branching point.
-            self.export_table.free_swa_branch_window(req)
+            # The window trim_swa kept at its branching point cannot go into its
+            # next chunk insert: that insert would free SWA from the branching
+            # point on, which trim_swa freed already.
+            self.export_table.drop_swa_branch_window(req)
             return
         if reason != RELEASED:
             logger.warning(
@@ -1844,19 +1880,36 @@ class SchedulerSymmetricMixin:
             # Inserts the (finished) request's prefix into the radix tree and
             # frees the rest, exactly like a Local finish.
             if isinstance(req.finished_reason, FINISH_ABORT):
-                self.export_table.free_swa_branch_window(req)
+                self.export_table.drop_swa_branch_window(req)
                 release_kv_cache(req, self.tree_cache, checkpoint=False)
             else:
-                if (
+                swa_live_floor = getattr(
+                    self.export_table, "_swa_live_floor", ExportTable._swa_live_floor
+                )
+                has_swa_branch_window = (
                     req.swa_branching_seqlen is not None
-                    and req.swa_branching_seqlen > req.cache_protected_len
-                ):
+                    and req.swa_branching_seqlen > swa_live_floor(req)
+                )
+                if has_swa_branch_window:
                     # A standard prefill's chunk insert caches the SWA window at
                     # the branching point; the finish insert stops there instead.
-                    self.export_table.insert_swa_branch_window(
-                        req, lambda: maybe_cache_unfinished_req(req, self.tree_cache)
+                    with self.export_table.swa_branch_window_open(req):
+                        maybe_cache_unfinished_req(req, self.tree_cache)
+                finish_releases = (
+                    getattr(
+                        getattr(self, "batch_result_processor", None),
+                        "finish_releases",
+                        None,
                     )
-                release_kv_cache(req, self.tree_cache, checkpoint=True)
+                    if envs.SGLANG_OPT_DEFER_EXPORT_RELEASE.get()
+                    and reason == RELEASED
+                    and not has_swa_branch_window
+                    else None
+                )
+                if finish_releases is None or not finish_releases.defer(
+                    req, checkpoint=True
+                ):
+                    release_kv_cache(req, self.tree_cache, checkpoint=True)
 
     def _symmetric_import_fallback(self: Scheduler, req: Req, reason: str) -> None:
         """Import failed / timed out: recompute locally."""

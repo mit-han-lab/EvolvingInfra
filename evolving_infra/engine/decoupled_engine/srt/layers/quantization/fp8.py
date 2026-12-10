@@ -22,7 +22,8 @@ from decoupled_engine.srt.distributed.device_communicators.pynccl_allocator impo
     use_symmetric_memory,
 )
 from decoupled_engine.srt.environ import envs
-from decoupled_engine.srt.hardware_backend.npu.utils import is_npu_arch35
+def is_npu_arch35(*_args, **_kwargs) -> bool:
+    return False
 from decoupled_engine.srt.layers.amx_utils import (
     CPUQuantMethod,
     _amx_process_weight_after_loading,
@@ -79,7 +80,7 @@ from decoupled_engine.srt.layers.quantization.fp8_utils import (
     use_aiter_bpreshuffle_gemm,
 )
 from decoupled_engine.srt.layers.quantization.kv_cache import BaseKVCacheMethod
-from decoupled_engine.srt.layers.quantization.marlin_utils_fp8 import prepare_fp8_layer_for_marlin
+prepare_fp8_layer_for_marlin = None
 from decoupled_engine.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
 from decoupled_engine.srt.layers.quantization.unquant import (
     UnquantizedFusedMoEMethod,
@@ -1349,6 +1350,25 @@ class Fp8LinearMethod(LinearMethodBase):
                 layer.weight_scale_inv_deepgemm,
                 input_scale=x[1],
                 bias=bias,
+            )
+        elif (
+            mxfp8_view
+            and not isinstance(x, tuple)
+            and getattr(layer, "deepgemm_mxfp8_input", False)
+            and getattr(layer, "deepgemm_mxfp8_max_rows", 0) > 0
+            and getattr(layer, "weight_scale_inv_deepgemm", None) is not None
+            and not self.mxfp8_dense_backend.is_deep_gemm()
+            and x.dtype == torch.bfloat16
+            and x.is_contiguous()
+            and 0 < (x.numel() // x.shape[-1]) <= layer.deepgemm_mxfp8_max_rows
+        ):
+            return deepgemm_w8a8_mxfp8_linear_with_fallback(
+                x,
+                layer.weight,
+                layer.weight_scale_inv_deepgemm,
+                input_scale=None,
+                bias=bias,
+                weight_scale_swizzled=getattr(layer, "weight_scale_inv_swizzled", None),
             )
         elif self.block_fp8_as_mxfp8 and isinstance(x, tuple):
             # A legacy (q, scale) block-fp8 pair keeps the block kernel.

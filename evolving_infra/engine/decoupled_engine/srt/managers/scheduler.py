@@ -16,6 +16,7 @@
 
 import dataclasses
 import faulthandler
+import gc
 import logging
 import math
 import os
@@ -131,7 +132,8 @@ from decoupled_engine.srt.distributed.parallel_state import (
 from decoupled_engine.srt.dllm.mixin.scheduler import SchedulerDllmMixin
 from decoupled_engine.srt.environ import envs
 from decoupled_engine.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
-from decoupled_engine.srt.hardware_backend.mlx.runtime import use_mlx
+def use_mlx() -> bool:
+    return False
 from decoupled_engine.srt.layers.dp_attention import get_dp_tp_group
 from decoupled_engine.srt.layers.moe import initialize_moe_config
 from decoupled_engine.srt.layers.quantization.fp4_utils import initialize_fp4_gemm_config
@@ -244,10 +246,13 @@ from decoupled_engine.srt.managers.schedule_batch import (
     retract_all,
 )
 from decoupled_engine.srt.managers.schedule_policy import (
+    CHUNK_SHARE_SCAN,
     AddReqResult,
     PrefillAdder,
     SchedulePolicy,
+    chunk_share_allowance,
     mamba_prefill_chunk_grid,
+    spend_chunk_share,
 )
 from decoupled_engine.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
@@ -812,7 +817,27 @@ class Scheduler(
         self.init_rank_consensus_checker()
 
         self.is_initializing = False
+        self._init_lockstep_gc()
         self.init_startup_timing_summary()
+
+    def _init_lockstep_gc(self) -> None:
+        # Adapted from DeepInfer deepinfer/worker/base.py@a679bb8.
+        interval = envs.SGLANG_OPT_LOCKSTEP_GC_INTERVAL.get()
+        self._lockstep_gc_interval = int(interval) if interval and interval > 0 else 0
+        if self._lockstep_gc_interval > 0:
+            gc.collect()
+            gc.freeze()
+            gc.disable()
+            if get_parallel().tp_rank == 0:
+                logger.info(
+                    "Lockstep GC enabled: frozen/disabled automatic GC, collecting every %d steps.",
+                    self._lockstep_gc_interval,
+                )
+
+    def _maybe_run_lockstep_gc(self) -> None:
+        interval = getattr(self, "_lockstep_gc_interval", 0)
+        if interval > 0 and self.forward_ct > 0 and (self.forward_ct % interval == 0):
+            gc.collect()
 
     def init_startup_timing_begin(self) -> None:
         self.scheduler_startup_begin = time.perf_counter()
@@ -1478,6 +1503,15 @@ class Scheduler(
         )
         if sizer.profile_and_fit():
             self.dynamic_chunk_sizer = sizer
+
+    def _has_prefill_work(self) -> bool:
+        """Work the next prefill admission could schedule (get_new_batch_prefill
+        returns no batch without any of it)."""
+        return (
+            len(self.waiting_queue) > 0
+            or self.chunked_req is not None
+            or self.grammar_manager.has_waiting_grammars()
+        )
 
     def _should_defer_prefill(self, running_batch: ScheduleBatch) -> bool:
         if self._prefill_decode_interval_remaining == 0:
@@ -2273,7 +2307,10 @@ class Scheduler(
         if (
             envs.SGLANG_HICACHE_PREFETCH_NEXT_BATCH.get()
             and self.disaggregation_mode == DisaggregationMode.SYMMETRIC
-            and self.enable_hierarchical_cache
+            and (
+                self.enable_hierarchical_cache
+                or self.enable_unified_cache_external_linker
+            )
         ):
             from decoupled_engine.srt.managers.scheduler_components.next_batch_host_prefetch import (
                 NextBatchHostPrefetch,
@@ -2409,6 +2446,14 @@ class Scheduler(
         # once, after that result and the launch, ahead of the routing sample
         # and the state push. None when off (no call).
         kv_events_end_pass = kv_events_end_pass_hook(self)
+        # SGLANG_DP_SYNC_AHEAD: each decode pass's MLP-sync rows are gathered one
+        # pass ahead, off this thread (scheduler_components/dp_sync_ahead.py).
+        # Every rank arms it here. None when off.
+        from decoupled_engine.srt.managers.scheduler_components.dp_sync_ahead import (
+            DPSyncAhead,
+        )
+
+        self.dp_sync_ahead = DPSyncAhead.for_loop(self)
         # SGLANG_SCHED_PHASE_TIMERS: loop steps as loop.* phases (launch gap
         # attribution); off: one local bool test per step.
         timers_on = PHASES.enabled
@@ -2922,17 +2967,7 @@ class Scheduler(
         self.grammar_manager = GrammarManager(self)
 
     def maybe_init_scripted_scheduler_hook(self) -> None:
-        if envs.SGLANG_TEST_SCRIPTED_RUNTIME.get():
-            from decoupled_engine.test.scripted_runtime.scheduler_hook import (
-                ScriptedSchedulerHook,
-            )
-
-            self.scripted_scheduler_hook = ScriptedSchedulerHook(
-                scheduler=self,
-                tokenizer_recv_proxy=self.ipc_channels.recv_from_tokenizer,
-            )
-        else:
-            self.scripted_scheduler_hook = None
+        self.scripted_scheduler_hook = None
 
     def _hosts_rust_server(self) -> bool:
         """Whether this scheduler rank embeds the Rust server (rank 0 only) —
@@ -3149,6 +3184,7 @@ class Scheduler(
         from decoupled_engine.srt.mem_cache.peer_kv_servicer import (
             PeerKVServicer,
             build_owner_transfer_engine,
+            servicer_bind_port,
         )
         from decoupled_engine.srt.mem_cache.unified_cache.components import peek_time_counter
         from decoupled_engine.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
@@ -3222,6 +3258,8 @@ class Scheduler(
                 or host_dedup is not None
                 or ps.pp_size != 1
                 or ps.dp_size != 1
+                # A reader prepares a GPU export at the owner's rank 0.
+                or ps.attn_dp_size != 1
                 or ps.dcp_size != 1
                 or ps.nnodes != 1
                 or (
@@ -3265,8 +3303,10 @@ class Scheduler(
         self.peer_kv_servicer = PeerKVServicer(
             host_pool_group=self.tree_cache.host_pool_group,
             page_size=self.tree_cache.page_size,
-            bind_port=(
-                self.server_args.peer_kv_servicer_port + get_parallel().attn_tp_rank
+            # One servicer per GPU: under DP attention one per (DP rank,
+            # attention-TP rank), each DP rank's host tier its own.
+            bind_port=servicer_bind_port(
+                self.server_args.peer_kv_servicer_port, get_parallel().tp_rank
             ),
             max_leased_bytes=int(
                 _resolved(self.server_args, "peer_kv_servicer_max_leased_gb") * (1 << 30)
@@ -3593,7 +3633,19 @@ class Scheduler(
             symmetric_async_seed=getattr(self, "_symmetric_copy_draft_seed", False),
             symmetric_seed_on_host=getattr(self, "_symmetric_seed_on_host", False),
             prefill_result_stamp=self._symmetric_push_result_stamp(),
+            finish_releases=self._finish_release_queue(),
         )
+
+    def _finish_release_queue(self):
+        """SGLANG_FINISH_RELEASE_TOKENS_PER_PASS: the queue of finished
+        requests released at the loop's next flush, else None (no import)."""
+        if envs.SGLANG_FINISH_RELEASE_TOKENS_PER_PASS.get() <= 0:
+            return None
+        from decoupled_engine.srt.managers.scheduler_components.finish_release_queue import (
+            FinishReleaseQueue,
+        )
+
+        return FinishReleaseQueue.from_env(self)
 
     def _symmetric_push_result_stamp(self):
         """The opt-in state push's result stamp on a symmetric worker (TP0
@@ -4988,6 +5040,29 @@ class Scheduler(
         self.process_pending_chunked_abort()
         self._process_hicache_events()
 
+        # SGLANG_DP_SYNC_AHEAD (scheduler_components/dp_sync_ahead.py): every
+        # rank's rows for this pass, sent at the previous formation. Rows that
+        # allow it run this pass without a sync; the same rows are on every
+        # rank, so every rank decides alike. None: sync as before.
+        sync_ahead = getattr(self, "dp_sync_ahead", None)
+        ahead = sync_ahead.take() if sync_ahead is not None else None
+        if ahead is not None:
+            from decoupled_engine.srt.managers.scheduler_components.dp_sync_ahead import (
+                rows_allow_pass_ahead,
+            )
+
+            rows = ahead[0]
+            # What the sync would have told the prefill skip below (DPPrefillWork).
+            self.dp_attn_adapter.peer_prefill_work.any_rank = bool(
+                rows.reshape(rows.shape[0], -1)[:, 11].any()
+            )
+            if rows_allow_pass_ahead(rows):
+                sync_ahead.passes_ahead += 1
+            else:
+                sync_ahead.passes_synced += 1
+                ahead = None
+        self._sync_ahead_cap = ahead[1] if ahead is not None else None
+
         if self.dllm_config is not None:
             self.dllm_manager.filter_finished_reqs()
 
@@ -5070,26 +5145,42 @@ class Scheduler(
             # before scheduling prefill/decode as usual.
             running_batch = self.symmetric_pre_schedule(running_batch)
 
+        prefill_sync = (
+            self.require_mlp_sync
+            and not self.spec_algorithm.is_none()
+            and not envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get()
+        )
         if self.dllm_config is not None:
             new_batch = self.get_new_batch_dllm(running_batch)
+        elif ahead is not None:
+            # No rank had prefill work when the rows were sent: a decode pass,
+            # no admission and no sync on it (prefill work since then waits for
+            # the next pass, whose rows report it).
+            new_batch = None
+            prefill_sync = False
         elif self._should_defer_prefill(running_batch):
             new_batch = None
+        elif prefill_sync and not self.dp_attn_adapter.peer_prefill_work.any_rank:
+            # The last DP sync saw no prefill work on any rank (the same value on
+            # every rank), so every rank's new batch is None: skip admission and
+            # the sync on it. Work that arrived since is reported by this pass's
+            # sync and admitted on the next pass.
+            new_batch = None
+            prefill_sync = False
         else:
             prefill_plan = self.get_new_batch_prefill(running_batch)
             new_batch = prefill_plan.batch_to_run
             running_batch = prefill_plan.running_batch
 
         need_mlp_sync = self.require_mlp_sync
-        if (
-            need_mlp_sync
-            and not self.spec_algorithm.is_none()
-            and not envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get()
-        ):
+        if prefill_sync:
             # NOTE: This branch makes sure prefill and decode batches will not be mixed when spec and dp-attn is enabled.
             # Before merging the new batch into running batch:
             # 1. All new batches are none -> need_mlp_sync remains true (sync is needed for decode batch).
             # 2. All new batches are some (prefill / idle) -> we do not need prepare mlp sync one more time.
-            new_batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(new_batch)
+            new_batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(
+                new_batch, prefill_work=self._has_prefill_work()
+            )
             need_mlp_sync = new_batch is None
 
         if new_batch is not None:
@@ -5108,9 +5199,19 @@ class Scheduler(
                 ret = None
 
         # Handle DP attention and log stats
-        ret = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(
-            ret, need_sync=need_mlp_sync
-        )
+        if ahead is not None:
+            if ret is not None and ret.batch_size() > ahead[1]:
+                raise RuntimeError(
+                    f"DP sync ahead: batch of {ret.batch_size()} requests over the "
+                    f"{ahead[1]} this rank sent"
+                )
+            ret = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(
+                ret, prefill_work=self._has_prefill_work(), gathered=ahead[0]
+            )
+        else:
+            ret = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(
+                ret, need_sync=need_mlp_sync, prefill_work=self._has_prefill_work()
+            )
         # Decode->extend conversion keeps a heterogeneous dp step replayable.
         # A converted running batch stays the running batch; next step it comes
         # back as last_batch and is filtered in place, not merged with itself.
@@ -5125,7 +5226,27 @@ class Scheduler(
         if ret:
             set_schedule_time_batch(ret)
 
+        if sync_ahead is not None and ret is not None and not ret.is_extend_in_batch:
+            # The next pass's rows, sent now. Every rank sends after the same
+            # passes: a batch on any rank and the extend flag come from gathered
+            # rows.
+            self._send_sync_ahead(running_batch)
+
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
+
+    def _send_sync_ahead(self, running_batch: ScheduleBatch) -> None:
+        """SGLANG_DP_SYNC_AHEAD: this rank's row for its next pass. At most the
+        requests that continue plus the imports that landed may run then
+        (finishes and retractions only remove requests; the merge is capped)."""
+        bound = running_batch.batch_size()
+        import_queue = getattr(self, "import_queue", None)
+        if import_queue is not None:
+            bound += import_queue.ready_count()
+        bound = min(bound, self.req_to_token_pool.size, self.max_running_requests)
+        row = self.dp_attn_adapter.sync_ahead_row(
+            running_batch, bound, prefill_work=self._has_prefill_work()
+        )
+        self.dp_sync_ahead.send(row, bound)
 
     def get_num_allocatable_reqs(
         self,
@@ -5307,14 +5428,22 @@ class Scheduler(
         if routing_tracker is not None:
             routing_tracker.on_admission(self, adder, "before_scan")
 
+        # The chunk this pass's other requests join (FCFS chunk sharing's allowance).
+        share_owner = self.chunked_req
         if self.chunked_req is not None:
             self.chunked_req.init_next_round_input()
-            adder.chunked_req_limit = self.policy.shortest_prefill_chunk_limit(
+            limit_args = (
                 self.chunked_req,
                 self.waiting_queue,
                 adder.rem_chunk_tokens or 0,
                 self.page_size,
             )
+            adder.chunked_req_limit = self.policy.shortest_prefill_chunk_limit(
+                *limit_args
+            )
+            if adder.chunked_req_limit is None:
+                # FCFS chunk sharing (SGLANG_PREFILL_CHUNK_SHARE); None when off.
+                adder.chunked_req_limit = self.policy.chunk_share_limit(*limit_args)
             self.chunked_req = adder.add_chunked_req(self.chunked_req)
             if not adder.can_run_list:
                 if routing_tracker is not None:
@@ -5350,6 +5479,29 @@ class Scheduler(
             else self.waiting_queue
         )
         buffer_pipeline = self.tree_cache.buffer_pipeline
+        # FCFS chunk sharing: while the chunk runs on past this pass, requests that
+        # do not fit whole beside it are skipped (they keep their place), up to
+        # CHUNK_SHARE_SCAN of them; otherwise the scan stops at the first misfit.
+        share_skips = (
+            CHUNK_SHARE_SCAN
+            if self.chunked_req is not None
+            and envs.SGLANG_PREFILL_CHUNK_SHARE.get() > 0
+            else 0
+        )
+        fast_skip_enabled = (
+            share_skips > 0
+            and envs.SGLANG_OPT_PREFILL_CHUNK_SHARE_FAST_SKIP.get()
+            and not self.enable_hicache_storage
+            and not self.enable_lmcache
+            and not need_mode
+            and getattr(self, "bootstrap_prefetch", None) is None
+            and getattr(self, "jit_pull", None) is None
+        )
+        tree_insert_epoch = (
+            getattr(self.tree_cache, "insert_epoch", None)
+            if fast_skip_enabled
+            else None
+        )
         # Get requests from the waiting queue to a new prefill batch
         for req in scan_order:
             # A spent pass budget admits no one, even before the first
@@ -5407,7 +5559,37 @@ class Scheduler(
                     # marks the staged span below once it is surfaced.
                     req.host_hit_is_storage = False
 
+            if (
+                fast_skip_enabled
+                and share_skips > 0
+                and adder.rem_chunk_tokens is not None
+                and tree_insert_epoch is not None
+                and getattr(req, "_chunk_share_match_epoch", None) == tree_insert_epoch
+                and not req.output_ids
+                and req.multimodal_inputs is None
+                and not req.is_retracted
+                and not req.kv.holds_mamba
+                and req.storage_hit_length == 0
+                and getattr(req, "full_untruncated_fill_ids", None) is not None
+                and len(req.full_untruncated_fill_ids)
+                - req.prefix_len
+                - req.host_hit_length
+                > adder.rem_chunk_tokens
+            ):
+                share_skips -= 1
+                continue
+
             req.init_next_round_input(self.tree_cache)
+            if (
+                fast_skip_enabled
+                and tree_insert_epoch is not None
+                and not req.output_ids
+                and req.multimodal_inputs is None
+                and not req.is_retracted
+                and not req.kv.holds_mamba
+                and req.storage_hit_length == 0
+            ):
+                req._chunk_share_match_epoch = tree_insert_epoch
             # Late D, symmetric: the tokens this start must leave to a
             # memory-blocked claim (with escalation); 0 otherwise.
             reserve = (
@@ -5438,6 +5620,19 @@ class Scheduler(
             # Screen unbound requests before allocating tokens or starting a
             # new partial request.
             if need_mode and self.late_d_need_skip(req, adder):
+                self._revert_unadded_mamba(req, adder)
+                continue
+            if (
+                share_skips > 0
+                and adder.rem_chunk_tokens is not None
+                and len(req.full_untruncated_fill_ids)
+                - req.prefix_len
+                - req.host_hit_length
+                > adder.rem_chunk_tokens
+            ):
+                # Too large to fit whole beside the running chunk, which owns the
+                # only partial slot: skip it before add_one_req touches its state.
+                share_skips -= 1
                 self._revert_unadded_mamba(req, adder)
                 continue
             res = adder.add_one_req(
@@ -5499,10 +5694,13 @@ class Scheduler(
             for req in adder.preempt_list:
                 self._add_request_to_queue(req)
 
+        spend_chunk_share(share_owner, can_run_list)
+
         if adder.new_chunked_req is not None:
             # Update chunked prefill
             assert self.chunked_req is None
             self.chunked_req = adder.new_chunked_req
+            self.chunked_req.chunk_share_left = chunk_share_allowance(self.chunked_req)
 
         batch_chunked_req = self.chunked_req
         if batch_chunked_req is not None:
@@ -6272,6 +6470,7 @@ class Scheduler(
                 self._pending_chunked_abort_req = self.chunked_req
 
         self._maybe_report_active_ranks()
+        self._maybe_run_lockstep_gc()
 
         if self.sched_tracer is not None:
             self.sched_tracer.on_forward_end(
@@ -6806,6 +7005,13 @@ class Scheduler(
             idle &= len(self.disagg_decode_prealloc_queue.retracted_queue) == 0
 
         if not for_health_check:
+            finish_releases = getattr(
+                getattr(self, "batch_result_processor", None), "finish_releases", None
+            )
+            if finish_releases is not None:
+                # Finished requests released at the loop's next flush still
+                # hold their pages, locks and request rows.
+                idle &= len(finish_releases) == 0
             host_prefetch = getattr(self, "next_batch_host_prefetch", None)
             if host_prefetch is not None:
                 # A canceled lookahead row can still pin cache pages until
@@ -6844,6 +7050,15 @@ class Scheduler(
             # HiSparse: staging requests transitioning prefill -> decode
             if self.enable_hisparse:
                 idle &= not self.hisparse_coordinator.has_ongoing_staging()
+
+            # External linker (e.g. Mooncake Shared L2): wait for async offloads
+            # and Decode delta-only output offloads before idle/flush checks.
+            if self.enable_unified_cache_external_linker:
+                linker = getattr(self.tree_cache, "linker", None)
+                if linker is not None:
+                    idle &= len(linker.pending_offloads) == 0
+                    idle &= not linker.has_inflight_delta_offloads()
+                    idle &= len(linker.inflight_prefetches) == 0
 
             # HiCache: in-flight async ops (GPU↔Host↔L3) must drain before
             # destructive operations like attach/detach/flush_cache.
@@ -7036,6 +7251,14 @@ class Scheduler(
         tree_cache = getattr(self, "tree_cache", None)
         if getattr(tree_cache, "dsv4_uniform_swa_residency", "full") == "window":
             ei_state["dsv4_window"] = tree_cache.dsv4_window_info()
+        # The peer KV pulls this rank takes: the router hints and prices a
+        # pull only for a reader that takes one, net of its replay.
+        if hasattr(tree_cache, "peer_pull_info"):
+            ei_state["peer_kv_pull"] = tree_cache.peer_pull_info()
+        # Prefetch outcome counters (cumulative, this rank), among them the peer
+        # pulls whose host pages were bound at issue and their fallbacks.
+        if hasattr(tree_cache, "prefetch_outcome_stats_snapshot"):
+            ei_state["prefetch_outcomes"] = tree_cache.prefetch_outcome_stats_snapshot()
         if ei_state:
             from decoupled_engine.srt.utils.msgspec_utils import msgspec_to_builtins
 

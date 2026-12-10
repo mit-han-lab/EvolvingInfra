@@ -35,29 +35,11 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-_SUPPORTED_ARCHITECTURES = frozenset(
-    {
-        "LlamaForCausalLM",
-        "Qwen2ForCausalLM",
-        "Qwen3ForCausalLM",
-    }
-)
+_SUPPORTED_ARCHITECTURES = frozenset()
 _SUPPORTED_DTYPES = frozenset({torch.float16, torch.bfloat16})
 
 
 def _get_canonical_model_class(architecture: str):
-    if architecture == "LlamaForCausalLM":
-        from decoupled_engine.srt.models.llama import LlamaForCausalLM
-
-        return LlamaForCausalLM
-    if architecture == "Qwen2ForCausalLM":
-        from decoupled_engine.srt.models.qwen2 import Qwen2ForCausalLM
-
-        return Qwen2ForCausalLM
-    if architecture == "Qwen3ForCausalLM":
-        from decoupled_engine.srt.models.qwen3 import Qwen3ForCausalLM
-
-        return Qwen3ForCausalLM
     raise ValueError(f"Unsupported startup-overlap architecture: {architecture}")
 
 

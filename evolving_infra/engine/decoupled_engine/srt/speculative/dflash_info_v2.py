@@ -15,6 +15,15 @@ from decoupled_engine.srt.speculative.spec_info import SpecInput, SpecInputType
 from decoupled_engine.srt.utils.common import is_pin_memory_available
 
 _OVERLAP_PLAN_STREAMS: dict[str, torch.cuda.Stream] = {}
+# Depth of the host-side CPU scratch ring used by `DFlashDraftInputV2.prepare_for_decode`.
+# In 2-step overlap scheduling, `schedule_stream` is gated behind the previous forward's
+# WAR barrier: when `pop_and_process(k-1)` returns, step `k`'s `non_blocking=True` H2D
+# copies of `cur_kv_lens_cpu` / `nxt_kv_lens_cpu` are still queued or executing on the
+# GPU, and `batch_k.copy()` in `result_queue` still references `batch.seq_lens_cpu`.
+# A 4-slot ring (matching `ScheduleBatch._make_filter_keep_indices_device`) prevents
+# step `k+1` from overwriting step `k`'s in-flight pinned H2D source or queued CPU
+# metadata, eliminating DMA tearing -> OOB `alloc_extend_kernel` / `assign_req_to_token_pool`.
+_PREPARE_CPU_RING_DEPTH = 4
 
 
 def _get_overlap_plan_stream(
@@ -49,6 +58,10 @@ class DFlashDraftInputV2(SpecInput):
     _prepare_batch_seq_lens_cpu_buf: Optional[torch.Tensor] = None
     _prepare_cur_kv_lens_cpu_buf: Optional[torch.Tensor] = None
     _prepare_nxt_kv_lens_cpu_buf: Optional[torch.Tensor] = None
+    _prepare_batch_seq_lens_cpu_ring: Optional[List[torch.Tensor]] = None
+    _prepare_cur_kv_lens_cpu_ring: Optional[List[torch.Tensor]] = None
+    _prepare_nxt_kv_lens_cpu_ring: Optional[List[torch.Tensor]] = None
+    _prepare_cpu_ring_idx: int = 0
     _prepare_cur_kv_lens_gpu_buf: Optional[torch.Tensor] = None
     _prepare_nxt_kv_lens_gpu_buf: Optional[torch.Tensor] = None
 
@@ -78,19 +91,55 @@ class DFlashDraftInputV2(SpecInput):
             current = 0 if buf is None else int(buf.numel())
             return max(bs, 32, current * 2 if current > 0 else 0)
 
-        # The three CPU scratch buffers grow together; capacity is the only
-        # invariant (batch is int64 non-pinned, cur/nxt are int32 pinned).
-        if needs_cpu_alloc(self._prepare_batch_seq_lens_cpu_buf):
-            capacity = grown_capacity(self._prepare_batch_seq_lens_cpu_buf)
-            self._prepare_batch_seq_lens_cpu_buf = torch.empty(
+        # Rotate through a fixed-depth ring of CPU scratch slots so consecutive
+        # overlapped decode steps never mutate or drop the pinned H2D source of
+        # an in-flight `schedule_stream` copy (or an older batch's `seq_lens_cpu`).
+        # Only the active ring slot is grown on demand so neighboring slots keep
+        # their references and backing storage untouched while their DMAs drain.
+        if (
+            self._prepare_batch_seq_lens_cpu_ring is None
+            or self._prepare_cur_kv_lens_cpu_ring is None
+            or self._prepare_nxt_kv_lens_cpu_ring is None
+        ):
+            capacity = max(bs, 32)
+            self._prepare_batch_seq_lens_cpu_ring = [
+                torch.empty((capacity,), dtype=torch.int64, device="cpu")
+                for _ in range(_PREPARE_CPU_RING_DEPTH)
+            ]
+            self._prepare_cur_kv_lens_cpu_ring = [
+                torch.empty(
+                    (capacity,), dtype=torch.int32, device="cpu", pin_memory=pin_memory
+                )
+                for _ in range(_PREPARE_CPU_RING_DEPTH)
+            ]
+            self._prepare_nxt_kv_lens_cpu_ring = [
+                torch.empty(
+                    (capacity,), dtype=torch.int32, device="cpu", pin_memory=pin_memory
+                )
+                for _ in range(_PREPARE_CPU_RING_DEPTH)
+            ]
+            self._prepare_cpu_ring_idx = 0
+
+        slot = self._prepare_cpu_ring_idx
+        self._prepare_cpu_ring_idx = (slot + 1) % _PREPARE_CPU_RING_DEPTH
+
+        if needs_cpu_alloc(self._prepare_batch_seq_lens_cpu_ring[slot]):
+            capacity = grown_capacity(self._prepare_batch_seq_lens_cpu_ring[slot])
+            self._prepare_batch_seq_lens_cpu_ring[slot] = torch.empty(
                 (capacity,), dtype=torch.int64, device="cpu"
             )
-            self._prepare_cur_kv_lens_cpu_buf = torch.empty(
+            self._prepare_cur_kv_lens_cpu_ring[slot] = torch.empty(
                 (capacity,), dtype=torch.int32, device="cpu", pin_memory=pin_memory
             )
-            self._prepare_nxt_kv_lens_cpu_buf = torch.empty(
+            self._prepare_nxt_kv_lens_cpu_ring[slot] = torch.empty(
                 (capacity,), dtype=torch.int32, device="cpu", pin_memory=pin_memory
             )
+
+        self._prepare_batch_seq_lens_cpu_buf = self._prepare_batch_seq_lens_cpu_ring[
+            slot
+        ]
+        self._prepare_cur_kv_lens_cpu_buf = self._prepare_cur_kv_lens_cpu_ring[slot]
+        self._prepare_nxt_kv_lens_cpu_buf = self._prepare_nxt_kv_lens_cpu_ring[slot]
 
         if needs_gpu_alloc(self._prepare_cur_kv_lens_gpu_buf):
             capacity = grown_capacity(self._prepare_cur_kv_lens_gpu_buf)
@@ -158,14 +207,24 @@ class DFlashDraftInputV2(SpecInput):
         uniform_top_k = True
         nxt_kv_lens_sum = 0
         committed_seq_lens_sum = 0
+        if envs.SGLANG_OPT_DECODE_FAST_BATCH_PREP.get():
+            # Direct NumPy writes into the preallocated pinned CPU buffers avoid
+            # 3*bs PyTorch aten::select/as_strided/fill_ dispatches per step.
+            batch_seq_lens_dst = batch_seq_lens_cpu_t.numpy()
+            cur_kv_lens_dst = cur_kv_lens_cpu_t.numpy()
+            nxt_kv_lens_dst = nxt_kv_lens_cpu_t.numpy()
+        else:
+            batch_seq_lens_dst = batch_seq_lens_cpu_t
+            cur_kv_lens_dst = cur_kv_lens_cpu_t
+            nxt_kv_lens_dst = nxt_kv_lens_cpu_t
         for i, (req, cur, nxt) in enumerate(zip(batch.reqs, cur_kv_lens, nxt_kv_lens)):
             committed_len = int(req.kv.kv_committed_len)
             committed_seq_lens_sum += committed_len
             top_k = int(req.sampling_params.top_k)
 
-            batch_seq_lens_cpu_t[i] = committed_len
-            cur_kv_lens_cpu_t[i] = cur
-            nxt_kv_lens_cpu_t[i] = nxt
+            batch_seq_lens_dst[i] = committed_len
+            cur_kv_lens_dst[i] = cur
+            nxt_kv_lens_dst[i] = nxt
 
             nxt_kv_lens_sum += nxt
             if top_k > max_top_k:

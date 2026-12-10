@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
+# Adapted from SGLang python/sglang/srt/eplb/expert_location.py (commit 297e54fd10), modified for evolving-infra.
 
 from __future__ import annotations
 
@@ -26,9 +27,23 @@ import torch
 import torch.distributed
 import torch.nn.functional as F
 
+from decoupled_engine.srt.environ import envs
+from decoupled_engine.srt.eplb.active_replicas import (
+    ActiveLayout,
+    active_kernel_map,
+    active_slot_ids,
+    active_slot_physical_ids,
+    all_replicas_active_map,
+    assign_active_slots,
+    bucket_steps,
+    build_active_map,
+    replicas_by_expert,
+    resolve_active_layout,
+)
 from decoupled_engine.srt.runtime_context import (
     get_device,
     get_exec,
+    get_flags,
     get_parallel,
     get_resources,
 )
@@ -45,6 +60,121 @@ def _prefer_same_node_experts() -> bool:
     return (
         get_exec().moe.ep_join_mode != "scale" and not elastic_expanded_world_enabled()
     )
+
+
+def num_placement_units() -> int:
+    """How many times the expert placement repeats over the EP group.
+
+    With ``--ep-placement-scope node`` the placement describes one node's EP
+    ranks and repeats on every node, so the ranks at the same position on every
+    node hold the same experts in the same order. Otherwise one placement covers
+    the whole group.
+    """
+    if get_exec().moe.ep_placement_scope == "node":
+        return get_parallel().nnodes
+    return 1
+
+
+def ranks_per_node() -> int:
+    """EP ranks on one node."""
+    parallel = get_parallel()
+    return parallel.ep_size // parallel.nnodes
+
+
+def num_redundant_rows_per_rank() -> int:
+    """R of ``--ep-redundant-experts-mode runtime``: the node's redundant experts
+    held in dedicated rows after every GPU's base rows; 0 in any other mode."""
+    moe = get_exec().moe
+    if moe.ep_placement_scope != "node" or moe.ep_redundant_experts_mode != "runtime":
+        return 0
+    return moe.ep_num_redundant_experts // ranks_per_node()
+
+
+def rewrites_redundant_rows() -> bool:
+    """Whether this engine's EPLB rewrites its redundant rows: a one-node engine
+    with runtime redundant rows. An engine over several nodes keeps the rows it
+    started with and only chooses its active replicas among them."""
+    return num_redundant_rows_per_rank() > 0 and num_placement_units() == 1
+
+
+def rewrites_multi_node_redundant_rows() -> bool:
+    """Whether a multi-node active-dispatch engine rewrites each node's
+    intra-node redundant rows alongside switching its active replicas.
+
+    Opt-in via ``SGLANG_OPT_DECODE_NODE_REDUNDANT_ROW_REWRITE=1``: base rows
+    never move (100% node-scope weight placement and zero-move P/D role
+    switching preserved) and weight copies stay strictly intra-node over NVLink.
+    """
+    return (
+        envs.SGLANG_OPT_DECODE_NODE_REDUNDANT_ROW_REWRITE.get()
+        and get_exec().moe.ep_dispatch_algorithm == "active"
+        and num_redundant_rows_per_rank() > 0
+        and num_placement_units() > 1
+    )
+
+
+def _runtime_unit_map(
+    base_unit: torch.Tensor, logical_count: Optional[torch.Tensor] = None
+) -> torch.Tensor:
+    """One node's map under ``--ep-redundant-experts-mode runtime`` from its base
+    ``[layers, logical]`` (each GPU's experts in its rows, GPU-major): every GPU's
+    base rows, then its R redundant rows, planned on ``logical_count``
+    (``[steps, layers, logical]``) or trivial without counts."""
+    import numpy as np
+
+    from decoupled_engine.srt.eplb import redundant_rows
+
+    gpus, num_redundant = ranks_per_node(), num_redundant_rows_per_rank()
+    num_layers, num_logical = base_unit.shape
+    base = base_unit.detach().to("cpu", torch.int64).numpy().reshape(num_layers, gpus, -1)
+    base_gpu = redundant_rows.base_gpu_of(base, num_logical)
+    if logical_count is None:
+        rows = redundant_rows.trivial_redundant_rows(base_gpu, gpus, num_redundant)
+    else:
+        counts = bucket_steps(logical_count.detach()).to("cpu", torch.float64).numpy()
+        rows = redundant_rows.plan_redundant_rows(
+            counts, base_gpu, np.full((num_layers, gpus, num_redundant), -1)
+        )
+    unit = torch.from_numpy(redundant_rows.compose_node_map(base, rows))
+    return unit.to(base_unit.device)
+
+
+def _as_runtime_unit_map(physical_to_logical_map: torch.Tensor, num_logical: int):
+    """A given map under runtime redundant rows: a base-only node map gets trivial
+    rows; a node map (or one repeated over nodes) is checked to hold the runtime
+    layout. Returns the map to tile."""
+    from decoupled_engine.srt.eplb import redundant_rows
+
+    if physical_to_logical_map.shape[-1] == num_logical:
+        return _runtime_unit_map(physical_to_logical_map)
+    gpus, num_redundant = ranks_per_node(), num_redundant_rows_per_rank()
+    unit_size = (num_logical // gpus + num_redundant) * gpus
+    unit = physical_to_logical_map[:, :unit_size].detach().to("cpu", torch.int64).numpy()
+    base, rows = redundant_rows.split_node_map(unit, gpus, num_redundant)
+    base_gpu = redundant_rows.base_gpu_of(base, num_logical)
+    for layer, gpu, slot in zip(*(rows >= 0).nonzero()):
+        expert = rows[layer, gpu, slot]
+        if base_gpu[layer, expert] == gpu or (rows[layer, gpu] == expert).sum() > 1:
+            raise ValueError(
+                f"Redundant row {slot} of GPU {gpu} in layer {layer} holds expert "
+                f"{expert}, which that GPU already holds"
+            )
+    return physical_to_logical_map
+
+
+def num_physical_routed_experts(num_logical_experts: int) -> int:
+    """Routed physical experts of the EP group: every placement unit holds each
+    logical expert once plus ``--ep-num-redundant-experts`` replicas."""
+    return (
+        num_logical_experts + get_exec().moe.ep_num_redundant_experts
+    ) * num_placement_units()
+
+
+def num_extra_active_replicas(ep_size: int) -> int:
+    """Extra active replicas of ``--ep-dispatch-algorithm active`` per rebalance
+    (``SGLANG_EPLB_ACTIVE_EXTRA_REPLICAS``; -1 means one per EP rank)."""
+    value = envs.SGLANG_EPLB_ACTIVE_EXTRA_REPLICAS.get()
+    return ep_size if value < 0 else value
 
 
 def _compute_elastic_expert_layout(
@@ -70,6 +200,27 @@ class ExpertLocationMetadata:
     ep_size: int
     # (layers, num_logical_experts)
     logical_to_rank_dispatch_physical_map: Optional[torch.Tensor]
+    # --ep-dispatch-algorithm active: the replicas each logical expert dispatches
+    # to, the same on every rank; int32 (layers, num_logical_experts, X), -1 padded.
+    logical_to_active_physical_map: Optional[torch.Tensor] = None
+    logical_to_active_physical_map_num_valid: Optional[torch.Tensor] = None
+    active_layout: Optional["ActiveLayout"] = None
+    # With active_layout.store: the resident row in each active slot,
+    # (layers, ep_size, slots_per_rank) int64 on the CPU, -1 for a free slot;
+    # physical id -> the MoE kernel's expert id, (layers, num_physical_experts + 1)
+    # int64, -1 for inactive rows and for the last (padding) entry; the active map
+    # in the kernel's expert ids, (layers, num_logical_experts, X) int32; and the
+    # kernel's expert id -> physical id, (layers, ep_size * slots_per_rank) int64.
+    active_slots: Optional[torch.Tensor] = None
+    active_slot_ids: Optional[torch.Tensor] = None
+    logical_to_active_kernel_map: Optional[torch.Tensor] = None
+    active_slot_physical_ids: Optional[torch.Tensor] = None
+    # The EP rank logical_to_all_physical_map was built for (None: the full lists).
+    moe_ep_rank: Optional[int] = None
+    # logical_to_rank_dispatch_physical_map in int32, the Mega MoE gate's map dtype.
+    # Built with the metadata and updated in place with it, so a captured gate reads
+    # it instead of casting the map in every MoE layer of every replay.
+    logical_to_rank_dispatch_physical_map_int32: Optional[torch.Tensor] = None
 
     # -------------------------------- properties ------------------------------------
 
@@ -102,6 +253,13 @@ class ExpertLocationMetadata:
         assert num_layers_0 == num_layers_1 == num_layers_2
         assert num_logical_experts_0 == num_logical_experts_1
         assert num_physical_experts_0 == num_physical_experts_1
+        if (
+            self.logical_to_rank_dispatch_physical_map is not None
+            and self.logical_to_rank_dispatch_physical_map_int32 is None
+        ):
+            self.logical_to_rank_dispatch_physical_map_int32 = (
+                self.logical_to_rank_dispatch_physical_map.to(torch.int32)
+            )
 
     # -------------------------------- construction ------------------------------------
 
@@ -119,10 +277,20 @@ class ExpertLocationMetadata:
         num_logical_experts = model_config_for_expert_location.num_logical_experts
 
         base_num_physical_experts = common["base_num_physical_experts"]
-        physical_to_logical_map = (
-            torch.arange(0, base_num_physical_experts).repeat(num_layers, 1)
-            % num_logical_experts
-        )
+        num_units = common["num_placement_units"]
+        if num_redundant_rows_per_rank() > 0:
+            # Each node: every GPU's base rows in expert order, then its redundant rows.
+            physical_to_logical_map = _runtime_unit_map(
+                torch.arange(num_logical_experts).repeat(num_layers, 1)
+            ).repeat(1, num_units)
+        else:
+            # Each placement unit: logical experts in order, then its replicas.
+            physical_to_logical_map = (
+                torch.arange(0, base_num_physical_experts // num_units).repeat(
+                    num_layers, num_units
+                )
+                % num_logical_experts
+            )
         physical_to_logical_map = append_trivial_expert_slots(
             physical_to_logical_map,
             num_physical_experts - base_num_physical_experts,
@@ -151,6 +319,19 @@ class ExpertLocationMetadata:
             return None
 
         model_config_for_expert_location = common["model_config_for_expert_location"]
+        num_units = common["num_placement_units"]
+        if num_redundant_rows_per_rank() > 0:
+            physical_to_logical_map = _as_runtime_unit_map(
+                physical_to_logical_map,
+                model_config_for_expert_location.num_logical_experts,
+            )
+        if (
+            num_units > 1
+            and physical_to_logical_map.shape[-1]
+            == common["base_num_physical_experts"] // num_units
+        ):
+            # One unit's placement: every unit holds the same rows.
+            physical_to_logical_map = physical_to_logical_map.repeat(1, num_units)
         if common["num_physical_experts"] > common["base_num_physical_experts"]:
             if physical_to_logical_map.shape[-1] == common["base_num_physical_experts"]:
                 physical_to_logical_map = append_trivial_expert_slots(
@@ -180,6 +361,7 @@ class ExpertLocationMetadata:
         logical_count: torch.Tensor,
         *,
         use_flat_topology: bool = False,
+        moe_ep_rank: Optional[int] = None,
     ):
         if not isinstance(logical_count, torch.Tensor):
             logical_count = torch.tensor(logical_count)
@@ -198,6 +380,42 @@ class ExpertLocationMetadata:
         num_nodes = 1 if use_flat_topology else get_parallel().nnodes
 
         from decoupled_engine.srt.eplb import eplb_algorithms
+
+        num_units = common["num_placement_units"]
+        if get_exec().moe.ep_placement_scope == "node":
+            # Place one node's ranks; init_by_mapping repeats it on every node.
+            # The same counts give the same rows on a one-node prefill engine and
+            # in a decode group over several nodes.
+            unit_num_physical_experts = num_physical_experts // num_units
+            rows_per_rank = num_physical_experts // common["ep_size"]
+            num_redundant = num_redundant_rows_per_rank()
+            if num_redundant > 0:
+                # Runtime redundant rows: the base holds each expert once per node.
+                unit_num_physical_experts -= num_redundant * ranks_per_node()
+                rows_per_rank -= num_redundant
+            physical_to_logical_map, _, _ = eplb_algorithms.rebalance_experts(
+                tokens_per_expert=logical_count,
+                num_physical_experts=unit_num_physical_experts,
+                num_local_physical_experts=rows_per_rank,
+                num_groups=num_groups,
+                num_nodes=1,
+                algorithm=eplb_algorithms.compute_algorithm(
+                    raw_algorithm=get_exec().moe.eplb_algorithm,
+                    num_groups=num_groups,
+                    num_nodes=1,
+                ),
+            )
+            if num_redundant > 0:
+                # The redundant rows start from the same counts: every engine
+                # given these counts holds the same rows at startup.
+                physical_to_logical_map = _runtime_unit_map(
+                    physical_to_logical_map, logical_count
+                )
+            return ExpertLocationMetadata.init_by_mapping(
+                model_config,
+                physical_to_logical_map=physical_to_logical_map,
+                moe_ep_rank=moe_ep_rank,
+            )
 
         physical_to_logical_map, logical_to_all_physical_map, expert_count = (
             eplb_algorithms.rebalance_experts(
@@ -232,9 +450,8 @@ class ExpertLocationMetadata:
         if model_config_for_expert_location is None:
             return None
 
-        base_num_physical_experts = (
+        base_num_physical_experts = num_physical_routed_experts(
             model_config_for_expert_location.num_logical_experts
-            + get_exec().moe.ep_num_redundant_experts
         )
         # elastic-EP scale-up rewrites ep_size on the published config
         ep_size = get_parallel().ep_size
@@ -263,6 +480,7 @@ class ExpertLocationMetadata:
             num_physical_experts=num_physical_experts,
             num_local_physical_experts=num_local_physical_experts,
             ep_size=ep_size,
+            num_placement_units=num_placement_units(),
         )
 
     @staticmethod
@@ -285,6 +503,55 @@ class ExpertLocationMetadata:
             logical_to_all_physical_map != -1, dim=-1
         )
 
+        active_layout = active_map = active_num_valid = None
+        slots = slot_ids = kernel_map = slot_physical_ids = None
+        if get_exec().moe.ep_dispatch_algorithm == "active":
+            num_logical_experts = logical_to_all_physical_map.shape[1]
+            # A one-node engine with runtime redundant rows runs every replica, as
+            # DeepInfer's prefill runs all its physical experts: its rows are chosen
+            # for its own load, so there is nothing to choose among.
+            all_rows_active = rewrites_redundant_rows()
+            active_layout = resolve_active_layout(
+                num_logical_experts=num_logical_experts,
+                num_physical_experts=num_physical_experts,
+                ep_size=ep_size,
+                num_extra_replicas=(
+                    num_physical_experts - num_logical_experts
+                    if all_rows_active
+                    else num_extra_active_replicas(ep_size)
+                ),
+                mega_moe=get_exec().moe.moe_a2a_backend == "megamoe",
+                force_store=envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_ACTIVE_SLOTS.get(),
+            )
+            if all_rows_active:
+                # A fixed width (one replica per GPU at most), so a rewrite of the
+                # rows installs in place.
+                active_map, active_num_valid = (
+                    t.to(physical_to_logical_map.device)
+                    for t in all_replicas_active_map(
+                        physical_to_logical_map,
+                        num_logical_experts,
+                        width=ranks_per_node(),
+                    )
+                )
+            else:
+                # A balanced start without statistics; EPLB replaces it.
+                active_map, active_num_valid = build_active_map(
+                    physical_to_logical_map,
+                    None,
+                    active_layout,
+                    num_logical_experts,
+                    num_extra_replicas=0,
+                )
+            if active_layout.store:
+                device = physical_to_logical_map.device
+                slots = assign_active_slots(active_map, active_layout)
+                slot_ids = active_slot_ids(slots, active_layout, device=device)
+                kernel_map = active_kernel_map(active_map, slot_ids)
+                slot_physical_ids = active_slot_physical_ids(
+                    slots, active_layout, device=device
+                )
+
         return ExpertLocationMetadata(
             physical_to_logical_map=physical_to_logical_map,
             physical_to_logical_map_cpu=physical_to_logical_map.cpu(),
@@ -306,9 +573,94 @@ class ExpertLocationMetadata:
                 if get_exec().moe.ep_dispatch_algorithm == "static"
                 else None
             ),
+            logical_to_active_physical_map=active_map,
+            logical_to_active_physical_map_num_valid=active_num_valid,
+            active_layout=active_layout,
+            active_slots=slots,
+            active_slot_ids=slot_ids,
+            logical_to_active_kernel_map=kernel_map,
+            active_slot_physical_ids=slot_physical_ids,
+            moe_ep_rank=moe_ep_rank,
         )
 
     # -------------------------------- mutation ------------------------------------
+
+    def set_active_replicas(
+        self, active_map: torch.Tensor, num_valid: torch.Tensor
+    ) -> None:
+        """Install another active set in place: captured CUDA graphs read the
+        same storage, so the next forward dispatches to the new replicas. With
+        the active-slot store the slots follow; the stores' weights are copied by
+        ``refresh_mega_moe_active_slots``."""
+        assert self.logical_to_active_physical_map is not None
+        self.logical_to_active_physical_map.copy_(active_map)
+        self.logical_to_active_physical_map_num_valid.copy_(num_valid)
+        if self.active_slots is not None:
+            slots = assign_active_slots(active_map, self.active_layout)
+            self.active_slots.copy_(slots)
+            self.active_slot_ids.copy_(active_slot_ids(slots, self.active_layout))
+            self.logical_to_active_kernel_map.copy_(
+                active_kernel_map(self.logical_to_active_physical_map, self.active_slot_ids)
+            )
+            self.active_slot_physical_ids.copy_(
+                active_slot_physical_ids(slots, self.active_layout)
+            )
+
+    def set_redundant_rows(
+        self,
+        physical_to_logical_map: torch.Tensor,
+        *,
+        active_replicas: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    ) -> None:
+        """Install a rewrite of the redundant rows (``--ep-redundant-experts-mode
+        runtime``) in place, after the weights have moved: the same storage, so
+        captured CUDA graphs dispatch to the new rows. Vectorized: no per-slot
+        synchronization, unlike building new metadata through ``init_by_mapping``.
+
+        When ``active_replicas`` is given (multi-node active dispatch), install
+        that ``(active_map, num_valid)`` pair instead of activating every row.
+        """
+        new_cpu = physical_to_logical_map.to(
+            "cpu", self.physical_to_logical_map_cpu.dtype
+        )
+        assert new_cpu.shape == self.physical_to_logical_map_cpu.shape
+        self.physical_to_logical_map_cpu.copy_(new_cpu)
+        self.physical_to_logical_map.copy_(new_cpu, non_blocking=True)
+        all_physical = logical_to_all_physical_map_vectorized(
+            new_cpu,
+            num_logical_experts=self.num_logical_experts,
+            ep_size=self.ep_size,
+            moe_ep_rank=self.moe_ep_rank,
+        )
+        num_valid = (all_physical != -1).sum(-1)
+        # Every entry past the longest list, before and after, stays -1: copy only
+        # the columns that can change (an expert has a few replicas, the lists are
+        # as wide as the physical slots).
+        width = max(
+            int(num_valid.max()), int(self.logical_to_all_physical_map_num_valid.max())
+        )
+        self.logical_to_all_physical_map_cpu[..., :width].copy_(all_physical[..., :width])
+        self.logical_to_all_physical_map[..., :width].copy_(
+            all_physical[..., :width], non_blocking=True
+        )
+        self.logical_to_all_physical_map_num_valid.copy_(num_valid, non_blocking=True)
+        if self.logical_to_active_physical_map is not None:
+            if active_replicas is not None:
+                active_map, active_num_valid = active_replicas
+                self.set_active_replicas(
+                    active_map.to(self.logical_to_active_physical_map.device),
+                    active_num_valid.to(self.logical_to_active_physical_map.device),
+                )
+            else:
+                active_map, num_valid = all_replicas_active_map(
+                    new_cpu,
+                    self.num_logical_experts,
+                    width=self.logical_to_active_physical_map.shape[-1],
+                )
+                self.set_active_replicas(
+                    active_map.to(self.logical_to_active_physical_map.device),
+                    num_valid.to(self.logical_to_active_physical_map.device),
+                )
 
     def update(
         self,
@@ -327,6 +679,13 @@ class ExpertLocationMetadata:
             "logical_to_all_physical_map_cpu",
             "logical_to_all_physical_map_num_valid",
             "logical_to_rank_dispatch_physical_map",
+            "logical_to_rank_dispatch_physical_map_int32",
+            "logical_to_active_physical_map",
+            "logical_to_active_physical_map_num_valid",
+            "active_slots",
+            "active_slot_ids",
+            "logical_to_active_kernel_map",
+            "active_slot_physical_ids",
         ]:
             other_field = getattr(other, field)
             self_field = getattr(self, field)
@@ -493,6 +852,87 @@ def set_global_expert_location_metadata(value, allow_overwrite=False):
     resources.expert_location_metadata = value
 
 
+def get_draft_expert_location_metadata() -> Optional[ExpertLocationMetadata]:
+    """The draft MoE's own placement, indexed by draft layer id; None: the draft
+    routes logical ids. The target never reads it."""
+    return get_resources().draft_expert_location_metadata
+
+
+def set_draft_expert_location_metadata(value: Optional[ExpertLocationMetadata]):
+    get_resources().draft_expert_location_metadata = value
+
+
+def init_draft_expert_location_metadata(
+    num_layers: int, num_logical_experts: int
+) -> Optional[ExpertLocationMetadata]:
+    """Publish the draft MoE's placement before its layers are built.
+
+    Under ``--ep-dispatch-algorithm active`` the draft holds its experts the way
+    the target does: one node's placement (the experts in order, no replicas)
+    repeated on every node, dispatched to one active replica each, a balanced
+    start. With EPLB on, the draft is a balancer group of its own: it records its
+    own statistics and each rebalance chooses its active replicas. Otherwise
+    nothing is published."""
+    if get_exec().moe.ep_dispatch_algorithm != "active" or num_placement_units() <= 1:
+        set_draft_expert_location_metadata(None)
+        return None
+    parallel = get_parallel()
+    ep_size, rank = parallel.moe_ep_size, parallel.moe_ep_rank
+    num_physical = num_logical_experts * num_placement_units()
+    if num_physical % ep_size != 0:
+        raise ValueError(
+            f"The draft MoE's {num_logical_experts} experts per node do not divide over "
+            f"the {ep_size // num_placement_units()} EP ranks of a node"
+        )
+    # The draft builds this in its constructor, under the loader's default
+    # device (meta for some loaders): keep the implicit tensors on the CPU.
+    with torch.device("cpu"):
+        physical_to_logical_map = (
+            torch.arange(num_physical, device=get_device().device) % num_logical_experts
+        ).repeat(num_layers, 1)
+        metadata = ExpertLocationMetadata._init_raw(
+            ep_size=ep_size,
+            physical_to_logical_map=physical_to_logical_map,
+            logical_to_all_physical_map=_compute_logical_to_all_physical_map(
+                physical_to_logical_map=physical_to_logical_map,
+                num_logical_experts=num_logical_experts,
+                ep_size=ep_size,
+                moe_ep_rank=rank,
+            ),
+            moe_ep_rank=rank,
+        )
+    set_draft_expert_location_metadata(metadata)
+    if rank == 0:
+        logger.info(
+            "Draft MoE: %d layer(s), %d experts on every node, %d physical, %d per EP "
+            "rank, active dispatch %s",
+            num_layers,
+            num_logical_experts,
+            num_physical,
+            num_physical // ep_size,
+            (
+                "rebalanced by EPLB as its own group"
+                if get_exec().moe.enable_eplb
+                else "without rebalancing"
+            ),
+        )
+    return metadata
+
+
+def draft_num_redundant_experts(num_logical_experts: int) -> int:
+    """The extra physical experts of a draft MoE being built: those of its
+    published placement, else 0."""
+    metadata = get_draft_expert_location_metadata()
+    if metadata is None or not get_flags().moe.in_speculative_scope:
+        return 0
+    if metadata.num_logical_experts != num_logical_experts:
+        raise ValueError(
+            f"The draft MoE has {num_logical_experts} experts but its placement was "
+            f"built for {metadata.num_logical_experts}"
+        )
+    return metadata.num_physical_experts - num_logical_experts
+
+
 def append_trivial_expert_slots(
     physical_to_logical_map: torch.Tensor,
     count: int,
@@ -601,6 +1041,43 @@ def _compute_logical_to_all_physical_map(
     return torch.tensor(
         logical_to_all_physical_map, device=physical_to_logical_map.device
     )
+
+
+def logical_to_all_physical_map_vectorized(
+    physical_to_logical_map: torch.Tensor,
+    num_logical_experts: int,
+    ep_size: int,
+    moe_ep_rank: Optional[int],
+) -> torch.Tensor:
+    """``_compute_logical_to_all_physical_map`` padded to the physical width, as
+    ``_init_raw`` stores it (``[layers, logical, physical]``, -1 padded), on the
+    CPU without Python loops: each expert's slots in order, replaced with an
+    a2a backend by the nearest one (this GPU's, else this node's when that
+    narrows the choice)."""
+    num_physical = physical_to_logical_map.shape[1]
+    slots, num_all = replicas_by_expert(physical_to_logical_map, num_logical_experts)
+    out = torch.full((*num_all.shape, num_physical), -1, dtype=torch.int64)
+    if moe_ep_rank is not None and get_exec().moe.moe_a2a_backend != "none":
+        valid = slots >= 0
+        per_gpu = num_physical // ep_size
+        first_gpu = torch.where(
+            valid & (slots // per_gpu == moe_ep_rank), slots, num_physical
+        ).min(-1).values
+        pick = torch.where((num_all > 1) & (first_gpu < num_physical), first_gpu, -1)
+        if _prefer_same_node_experts():
+            gpus_per_node = get_parallel().ep_size // get_parallel().nnodes
+            on_node = valid & (
+                slots // (per_gpu * gpus_per_node) == moe_ep_rank // gpus_per_node
+            )
+            num_node = on_node.sum(-1)
+            first_node = torch.where(on_node, slots, num_physical).min(-1).values
+            narrows = (num_all > 1) & (pick < 0) & (num_node > 0) & (num_node < num_all)
+            pick = torch.where(narrows, first_node, pick)
+        collapsed = pick >= 0
+        slots[collapsed] = -1
+        slots[..., 0] = torch.where(collapsed, pick, slots[..., 0])
+    out[..., : slots.shape[-1]] = slots
+    return out
 
 
 def _pad_nested_array(arr, pad_value):
@@ -797,7 +1274,9 @@ def compute_initial_expert_location_metadata(
             "init_expert_location from init_by_eplb using ServerArgs.init_expert_location"
         )
         return ExpertLocationMetadata.init_by_eplb(
-            model_config, logical_count=data_dict["logical_count"]
+            model_config,
+            logical_count=data_dict["logical_count"],
+            moe_ep_rank=moe_ep_rank,
         )
     else:
         raise NotImplementedError(

@@ -125,7 +125,231 @@ def gather_and_crop_vocab(
     return full_logits[..., : int(lm_head.org_vocab_size)]
 
 
-def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:
+def _can_use_mxfp8_draft_lm_head(weight: torch.Tensor) -> bool:
+    if not envs.SGLANG_OPT_DSV41_DSPARK_MXFP8_LM_HEAD.get():
+        return False
+    if (
+        not weight.is_cuda
+        or torch.version.cuda is None
+        or weight.dtype != torch.bfloat16
+        or weight.ndim != 2
+        or weight.shape[0] % 64 != 0
+        or weight.shape[1] % 128 != 0
+    ):
+        return False
+    from decoupled_engine.srt.layers import deep_gemm_wrapper
+    from decoupled_engine.srt.runtime_context import get_platform
+
+    return (
+        get_platform().is_blackwell
+        and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+        and deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+    )
+
+
+def prepare_dspark_mxfp8_lm_head(lm_head: Optional[nn.Module]) -> bool:
+    """Pre-quantize the shared BF16 lm_head weight into a draft-only DeepGEMM
+    MXFP8 cache before KV-cache sizing and CUDA-graph capture."""
+    if lm_head is None or not hasattr(lm_head, "weight"):
+        return False
+    weight = lm_head.weight
+    if not _can_use_mxfp8_draft_lm_head(weight):
+        return False
+    cache = getattr(lm_head, "_dspark_mxfp8_lm_head_cache", None)
+    key = (tuple(weight.shape), weight.data_ptr())
+    if cache is not None and cache[0] == key:
+        return True
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "DSpark MXFP8 lm_head cache must be prepared before CUDA graph capture."
+        )
+    from decoupled_engine.kernels.ops.quantization.fp8_kernel import (
+        sglang_per_token_group_quant_fp8,
+    )
+
+    w_q, w_s = sglang_per_token_group_quant_fp8(
+        weight.detach().contiguous(),
+        32,
+        column_major_scales=True,
+        scale_tma_aligned=True,
+        scale_ue8m0=True,
+    )
+    lm_head._dspark_mxfp8_lm_head_cache = (key, w_q, w_s)
+    if get_parallel().tp_rank == 0:
+        logger.info(
+            "DSpark draft MXFP8 lm_head cache prepared: shape=%s (%.1f MB).",
+            tuple(weight.shape),
+            (w_q.nbytes + w_s.nbytes) / (1 << 20),
+        )
+    return True
+
+
+def _mxfp8_lm_head_matmul_deepgemm(
+    hidden: torch.Tensor,
+    lm_head: nn.Module,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Draft-only logits = hidden @ weight.T via DeepGEMM MXFP8 (UE8M0, block 32)."""
+    prepare_dspark_mxfp8_lm_head(lm_head)
+    _, w_q, w_s = lm_head._dspark_mxfp8_lm_head_cache
+    from decoupled_engine.kernels.ops.gemm.fp8_kernel import w8a8_mxfp8_matmul_deepgemm
+    from decoupled_engine.kernels.ops.quantization.fp8_kernel import (
+        sglang_per_token_group_quant_fp8,
+    )
+
+    hidden_2d = hidden.reshape(-1, hidden.shape[-1]).contiguous()
+    x_q, x_s = sglang_per_token_group_quant_fp8(
+        hidden_2d,
+        32,
+        column_major_scales=True,
+        scale_tma_aligned=True,
+        scale_ue8m0=True,
+    )
+    out_2d = None
+    if (
+        out is not None
+        and out.dtype == hidden.dtype
+        and out.is_contiguous()
+        and out.numel() == hidden_2d.shape[0] * w_q.shape[0]
+    ):
+        out_2d = out.view(hidden_2d.shape[0], w_q.shape[0])
+    if out_2d is not None:
+        res = w8a8_mxfp8_matmul_deepgemm(
+            x_q, w_q, x_s, w_s, output_dtype=hidden.dtype, out=out_2d
+        )
+    else:
+        res = w8a8_mxfp8_matmul_deepgemm(
+            x_q, w_q, x_s, w_s, output_dtype=hidden.dtype
+        )
+    return res.view(*hidden.shape[:-1], w_q.shape[0])
+
+
+def load_draft_vocab_subset(
+    path: str, *, vocab_size: int, device: torch.device
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Load a draft-only frequency-ranked vocab subset JSON -> (sub_to_orig, orig_to_sub)."""
+    import json
+
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    raw = data["sub_to_orig"] if isinstance(data, dict) else data
+    if not raw:
+        raise ValueError(f"Draft vocab subset {path!r} is empty.")
+    seen: set[int] = set()
+    sub_list: list[int] = []
+    for tid in raw:
+        tid_int = int(tid)
+        if tid_int < 0 or tid_int >= vocab_size:
+            raise ValueError(
+                f"Draft vocab subset token id {tid_int} out of range [0, {vocab_size})."
+            )
+        if tid_int in seen:
+            raise ValueError(f"Draft vocab subset {path!r} has duplicate id {tid_int}.")
+        seen.add(tid_int)
+        sub_list.append(tid_int)
+    sub_to_orig = torch.tensor(sub_list, dtype=torch.int64, device=device)
+    orig_to_sub = torch.full((vocab_size,), -1, dtype=torch.int32, device=device)
+    orig_to_sub[sub_to_orig] = torch.arange(
+        len(sub_list), dtype=torch.int32, device=device
+    )
+    return sub_to_orig, orig_to_sub
+
+
+def prepare_dspark_mxfp8_lm_head_subset(
+    lm_head: Optional[nn.Module], sub_to_orig: torch.Tensor
+) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    """Build a draft-only subset weight for lm_head (MXFP8 DeepGEMM if eligible,
+    else BF16 slice). Never mutates the shared target lm_head weight."""
+    if lm_head is None or not hasattr(lm_head, "weight"):
+        return None
+    weight = lm_head.weight
+    sub_weight = weight.detach().index_select(0, sub_to_orig).contiguous()
+    if _can_use_mxfp8_draft_lm_head(sub_weight):
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "DSpark MXFP8 subset lm_head cache must be prepared before capture."
+            )
+        from decoupled_engine.kernels.ops.quantization.fp8_kernel import (
+            sglang_per_token_group_quant_fp8,
+        )
+
+        w_q, w_s = sglang_per_token_group_quant_fp8(
+            sub_weight,
+            32,
+            column_major_scales=True,
+            scale_tma_aligned=True,
+            scale_ue8m0=True,
+        )
+        lm_head._dspark_mxfp8_lm_head_subset_cache = (w_q, w_s)
+        lm_head._dspark_bf16_lm_head_subset_cache = None
+        if get_parallel().tp_rank == 0:
+            logger.info(
+                "DSpark draft MXFP8 vocab-subset lm_head prepared: shape=%s (%.1f MB).",
+                tuple(sub_weight.shape),
+                (w_q.nbytes + w_s.nbytes) / (1 << 20),
+            )
+        return (w_q, w_s)
+    lm_head._dspark_mxfp8_lm_head_subset_cache = None
+    lm_head._dspark_bf16_lm_head_subset_cache = sub_weight
+    return None
+
+
+def project_through_lm_head_subset(
+    hidden: torch.Tensor,
+    lm_head: nn.Module,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Project draft hidden states through the prepared vocab-subset lm_head."""
+    mxfp8_cache = getattr(lm_head, "_dspark_mxfp8_lm_head_subset_cache", None)
+    if mxfp8_cache is not None and hidden.shape[0] > 0 and hidden.dtype == torch.bfloat16:
+        w_q, w_s = mxfp8_cache
+        from decoupled_engine.kernels.ops.gemm.fp8_kernel import (
+            w8a8_mxfp8_matmul_deepgemm,
+        )
+        from decoupled_engine.kernels.ops.quantization.fp8_kernel import (
+            sglang_per_token_group_quant_fp8,
+        )
+
+        hidden_2d = hidden.reshape(-1, hidden.shape[-1]).contiguous()
+        x_q, x_s = sglang_per_token_group_quant_fp8(
+            hidden_2d,
+            32,
+            column_major_scales=True,
+            scale_tma_aligned=True,
+            scale_ue8m0=True,
+        )
+        out_2d = None
+        if (
+            out is not None
+            and out.dtype == hidden.dtype
+            and out.is_contiguous()
+            and out.numel() == hidden_2d.shape[0] * w_q.shape[0]
+        ):
+            out_2d = out.view(hidden_2d.shape[0], w_q.shape[0])
+        if out_2d is not None:
+            res = w8a8_mxfp8_matmul_deepgemm(
+                x_q, w_q, x_s, w_s, output_dtype=hidden.dtype, out=out_2d
+            )
+        else:
+            res = w8a8_mxfp8_matmul_deepgemm(
+                x_q, w_q, x_s, w_s, output_dtype=hidden.dtype
+            )
+        return res.view(*hidden.shape[:-1], w_q.shape[0])
+    sub_weight = lm_head._dspark_bf16_lm_head_subset_cache
+    if (
+        out is not None
+        and out.dtype == sub_weight.dtype
+        and out.shape == (*hidden.shape[:-1], sub_weight.shape[0])
+    ):
+        return torch.matmul(hidden.to(sub_weight.dtype), sub_weight.T, out=out)
+    return torch.matmul(hidden.to(sub_weight.dtype), sub_weight.T)
+
+
+def project_through_lm_head(
+    hidden: torch.Tensor,
+    lm_head: nn.Module,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
     """Project draft hidden states through the target head; a quantized head
     stores `weight` packed, so it needs its own kernel instead of a matmul."""
     quant_method = lm_head.quant_method
@@ -133,12 +357,24 @@ def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.T
         return quant_method.apply(lm_head, hidden, None)
     weight = lm_head.weight
     if (
+        hidden.shape[0] > 0
+        and hidden.dtype == torch.bfloat16
+        and _can_use_mxfp8_draft_lm_head(weight)
+    ):
+        return _mxfp8_lm_head_matmul_deepgemm(hidden, lm_head, out=out)
+    if (
         _DSPARK_FP8_LM_HEAD
         and weight.is_floating_point()
         and hidden.shape[0] > 0
         and weight.shape[-1] % 16 == 0
     ):
         return _fp8_lm_head_matmul(hidden, lm_head)
+    if (
+        out is not None
+        and out.dtype == weight.dtype
+        and out.shape == (*hidden.shape[:-1], weight.shape[0])
+    ):
+        return torch.matmul(hidden.to(weight.dtype), weight.T, out=out)
     return torch.matmul(hidden.to(weight.dtype), weight.T)
 
 
@@ -156,6 +392,9 @@ class BaseDSparkMarkovHead(nn.Module, ABC):
     vocab_size: int
     # The rank's slice of a TP-sharded vocab; None when the vocab is whole.
     vocab_shard: Optional[VocabShard] = None
+    # Optional draft-only frequency-ranked vocab subset maps (None = full vocab).
+    vocab_subset_sub_to_orig: Optional[torch.Tensor] = None
+    vocab_subset_orig_to_sub: Optional[torch.Tensor] = None
 
     def init_state(
         self, hidden_states: Optional[torch.Tensor]
@@ -181,6 +420,22 @@ class BaseDSparkMarkovHead(nn.Module, ABC):
         """The w2 weight when the bias is exactly the GEMV of the previous
         token's embedding, for the fused greedy kernel; otherwise None."""
         return None
+
+    def can_add_step_bias_inplace(self, base_logits: torch.Tensor) -> bool:
+        """Whether this head can accumulate step bias directly into a
+        ``[bs, vocab]`` slice of ``base_logits`` via ``addmm_``."""
+        del base_logits
+        return False
+
+    def add_step_bias_inplace(
+        self,
+        prev_tokens: torch.Tensor,
+        step_logits: torch.Tensor,
+        *,
+        hidden_states: Optional[torch.Tensor],
+        state: Optional[torch.Tensor],
+    ) -> Optional[torch.Tensor]:
+        raise NotImplementedError
 
 
 class VanillaMarkov(BaseDSparkMarkovHead):
@@ -272,6 +527,34 @@ class VanillaMarkov(BaseDSparkMarkovHead):
             cls.step_bias is VanillaMarkov.step_bias
             and cls.project_bias is VanillaMarkov.project_bias
         )
+
+    def can_add_step_bias_inplace(self, base_logits: torch.Tensor) -> bool:
+        # Adapted from DeepInfer deepinfer/model_executor/models/mtp/dflash.py@a679bb8:
+        # accumulate markov_w2 directly into the [bs, vocab] step-logit slice.
+        return bool(
+            self._w2_rows is None
+            and self.vocab_shard is None
+            and self._bias_is_w2_gemv()
+            and isinstance(self.markov_w2, nn.Linear)
+            and self.markov_w2.bias is None
+            and self.markov_w2.weight.dtype == base_logits.dtype
+            and self.markov_w1.weight.dtype == base_logits.dtype
+            and self.markov_w2.weight.shape[0] == base_logits.shape[-1]
+            and base_logits.stride(-1) == 1
+        )
+
+    def add_step_bias_inplace(
+        self,
+        prev_tokens: torch.Tensor,
+        step_logits: torch.Tensor,
+        *,
+        hidden_states: Optional[torch.Tensor],
+        state: Optional[torch.Tensor],
+    ) -> Optional[torch.Tensor]:
+        del hidden_states
+        latent = self.get_prev_embeddings(prev_tokens)
+        step_logits.addmm_(latent, self.markov_w2.weight.T)
+        return state
 
 
 class Nemotron35VanillaMarkov(VanillaMarkov):

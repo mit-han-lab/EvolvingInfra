@@ -1,3 +1,4 @@
+# Adapted from SGLang python/sglang/srt/arg_groups/fields/exec_.py (commit 297e54fd10), modified for evolving-infra.
 """Config fields of the ``exec`` namespace."""
 
 from __future__ import annotations
@@ -175,6 +176,20 @@ class ExecFeatures(msgspec.Struct):
             "prefill; requests for prompt logprobs compute every prompt row. Use "
             "--no-enable-decoder-swa-bounded-replay to retain full prefill, e.g. "
             "for RL rollouts whose logprobs must match the trainer.",
+            action=argparse.BooleanOptionalAction,
+            resolvable=True,
+        ),
+    ] = None
+    enable_swa_branch_replay: A[
+        Optional[bool],
+        Arg(
+            help="DeepSeek-V4.1 SWA branch replay: when a prompt's cached full KV "
+            "runs past the last cached SWA window, as at a branch inside an "
+            "earlier prompt, reuse it up to one SWA window (rounded up to pages) "
+            "before its end and recompute the rest from an empty window, instead "
+            "of backing off to that window. Defaults on for supported "
+            "configurations. Not numerically equivalent to full prefill. Use "
+            "--no-enable-swa-branch-replay to back off as before.",
             action=argparse.BooleanOptionalAction,
             resolvable=True,
         ),
@@ -915,10 +930,31 @@ class ExecMoe(msgspec.Struct):
         int, "Allocate this number of redundant experts in expert parallel."
     ] = 0
     ep_dispatch_algorithm: A[
-        Optional[Literal["static", "dynamic", "fake", "lp"]],
-        "The algorithm to choose ranks for redundant experts in expert parallel.",
+        Optional[Literal["static", "dynamic", "fake", "lp", "active"]],
+        "The algorithm to choose ranks for redundant experts in expert parallel. "
+        "`active`: every rank dispatches each logical expert to the same active "
+        "replica(s), one per expert plus extras for the most loaded ones; EPLB "
+        "chooses them from the expert statistics without moving weights. Needs "
+        "--ep-placement-scope node.",
     ] = None
     init_expert_location: A[str, "Initial location of EP experts."] = "trivial"
+    ep_placement_scope: A[
+        Literal["group", "node"],
+        "What one expert placement covers. `group`: all EP ranks. `node`: the EP "
+        "ranks of one node; the placement repeats on every node, so ranks at the "
+        "same position on every node hold the same experts in the same order. "
+        "With `node`, --ep-num-redundant-experts and --init-expert-location "
+        "describe one node.",
+    ] = "group"
+    ep_redundant_experts_mode: A[
+        Literal["static", "runtime"],
+        "How a node placement (--ep-placement-scope node) holds "
+        "--ep-num-redundant-experts. `static`: placed with the experts at startup. "
+        "`runtime`: in --ep-num-redundant-experts / (EP ranks per node) dedicated rows "
+        "per GPU after the node's base placement, which holds every expert once per "
+        "node and never moves; EPLB rewrites them from the live load by copying base "
+        "rows between the GPUs of the node, so role switches never move weights.",
+    ] = "static"
     enable_eplb: A[bool, "Enable EPLB algorithm"] = False
     eplb_algorithm: A[str, "Chosen EPLB algorithm"] = "auto"
     eplb_rebalance_num_iterations: A[

@@ -85,6 +85,9 @@ if TYPE_CHECKING:
     )
     from decoupled_engine.srt.managers.auxiliary_output import HostAuxiliaryOutput
     from decoupled_engine.srt.managers.hisparse_coordinator import HiSparseCoordinator
+    from decoupled_engine.srt.managers.scheduler_components.finish_release_queue import (
+        FinishReleaseQueue,
+    )
     from decoupled_engine.srt.managers.scheduler_components.logprob_result_processor import (
         SchedulerLogprobResultProcessor,
     )
@@ -160,6 +163,9 @@ class SchedulerBatchResultProcessor:
     # stamps a prefill result right after its first output wait, before the
     # export hook publishes CHUNK_READY or FINAL. None when off.
     prefill_result_stamp: Optional[Callable[[ScheduleBatch], None]] = None
+    # SGLANG_FINISH_RELEASE_TOKENS_PER_PASS: finished decode requests whose
+    # KV release waits for the loop's next flush. None when off.
+    finish_releases: Optional[FinishReleaseQueue] = None
 
     def _symmetric_export_seed(self, draft_input, result) -> tuple:
         """The EAGLE seed rows that FINAL carries: (hidden states, DSA top-k,
@@ -1810,7 +1816,12 @@ class SchedulerBatchResultProcessor:
                     if get_exec().mamba.enable_mamba_extra_buffer_lazy
                     else True
                 )
-                release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
+                # SGLANG_FINISH_RELEASE_TOKENS_PER_PASS: released at the
+                # loop's next flush instead (finish_release_queue.py).
+                if self.finish_releases is None or not self.finish_releases.defer(
+                    req, checkpoint
+                ):
+                    release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
 
             req.time_stats.set_completion_time()
 

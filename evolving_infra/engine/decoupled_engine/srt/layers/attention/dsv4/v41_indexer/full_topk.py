@@ -87,6 +87,63 @@ class FullTopKIndexer:
     def _deep_gemm_decode(self, inputs: DecodeInputs) -> None:
         data = get_deep_gemm_decode_data(inputs, self.token_to_kv_pool)
         metadata = inputs.paged_metadata
+        if metadata.ragged_2d_plan is not None:
+            from decoupled_engine.kernels.ops.attention.dsv4.ragged_2d_indexer import (
+                scatter_index_q_to_2d,
+            )
+            from decoupled_engine.srt.layers.attention.dsv4.indexer import (
+                topk_transform_paged_bf16,
+                topk_transform_paged_v2,
+            )
+
+            plan = metadata.ragged_2d_plan
+            q_fp4_2d, q_sf_2d, weights_2d = scatter_index_q_to_2d(
+                q_fp4=data.q_fp4,
+                q_sf=data.q_sf,
+                weights=data.weights,
+                req_to_compact=plan.req_to_compact,
+                slots=plan.slots,
+                stride=plan.stride,
+            )
+            logits_2d = deep_gemm_fp4_paged_mqa_logits(
+                (q_fp4_2d, q_sf_2d),
+                data.k_cache,
+                weights_2d,
+                plan.lens_2d_mqa,
+                plan.page_table_req,
+                metadata.deep_gemm_metadata,
+                metadata.max_compressed_seq_len,
+            )
+            lens_2d_flat = plan.lens_2d_mask.reshape(-1)
+            out_idx_2d = inputs.out_page_indices.new_empty(
+                (plan.slots * plan.stride, inputs.out_page_indices.shape[1])
+            )
+            if logits_2d.dtype == torch.bfloat16:
+                topk_transform_paged_bf16(
+                    logits_2d,
+                    lens_2d_flat,
+                    plan.page_table_flat,
+                    out_idx_2d,
+                    metadata.compressed_page_size,
+                )
+            else:
+                topk_transform_paged_v2(
+                    logits_2d,
+                    lens_2d_flat,
+                    plan.page_table_flat,
+                    out_idx_2d,
+                    metadata.compressed_page_size,
+                    metadata.topk_metadata,
+                )
+            if inputs.out_page_indices.is_contiguous():
+                torch.index_select(
+                    out_idx_2d, 0, plan.compact_to_2d, out=inputs.out_page_indices
+                )
+            else:
+                inputs.out_page_indices.copy_(
+                    out_idx_2d.index_select(0, plan.compact_to_2d)
+                )
+            return
         if isinstance(metadata.deep_gemm_metadata, list):
             topk_plans = metadata.topk_metadata_chunks
             assert not metadata.use_topk_v2 or topk_plans is not None
@@ -100,6 +157,11 @@ class FullTopKIndexer:
                     table,
                     plan,
                     metadata.max_compressed_seq_len,
+                    indices=(
+                        metadata.query_indices[rows]
+                        if metadata.query_indices is not None
+                        else None
+                    ),
                 )
                 # TODO(dark): add bf16 topk
                 topk_transform_paged_from_metadata(
@@ -121,6 +183,7 @@ class FullTopKIndexer:
             table,
             metadata.deep_gemm_metadata,
             metadata.max_compressed_seq_len,
+            indices=metadata.query_indices,
         )
         # TODO(dark): add bf16 topk
         topk_transform_paged_from_metadata(

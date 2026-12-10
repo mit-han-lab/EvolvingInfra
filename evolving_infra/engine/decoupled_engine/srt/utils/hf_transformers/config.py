@@ -36,7 +36,6 @@ from ..hf_transformers_patches import _ensure_gguf_version
 from .common import (
     _CONFIG_REGISTRY,
     AutoConfig,
-    DeepseekVLV2Config,
     _is_deepseek_ocr2_model,
     _is_deepseek_ocr_model,
     _override_v_head_dim_if_zero,
@@ -172,44 +171,8 @@ def _try_load_longcat_config(model, revision: Optional[str], **kwargs):
 
 
 def _try_load_raw_mamba_config(model, revision: Optional[str], **kwargs):
-    """Recognize the original state-spaces Mamba-1 checkpoints.
-
-    The raw `state-spaces/mamba-*` repos (e.g. mamba-130m/790m/2.8b, as opposed
-    to the `-hf` conversions) ship a minimal `config.json` with `d_model` /
-    `n_layer` / `ssm_cfg` and NO `model_type` / `architectures`, so
-    `AutoConfig.from_pretrained` rejects them with "Unrecognized model ...".
-    Detect that shape and build our `MambaConfig` (model_type `mamba`, arch
-    `MambaForCausalLM`) with the field-name mapping the SGLang Mamba model
-    expects. Uses `get_config_dict` (which does not require a model_type) so
-    this runs before the failing `AutoConfig` path.
-    """
-    config_dict, _ = PretrainedConfig.get_config_dict(
-        model, revision=revision, **kwargs
-    )
-    # Raw state-spaces Mamba: has d_model + ssm_cfg, and no model_type/arch.
-    if config_dict.get("model_type") or config_dict.get("architectures"):
-        return None
-    if "d_model" not in config_dict or "ssm_cfg" not in config_dict:
-        return None
-
-    from decoupled_engine.srt.configs.mamba import MambaConfig
-
-    d_model = config_dict["d_model"]
-    # The embedding is padded up to a multiple of pad_vocab_size_multiple; match
-    # the checkpoint (e.g. 50277 -> 50280) so weight shapes line up.
-    pad = config_dict.get("pad_vocab_size_multiple", 1)
-    vocab_size = config_dict.get("vocab_size", 50280)
-    if pad > 1:
-        vocab_size = ((vocab_size + pad - 1) // pad) * pad
-    return MambaConfig(
-        vocab_size=vocab_size,
-        hidden_size=d_model,
-        num_hidden_layers=config_dict["n_layer"],
-        state_size=config_dict.get("ssm_cfg", {}).get("d_state", 16),
-        layer_norm_epsilon=config_dict.get("layer_norm_epsilon", 1e-5),
-        residual_in_fp32=config_dict.get("residual_in_fp32", True),
-        architectures=["MambaForCausalLM"],
-    )
+    del model, revision, kwargs
+    return None
 
 
 @register_model_config_parser("hf")
@@ -270,35 +233,14 @@ class HfModelConfigParser(ModelConfigParserBase):
         is_ocr = _is_deepseek_ocr_model(config)
         is_ocr2 = _is_deepseek_ocr2_model(config)
 
-        if is_ocr2:
-            _override_v_head_dim_if_zero(config)
-            config.model_type = "deepseek-ocr"
-            _set_architectures(config, "DeepseekOCRForCausalLM")
-            config = DeepseekVLV2Config.from_pretrained(model, revision=revision)
-            _apply_deepseek_ocr_overrides(config, model)
-        elif isinstance(config, DeepseekV41Config):
+        if isinstance(config, DeepseekV41Config):
             config._name_or_path = model
         elif config.model_type in _CONFIG_REGISTRY:
             model_type = config.model_type
-            if model_type == "deepseek_vl_v2" and is_ocr:
-                model_type = "deepseek-ocr"
-            # Raw state-spaces Mamba configs are built by
-            # _try_load_raw_mamba_config with architectures injected; reloading
-            # from the checkpoint would drop them, so skip it when the config is
-            # already one of our classes.
-            from decoupled_engine.srt.configs.mamba import FalconMambaConfig, MambaConfig
-            from decoupled_engine.srt.configs.mamba2 import Mamba2Config
-
-            if not isinstance(config, (Mamba2Config, MambaConfig, FalconMambaConfig)):
-                config = _CONFIG_REGISTRY[model_type].from_pretrained(
-                    model, revision=revision
-                )
-
-            # Re-check after reloading config from registry
-            if _is_deepseek_ocr_model(config) or _is_deepseek_ocr2_model(config):
-                _apply_deepseek_ocr_overrides(config, model)
-            else:
-                config._name_or_path = model
+            config = _CONFIG_REGISTRY[model_type].from_pretrained(
+                model, revision=revision
+            )
+            config._name_or_path = model
 
         if isinstance(model, str) and config.model_type == "internvl_chat":
             for key, val in config.llm_config.__dict__.items():

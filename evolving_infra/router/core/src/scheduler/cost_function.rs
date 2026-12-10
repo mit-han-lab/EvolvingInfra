@@ -42,6 +42,19 @@
 //! P-role pool's, but the pull source may be any holder of the indexer answer
 //! that is a registered worker of any role (breaker allowing when the
 //! breaker is on), also a D-role worker (a former P after a P->D role switch).
+//!
+//! DP attention: a worker whose `--kv-worker-map` entries name its DP ranks is
+//! one candidate per rank, a prefill slot ([`crate::kv_hint::slot_key`]). The
+//! work book, the copy price and rate `auto`, the forecast and the queue keep
+//! each slot as they keep a worker: its backlog is its own rank's queue, and
+//! one progress query of the worker gives each rank's row to its slot. The
+//! chosen rank goes to the engine as the P leg's `routed_dp_rank`. Among the
+//! holders a slot may pull from, the source is the one that saves the most
+//! prefill time net of its pull time, at the decision's rate, which counts the
+//! pulls still in their priced pull time on that source's servicer
+//! ([`PrefillWorkBook::pull_queue`]). A worker that reports that its ranks
+//! take no pull (`/server_info` `peer_kv_pull`) gets no hint, and a pull is
+//! credited net of the tokens the reader replays after it.
 
 mod forecast;
 mod queue;
@@ -55,12 +68,47 @@ use serde_json::Value;
 use super::placement_cost::{fetch_tokens, PrefillWait, MIN_FETCH_TOKENS};
 use super::{PlaceInput, SymmetricPdError};
 use crate::config::SymmetricPdCostFunctionConfig;
-use crate::kv_hint::{HintCandidate, IndexerAnswer, KvHintConfig, KvHintInjector};
+use crate::kv_hint::{slot_key, HintCandidate, IndexerAnswer, KvHintConfig, KvHintInjector};
 use crate::load_refresh::{fetch_progress_poll, include_rejected};
 use crate::load_refresh::{LoadRefresh, Query};
 use crate::prefill_work::{Candidate, PrefillWorkBook, Reservation};
 use crate::workers::Worker;
 use tokio::task::JoinHandle;
+
+/// One prefill slot of the P pool: a worker, or one DP rank of a worker
+/// placed per rank. `key` is [`slot_key`] of the worker and the rank.
+#[derive(Debug, Clone)]
+pub(crate) struct Slot {
+    pub(crate) key: String,
+    pub(crate) worker: Arc<Worker>,
+}
+
+impl Slot {
+    /// The engine chunk one slot runs per pass: the worker's reported chunk.
+    /// Under DP attention the engine divides `--chunked-prefill-size` by its
+    /// DP ranks at start-up and `/server_info` reports that per-rank chunk,
+    /// so every rank's slot runs the reported value.
+    pub(crate) fn chunk(&self) -> (u64, &'static str) {
+        queue::chunk_of(&self.worker)
+    }
+}
+
+/// The slot a pull would go to ([`CostFunction::best_source`]): its key, its
+/// own hit, and the tokens it replays at the end of a pulled prefix.
+struct PullTarget<'a> {
+    key: &'a str,
+    local_hit: u64,
+    replay: u64,
+}
+
+/// The prefix a target matches after pulling from `source`: the source's hit
+/// up to the prompt, less the `replay` tokens the target recomputes at the end
+/// of a pulled prefix (the SWA branch replay window after a FULL-only pull).
+fn matched_after_pull(source: &HintCandidate, tokens: u64, replay: u64) -> u64 {
+    u64::from(source.expected_hit_tokens)
+        .min(tokens)
+        .saturating_sub(replay)
+}
 
 /// The `policy` label of every row of the cost-function trace.
 pub const TRACE_POLICY: &str = "symmetric_pd_cost_function";
@@ -80,6 +128,9 @@ pub const PLACE_REFUSAL: &str =
 pub struct CostFunction {
     cfg: SymmetricPdCostFunctionConfig,
     book: Arc<PrefillWorkBook>,
+    /// The DP ranks of each worker placed per rank (URL without a trailing
+    /// `/`), from `--kv-worker-map`.
+    ranks_by_url: HashMap<String, Vec<u32>>,
     /// The cost-function pull floor: max(`--kv-pull-hint-min-incremental-tokens`, 512).
     fetch_floor: u64,
     /// The progress poll client: 500 ms connect, 800 ms in total.
@@ -134,9 +185,11 @@ impl CostFunction {
         // The forecast state: the decisions (the forecast wait) or the queue
         // drain (`--global-queue-room forecast`).
         let decides = cfg.cost_params.wait == PrefillWait::Forecast;
-        let drain = cfg
-            .global_queue
-            .is_some_and(|g| g.room == crate::global_queue::GlobalQueueRoom::Forecast);
+        let drain = cfg.global_queue.is_some_and(|g| {
+            g.room == crate::global_queue::GlobalQueueRoom::Forecast
+                && g.max_inflight_tokens.is_none()
+                && g.max_inflight_prefill_ms.is_none()
+        });
         let forecast = cfg
             .forecast
             .as_ref()
@@ -152,6 +205,7 @@ impl CostFunction {
         let this = Arc::new(Self {
             cfg,
             book,
+            ranks_by_url: crate::kv_hint::ranks_by_url(&kv.worker_map),
             fetch_floor,
             poll_client,
             progress_refresh: Arc::new(LoadRefresh::default()),
@@ -234,7 +288,7 @@ impl CostFunction {
         }
         handle.spawn(snapshot_loop(Arc::downgrade(self)));
         if self.queue.is_some() {
-            handle.spawn(queue::dispatcher_loop(Arc::downgrade(self)));
+            self.ensure_queue_dispatcher();
             handle.spawn(queue::stats_loop(Arc::downgrade(self)));
         }
     }
@@ -279,6 +333,24 @@ impl CostFunction {
         self.is_auto() && self.book.auto_price_end_session(session)
     }
 
+    /// The prefill slots of `pool`, in pool order and rank order: one per DP
+    /// rank of a worker placed per rank, else the worker itself.
+    pub(crate) fn slots(&self, pool: &[Arc<Worker>]) -> Vec<Slot> {
+        pool.iter()
+            .flat_map(|worker| {
+                let ranks: Vec<Option<u32>> =
+                    match self.ranks_by_url.get(worker.url.trim_end_matches('/')) {
+                        Some(ranks) => ranks.iter().copied().map(Some).collect(),
+                        None => vec![None],
+                    };
+                ranks.into_iter().map(move |dp_rank| Slot {
+                    key: slot_key(&worker.url, dp_rank),
+                    worker: Arc::clone(worker),
+                })
+            })
+            .collect()
+    }
+
     /// The cost-function candidates of one request: the cost function's rule on the
     /// P-role pool.
     ///
@@ -288,9 +360,9 @@ impl CostFunction {
     /// length; `pool`: the healthy P-role workers.
     ///
     /// # Outputs
-    /// One candidate per pool worker, in pool order. The answer is first
+    /// One candidate per prefill slot of the pool ([`Self::slots`]). The answer is first
     /// restricted to the pool, so every hit and every pull source is a
-    /// P-role worker. A hint whose gain is below the pull floor is dropped:
+    /// P-role slot. A hint whose gain is below the pull floor is dropped:
     /// the P then recomputes those tokens and pays no transfer.
     pub(crate) fn candidates(
         &self,
@@ -300,42 +372,11 @@ impl CostFunction {
         pool: &[Arc<Worker>],
     ) -> Vec<Candidate> {
         let answer = answer.map(|a| restrict_to_pool(a, pool));
-        pool.iter()
-            .map(|worker| {
-                let local_hit = answer
-                    .as_ref()
-                    .map_or(0, |a| {
-                        u64::from(KvHintInjector::target_hit_tokens(a, &worker.url))
-                    })
-                    .min(tokens);
-                let mut hint = answer.as_ref().and_then(|a| ix.pick(a, &worker.url));
-                let mut remote_hit = hint
-                    .as_ref()
-                    .and_then(|h| h.get("expected_hit_tokens"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                if fetch_tokens(local_hit, remote_hit, tokens, self.fetch_floor) == 0 {
-                    hint = None;
-                    remote_hit = 0;
-                }
-                Candidate {
-                    worker_url: worker.url.clone(),
-                    local_hit,
-                    gpu_hit: answer
-                        .as_ref()
-                        .and_then(|a| a.observed_gpu_hits.get(&worker.url))
-                        .copied()
-                        .map(u64::from),
-                    expected_hit: local_hit.max(remote_hit).min(tokens),
-                    hint,
-                }
-            })
-            .collect()
+        self.slot_candidates(ix, answer.as_ref(), answer.as_ref(), tokens, pool)
     }
 
     /// `--symmetric-pd-pull-from-any-holder`: the candidates of
-    /// [`Self::candidates`] with a wider pull source. Kept apart so that the
-    /// default path stays the unchanged function above.
+    /// [`Self::candidates`] with a wider pull source.
     ///
     /// # Inputs
     /// As [`Self::candidates`]; `answer` is the whole indexer answer;
@@ -344,8 +385,8 @@ impl CostFunction {
     /// besides `pool`.
     ///
     /// # Outputs
-    /// One candidate per pool worker, in pool order. The local and GPU hits
-    /// are the pool worker's own (the answer restricted to the pool); the
+    /// One candidate per prefill slot of the pool. The local and GPU hits
+    /// are the slot's own (the answer restricted to the pool); the
     /// hint is picked from the holders of the answer that are in `pool` or
     /// `donors`, also a worker outside the P-role pool (a D-role worker). A
     /// holder in neither (removed from the registry, only in
@@ -365,37 +406,117 @@ impl CostFunction {
         let targets = answer.map(|a| restrict_to_pool(a, pool));
         let sources: Vec<Arc<Worker>> = pool.iter().chain(donors).cloned().collect();
         let holders = answer.map(|a| restrict_to_pool(a, &sources));
-        pool.iter()
-            .map(|worker| {
+        self.slot_candidates(ix, targets.as_ref(), holders.as_ref(), tokens, pool)
+    }
+
+    /// One candidate per slot of `pool`: its own hit and GPU hit from
+    /// `targets`, and its pull from the best source among `holders`
+    /// ([`Self::best_source`]). A slot whose worker reports that its ranks
+    /// take no pull (`/server_info` `peer_kv_pull`) gets none; a pull is
+    /// credited with the prefix the reader then matches, the pulled prefix
+    /// less the tokens the reader replays.
+    fn slot_candidates(
+        &self,
+        ix: &KvHintInjector,
+        targets: Option<&IndexerAnswer>,
+        holders: Option<&IndexerAnswer>,
+        tokens: u64,
+        pool: &[Arc<Worker>],
+    ) -> Vec<Candidate> {
+        let slots = self.slots(pool);
+        // The pulls priced and not yet served, per source servicer, and the
+        // cost parameters of this decision (copy price and rate auto
+        // resolved, as the reservation resolves them): read once.
+        let (queued, params) = match holders {
+            Some(_) => {
+                let urls: Vec<&str> = slots.iter().map(|slot| slot.key.as_str()).collect();
+                self.book.pull_pricing(self.cfg.cost_params, &urls)
+            }
+            None => (HashMap::new(), self.cfg.cost_params),
+        };
+        slots
+            .into_iter()
+            .map(|slot| {
                 let local_hit = targets
-                    .as_ref()
                     .map_or(0, |a| {
-                        u64::from(KvHintInjector::target_hit_tokens(a, &worker.url))
+                        u64::from(KvHintInjector::target_hit_tokens(a, &slot.key))
                     })
                     .min(tokens);
-                let mut hint = holders.as_ref().and_then(|a| ix.pick(a, &worker.url));
-                let mut remote_hit = hint
-                    .as_ref()
-                    .and_then(|h| h.get("expected_hit_tokens"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                if fetch_tokens(local_hit, remote_hit, tokens, self.fetch_floor) == 0 {
-                    hint = None;
-                    remote_hit = 0;
-                }
+                let pull = slot.worker.peer_kv_pull();
+                let replay = pull.map_or(0, |p| p.replay_tokens);
+                let source = holders
+                    .filter(|_| pull.is_none_or(|p| p.takes))
+                    .and_then(|a| {
+                        let target = PullTarget {
+                            key: &slot.key,
+                            local_hit,
+                            replay,
+                        };
+                        self.best_source(ix, a, &target, tokens, &queued, &params)
+                    });
+                let (hint, remote_hit, pull_queued) = match source {
+                    Some((source, queued)) => (
+                        Some(ix.hint(source)),
+                        matched_after_pull(source, tokens, replay),
+                        queued,
+                    ),
+                    None => (None, 0, 0),
+                };
                 Candidate {
-                    worker_url: worker.url.clone(),
+                    worker_url: slot.key.clone(),
                     local_hit,
                     gpu_hit: targets
-                        .as_ref()
-                        .and_then(|a| a.observed_gpu_hits.get(&worker.url))
+                        .and_then(|a| a.observed_gpu_hits.get(&slot.key))
                         .copied()
                         .map(u64::from),
                     expected_hit: local_hit.max(remote_hit).min(tokens),
                     hint,
+                    pull_queued,
                 }
             })
             .collect()
+    }
+
+    /// The pull source of `target` among the holders of `answer` that pass the
+    /// pull gates ([`KvHintInjector::sources`]) and save at least the pull
+    /// floor: the one with the largest `gain / R - pull_s(gain + replay +
+    /// queued)`, the prefill time its tokens save net of the time to read
+    /// them. `gain` is what the target then does not compute: the source's
+    /// hit less the target's replay ([`matched_after_pull`]), less its own
+    /// hit. `queued` is the pull work still in its priced pull time on that
+    /// source's servicer (a hot source rank serves its pulls one after
+    /// another) and R is the decision's rate (`params`, auto resolved). Ties
+    /// go to the larger hit, then the answer's order. Returns the source and
+    /// its queued tokens; `None` without one.
+    fn best_source<'a>(
+        &self,
+        ix: &KvHintInjector,
+        answer: &'a IndexerAnswer,
+        target: &PullTarget<'_>,
+        tokens: u64,
+        queued: &HashMap<String, u64>,
+        params: &super::placement_cost::PlacementCostParams,
+    ) -> Option<(&'a HintCandidate, u64)> {
+        let rate = params.prefill_rate_tokens_per_s;
+        let mut best: Option<(&HintCandidate, u64, f64)> = None;
+        for source in ix.sources(answer, target.key) {
+            let gain = fetch_tokens(
+                target.local_hit,
+                matched_after_pull(source, tokens, target.replay),
+                tokens,
+                self.fetch_floor,
+            );
+            if gain == 0 {
+                continue;
+            }
+            let ahead = queued.get(&source.servicer_addr).copied().unwrap_or(0);
+            let read = gain.saturating_add(target.replay).saturating_add(ahead);
+            let value = gain as f64 / rate - params.pull_seconds(read);
+            if best.is_none_or(|(_, _, v)| value > v) {
+                best = Some((source, ahead, value));
+            }
+        }
+        best.map(|(source, ahead, _)| (source, ahead))
     }
 
     /// Select and reserve the P-leg of one request (one work-book
@@ -526,9 +647,44 @@ impl CostFunction {
             .collect()
     }
 
+    /// Give each row of one progress poll of `worker` to its slot: the one row
+    /// of a worker placed as a whole, or each DP rank's row to that rank's
+    /// slot. A worker with several ranks that the map does not name
+    /// is refused: its ranks are separate schedulers and their rows cannot be
+    /// merged into one worker's progress.
+    fn slot_rows(
+        &self,
+        worker: &Worker,
+        rows: Vec<crate::load_refresh::ProgressRow>,
+    ) -> anyhow::Result<Vec<(String, crate::load_refresh::ProgressRow)>> {
+        let ranks = self.ranks_by_url.get(worker.url.trim_end_matches('/'));
+        let Some(ranks) = ranks else {
+            anyhow::ensure!(
+                rows.len() == 1,
+                "{} DP ranks report progress, but --kv-worker-map names no dp_rank for this \
+                 worker: each rank needs its own entry with its dp_rank",
+                rows.len()
+            );
+            return Ok(rows
+                .into_iter()
+                .map(|row| (worker.url.clone(), row))
+                .collect());
+        };
+        rows.into_iter()
+            .map(|row| match row.dp_rank {
+                Some(rank) if ranks.contains(&rank) => Ok((slot_key(&worker.url, Some(rank)), row)),
+                rank => Err(anyhow::anyhow!(
+                    "progress row of DP rank {rank:?} is not a rank of this worker in \
+                     --kv-worker-map ({ranks:?})"
+                )),
+            })
+            .collect()
+    }
+
     /// One progress query of `worker`, with the `prefill_routing` section
     /// when the forecast state wants it. The reply updates the work book
-    /// (and the forecast state). Returns the engine cursor it applied.
+    /// (and the forecast state) of each of the worker's slots. Returns the
+    /// engine cursor it applied ([`crate::load_refresh::rows_cursor`]).
     async fn poll_progress(&self, worker: &Worker, query: &Query) -> anyhow::Result<(String, u64)> {
         let mut routing = self
             .forecast
@@ -549,20 +705,23 @@ impl CostFunction {
             }
         };
         let received = Instant::now();
-        let (progress, load, routing_raw) = fetched?;
+        let rows = fetched?;
         if routing {
             if let Some(forecast) = &self.forecast {
                 forecast.note_routing_accepted(&worker.url);
             }
         }
-        query.check(&progress.epoch, progress.sequence)?;
-        let cursor = (progress.epoch.clone(), progress.sequence);
-        self.book
-            .apply_progress_received(&worker.url, progress, load, query.sent_at, received)
-            .map_err(anyhow::Error::msg)?;
-        if let (Some(forecast), Some(raw)) = (&self.forecast, routing_raw) {
-            // Parsed here, off the work-book lock.
-            forecast.observe(&worker.url, &raw, query.sent_at, received);
+        let cursor = crate::load_refresh::rows_cursor(&rows);
+        query.check(&cursor.0, cursor.1)?;
+        for (slot, row) in self.slot_rows(worker, rows)? {
+            self.book
+                .apply_progress_received(&slot, row.progress, row.load, query.sent_at, received)
+                .map_err(anyhow::Error::msg)?;
+            if let (Some(forecast), Some(raw)) = (&self.forecast, row.routing) {
+                // Parsed here, off the work-book lock: each rank's snapshot is
+                // its own scheduler's, a one-rank view of its slot.
+                forecast.observe(&slot, &raw, query.sent_at, received);
+            }
         }
         // An applied view can give room: a release pass.
         self.queue_wake_poll();
@@ -571,8 +730,8 @@ impl CostFunction {
 }
 
 /// The answer of the P-role pool: the candidates and the GPU observations
-/// of the pool's workers, keyed by their registry URLs (a trailing `/` is
-/// ignored), in the answer's order (best hit first).
+/// of the pool's workers (all their slots), keyed by their registry URLs (a
+/// trailing `/` is ignored), in the answer's order (best hit first).
 fn restrict_to_pool(answer: &IndexerAnswer, pool: &[Arc<Worker>]) -> IndexerAnswer {
     let by_norm: HashMap<&str, &str> = pool
         .iter()
@@ -590,6 +749,7 @@ fn restrict_to_pool(answer: &IndexerAnswer, pool: &[Arc<Worker>]) -> IndexerAnsw
             .filter_map(|c| {
                 url_of(c.worker_url.as_str()).map(|worker_url| HintCandidate {
                     worker_url,
+                    dp_rank: c.dp_rank,
                     servicer_addr: c.servicer_addr.clone(),
                     expected_hit_tokens: c.expected_hit_tokens,
                 })
@@ -598,7 +758,10 @@ fn restrict_to_pool(answer: &IndexerAnswer, pool: &[Arc<Worker>]) -> IndexerAnsw
         observed_gpu_hits: answer
             .observed_gpu_hits
             .iter()
-            .filter_map(|(url, hit)| url_of(url.as_str()).map(|url| (url, *hit)))
+            .filter_map(|(slot, hit)| {
+                let (url, dp_rank) = crate::kv_hint::split_slot(slot);
+                url_of(url).map(|url| (slot_key(&url, dp_rank), *hit))
+            })
             .collect(),
         indexer_ms: answer.indexer_ms,
     }
@@ -619,6 +782,15 @@ fn hint_source_worker(selected: &Candidate) -> String {
 fn log_decision_line(input: &PlaceInput, selected: &Candidate, decision: &Value) {
     // `Value` inside the macro would resolve to tracing's field trait.
     let source_worker = hint_source_worker(selected);
+    // The chosen candidate's priced pull time (0 without a pull).
+    let chosen = &decision["chosen"];
+    let pull_s = decision["candidates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|row| &row["worker_url"] == chosen)
+        .and_then(|row| row["pull_s"].as_f64())
+        .unwrap_or(0.0);
     tracing::info!(
         target: "symmetric_pd",
         rid = input.rid.as_deref().unwrap_or("-"),
@@ -626,13 +798,16 @@ fn log_decision_line(input: &PlaceInput, selected: &Candidate, decision: &Value)
         owner = decision["owner"].as_str().unwrap_or(""),
         detour = decision["detour"].as_bool().unwrap_or(false),
         pulled_tokens = decision["pulled_tokens"].as_u64().unwrap_or(0),
+        pull_s,
         source_worker = %source_worker,
         expected_hit_tokens = selected.expected_hit,
         local_hit_tokens = selected.local_hit,
         placement_cost = decision["cost"].as_f64().unwrap_or(0.0),
         copy_price = decision["copy_price"].as_f64().unwrap_or(0.0),
+        copy_price_raw = decision["copy_price_raw"].as_f64().unwrap_or(f64::NAN),
         prefill_rate_tokens_per_s = decision["prefill_rate_tokens_per_s"].as_f64().unwrap_or(0.0),
         fallback_reason = decision["fallback_reason"].as_str().unwrap_or("none"),
+        q_source = decision["q_source"].as_str().unwrap_or("-"),
         "symmetric_pd cost_function decision"
     );
 }
@@ -738,8 +913,10 @@ fn log_cost_model(cfg: &SymmetricPdCostFunctionConfig, kv: &KvHintConfig, fetch_
              session idle = {idle} s. Inputs from the prefill work book: busy = time with a \
              request dispatched to the P and its prefill not ended, R_hat = computed \
              prefill tokens per busy second, N_active = sessions with a request on a P \
-             or an event in the idle window and no END. The fallback applies for the \
-             first tau seconds and when an input is missing",
+             or an event in the idle window and no END, in-flight mean = requests \
+             dispatched to a P with their prefill not ended (q without session \
+             identities). The fallback applies for the first tau seconds and when an \
+             input is missing",
         );
     }
     if kv.local_prefix_fallback {
@@ -978,6 +1155,7 @@ mod tests {
                     id: i as u64 + 1,
                     url: url.to_string(),
                     servicer: format!("servicer-{i}:8000"),
+                    dp_rank: None,
                 })
                 .collect(),
         }
@@ -1021,6 +1199,7 @@ mod tests {
                 .iter()
                 .map(|(url, tokens)| HintCandidate {
                     worker_url: url.to_string(),
+                    dp_rank: None,
                     servicer_addr: format!("{url}/servicer"),
                     expected_hit_tokens: *tokens,
                 })
@@ -1231,6 +1410,423 @@ mod tests {
         }
     }
 
+    // ---- DP-attention workers: one slot per DP rank ----
+
+    /// The launcher's map of DP-attention workers: worker `w` of `urls` has
+    /// `ranks` DP ranks, instance `20001 + w + 1000 * rank` and the servicer
+    /// `p<w>:<18100 + rank>` of each rank.
+    fn dp_kv(urls: &[&str], ranks: u32) -> KvHintConfig {
+        let mut kv = kv(512, &[]);
+        for (w, url) in urls.iter().enumerate() {
+            for rank in 0..ranks {
+                kv.worker_map.push(KvWorkerMapEntry {
+                    id: 20001 + w as u64 + 1000 * u64::from(rank),
+                    url: url.to_string(),
+                    servicer: format!("p{w}:{}", 18100 + rank),
+                    dp_rank: Some(rank),
+                });
+            }
+        }
+        kv
+    }
+
+    /// `(worker index, rank, tokens)` rows as a reply of the DP map of [`dp_kv`].
+    fn dp_reply(rows: &[(u64, u64, u32)]) -> Value {
+        let mut instances = serde_json::Map::new();
+        for (w, rank, tokens) in rows {
+            instances.insert(
+                (20001 + w + 1000 * rank).to_string(),
+                serde_json::json!({"cpu": tokens, "gpu": tokens}),
+            );
+        }
+        serde_json::json!({ "instances": instances })
+    }
+
+    /// A worker whose map names its DP ranks is one candidate per rank, with
+    /// that rank's own hit; a rank pulls from the rank that holds the prefix,
+    /// also a sibling rank of its own worker, at that rank's servicer.
+    #[test]
+    fn dp_ranks_are_candidates_with_their_own_hits_and_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let kv = dp_kv(&[P1, P2], 2);
+        let ix = KvHintInjector::new(&kv);
+        let cf = cost_function(&dir, PlacementCostParams::default(), &kv);
+        let pool = vec![worker(P1), worker(P2)];
+        let answer = ix.answer_from_reply(&dp_reply(&[(0, 1, 30_000), (1, 0, 2_000)]), 1.0);
+        let c = cf.candidates(&ix, Some(&answer), 40_000, &pool);
+        type Row = (String, u64, u64, Option<String>);
+        let got: Vec<Row> = c
+            .iter()
+            .map(|c| {
+                let servicer = c
+                    .hint
+                    .as_ref()
+                    .map(|h| h["source_servicer_addr"].as_str().unwrap().to_string());
+                (c.worker_url.clone(), c.local_hit, c.expected_hit, servicer)
+            })
+            .collect();
+        let rows =
+            |s: &str, l: u64, e: u64, h: Option<&str>| (s.to_string(), l, e, h.map(str::to_string));
+        assert_eq!(
+            got,
+            [
+                rows("http://p1:30000#dp0", 0, 30_000, Some("p0:18101")),
+                rows("http://p1:30000#dp1", 30_000, 30_000, None),
+                rows("http://p2:30000#dp0", 2_000, 30_000, Some("p0:18101")),
+                rows("http://p2:30000#dp1", 0, 30_000, Some("p0:18101")),
+            ]
+        );
+        assert_eq!(cf.slots(&pool[..1]).len(), 2);
+    }
+
+    /// Cold requests on idle DP slots tie exactly on cost; they go to the slot
+    /// with the fewest outstanding requests, then to the next slot in turn,
+    /// so they spread over the ranks instead of all taking the smallest slot
+    /// key. Each request is rolled back, so every slot is idle again.
+    #[test]
+    fn cold_requests_on_idle_dp_slots_spread_over_the_ranks() {
+        let dir = tempfile::tempdir().unwrap();
+        let kv = dp_kv(&[P1, P2], 2);
+        let ix = KvHintInjector::new(&kv);
+        let cf = cost_function(&dir, PlacementCostParams::default(), &kv);
+        let pool = vec![worker(P1), worker(P2)];
+        let place = |rid: &str| {
+            let input = PlaceInput {
+                rid: Some(rid.into()),
+                ..PlaceInput::default()
+            };
+            let (selected, reservation, _) = cf
+                .reserve(&ix, &input, 4_000, None, 0.0, &pool, &[])
+                .unwrap();
+            drop(reservation);
+            selected.worker_url
+        };
+        let got: Vec<String> = (0..5).map(|i| place(&format!("r{i}"))).collect();
+        let slot = |url: &str, rank: u32| slot_key(url, Some(rank));
+        assert_eq!(
+            got,
+            [
+                slot(P1, 0),
+                slot(P1, 1),
+                slot(P2, 0),
+                slot(P2, 1),
+                slot(P1, 0)
+            ]
+        );
+        // P1 rank 1, next in turn, has an outstanding request with no work
+        // left (its prefill ended, its response is not back): it still ties
+        // on cost, and the next cold request skips it for an idle rank.
+        let held = Candidate {
+            worker_url: slot(P1, 1),
+            ..cand("", 0)
+        };
+        let (_, mut held, _) = cf
+            .book
+            .reserve_cost(4_000, Some("held".into()), vec![held], cf.cfg.cost_params)
+            .unwrap();
+        held.mark_dispatched().unwrap();
+        let progress = crate::prefill_work::PrefillProgress {
+            epoch: "e".into(),
+            sequence: 1,
+            remaining: [("held".to_string(), 0)].into_iter().collect(),
+            truncated: false,
+        };
+        cf.book
+            .apply_progress(&slot(P1, 1), progress, Value::Null, Instant::now())
+            .unwrap();
+        assert_eq!(place("r5"), slot(P2, 0));
+    }
+
+    /// A DP-attention worker's `/server_info` reports its per-rank chunk (the
+    /// engine divides `--chunked-prefill-size` 32,768 by its 4 DP ranks), and
+    /// every rank's slot runs that chunk, not a share of it.
+    #[tokio::test]
+    async fn a_dp_rank_slot_runs_the_chunk_its_worker_reports() {
+        use axum::{routing::get, Json, Router};
+        let server_info = serde_json::json!({
+            "served_model_name": "m",
+            "disaggregation_mode": "symmetric",
+            "tp_size": 4,
+            "dp_size": 4,
+            "enable_dp_attention": true,
+            "chunked_prefill_size": 8192,
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/server_info",
+            get(move || {
+                let body = server_info.clone();
+                async move { Json(body) }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let info = crate::workers::introspect::WorkerIntrospector::new(Duration::from_millis(500))
+            .fetch(&url)
+            .await;
+        server.abort();
+        assert_eq!(info.chunk_tokens, Some(8192));
+        let dir = tempfile::tempdir().unwrap();
+        let kv = dp_kv(&[url.as_str()], 4);
+        let cf = cost_function(&dir, PlacementCostParams::default(), &kv);
+        let p = worker(&url);
+        p.set_chunk_tokens(info.chunk_tokens.unwrap());
+        let chunks = cf.slot_chunks(&[p]);
+        assert_eq!(chunks.len(), 4);
+        for (rank, (slot, chunk)) in chunks.iter().enumerate() {
+            assert_eq!(*slot, slot_key(&url, Some(rank as u32)));
+            assert_eq!(*chunk, (8192, "server_info"), "{slot}");
+        }
+    }
+
+    /// The rank that holds a prompt's prefix is busy, so the cost function
+    /// sends the P-leg to another rank of the same worker, which fetches the
+    /// prefix from the holder rank instead of recomputing it.
+    #[test]
+    fn a_p_leg_on_a_non_holder_rank_fetches_from_the_holder_rank() {
+        let dir = tempfile::tempdir().unwrap();
+        let kv = dp_kv(&[P1, P2], 2);
+        let ix = KvHintInjector::new(&kv);
+        let cf = cost_function(&dir, PlacementCostParams::default(), &kv);
+        let pool = vec![worker(P1), worker(P2)];
+        // 400,000 uncached tokens queued on P1 rank 1, which holds the prefix.
+        let busy = Candidate {
+            worker_url: slot_key(P1, Some(1)),
+            ..cand("", 0)
+        };
+        let (_, _busy, _) = cf
+            .book
+            .reserve_cost(400_000, Some("busy".into()), vec![busy], cf.cfg.cost_params)
+            .unwrap();
+        let reply = dp_reply(&[(0, 1, 30_000)]);
+        let input = PlaceInput {
+            rid: Some("r".into()),
+            ..PlaceInput::default()
+        };
+        let (selected, _reservation, decision) = cf
+            .reserve(&ix, &input, 40_000, Some(&reply), 1.0, &pool, &[])
+            .unwrap();
+        // Every other rank is idle: the smallest slot key, P1's rank 0.
+        assert_eq!(selected.worker_url, slot_key(P1, Some(0)));
+        let hint = selected.hint.as_ref().expect("a fetch, not a recompute");
+        assert_eq!(hint["source_worker_id"], P1);
+        assert_eq!(hint["source_servicer_addr"], "p0:18101");
+        assert_eq!((selected.local_hit, selected.expected_hit), (0, 30_000));
+        assert_eq!(decision["pulled_tokens"], 30_000);
+    }
+
+    /// Source pricing: two ranks hold the same prefix; one already serves a
+    /// pull of 400,000 tokens that its P has not read yet, so a new pull goes
+    /// to the other holder. Once the P's progress shows the earlier request
+    /// (its pull is done), the queue is empty again. A 60 s fixed pull time
+    /// keeps the earlier pull inside its priced time for the whole test.
+    #[test]
+    fn a_pull_goes_to_the_holder_rank_with_less_queued_pull_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let kv = dp_kv(&[P1, P2], 2);
+        let ix = KvHintInjector::new(&kv);
+        let params = PlacementCostParams {
+            fetch_fixed_ms: 60_000.0,
+            ..PlacementCostParams::default()
+        };
+        let cf = cost_function(&dir, params, &kv);
+        let pool = vec![worker(P1), worker(P2)];
+        // P1 rank 0 and P2 rank 1 hold the same 30,000 tokens; P1 rank 0 is first.
+        let answer = ix.answer_from_reply(&dp_reply(&[(0, 0, 30_000), (1, 1, 30_000)]), 1.0);
+        let first = |c: &[Candidate]| {
+            c.iter()
+                .find(|c| c.worker_url == slot_key(P2, Some(0)))
+                .and_then(|c| c.hint.as_ref())
+                .map(|h| h["source_servicer_addr"].as_str().unwrap().to_string())
+        };
+        let c = cf.candidates(&ix, Some(&answer), 40_000, &pool);
+        assert_eq!(first(&c).as_deref(), Some("p0:18100"));
+        // A reserved pull of 400,000 tokens from P1 rank 0's servicer.
+        let earlier = Candidate {
+            worker_url: slot_key(P1, Some(1)),
+            local_hit: 0,
+            gpu_hit: None,
+            expected_hit: 400_000,
+            hint: Some(serde_json::json!({
+                "source_worker_id": P1, "source_servicer_addr": "p0:18100",
+                "expected_hit_tokens": 400_000,
+            })),
+            pull_queued: 0,
+        };
+        let (_, mut earlier, _) = cf
+            .book
+            .reserve_cost(
+                500_000,
+                Some("earlier".into()),
+                vec![earlier],
+                cf.cfg.cost_params,
+            )
+            .unwrap();
+        assert_eq!(cf.book.pull_queue().get("p0:18100"), Some(&400_000));
+        let c = cf.candidates(&ix, Some(&answer), 40_000, &pool);
+        assert_eq!(first(&c).as_deref(), Some("p1:18101"));
+        let other = c
+            .iter()
+            .find(|c| c.worker_url == slot_key(P2, Some(0)))
+            .unwrap();
+        assert_eq!(other.pull_queued, 0);
+        // Its P lists it: the pull is done and the queue empties.
+        earlier.mark_dispatched().unwrap();
+        let progress = crate::prefill_work::PrefillProgress {
+            epoch: "e".into(),
+            sequence: 1,
+            remaining: [("earlier".to_string(), 100_000)].into_iter().collect(),
+            truncated: false,
+        };
+        cf.book
+            .apply_progress(
+                &slot_key(P1, Some(1)),
+                progress,
+                Value::Null,
+                Instant::now(),
+            )
+            .unwrap();
+        assert!(cf.book.pull_queue().is_empty());
+        let c = cf.candidates(&ix, Some(&answer), 40_000, &pool);
+        assert_eq!(first(&c).as_deref(), Some("p0:18100"));
+    }
+
+    /// The pull source is priced at the rate it is given (the decision's R,
+    /// [`PrefillWorkBook::pull_pricing`]): a larger hit behind a queue of
+    /// 400,000 tokens wins at 13,500 tokens/s and loses to a smaller idle
+    /// holder at 30,000 tokens/s, where recomputing the difference is cheap.
+    #[test]
+    fn the_pull_source_is_priced_at_the_decisions_rate() {
+        let dir = tempfile::tempdir().unwrap();
+        let kv = dp_kv(&[P1, P2], 2);
+        let ix = KvHintInjector::new(&kv);
+        let cf = cost_function(&dir, PlacementCostParams::default(), &kv);
+        // P1 rank 0 holds 30,000 tokens, P2 rank 1 holds 20,000.
+        let answer = ix.answer_from_reply(&dp_reply(&[(0, 0, 30_000), (1, 1, 20_000)]), 1.0);
+        let queued: HashMap<String, u64> =
+            [("p0:18100".to_string(), 400_000)].into_iter().collect();
+        let key = slot_key(P2, Some(0));
+        let target = PullTarget {
+            key: &key,
+            local_hit: 0,
+            replay: 0,
+        };
+        let source = |rate: f64| {
+            let params = PlacementCostParams {
+                prefill_rate_tokens_per_s: rate,
+                ..PlacementCostParams::default()
+            };
+            cf.best_source(&ix, &answer, &target, 40_000, &queued, &params)
+                .map(|(s, ahead)| (s.servicer_addr.clone(), ahead))
+        };
+        assert_eq!(source(13_500.0), Some(("p0:18100".to_string(), 400_000)));
+        assert_eq!(source(30_000.0), Some(("p1:18101".to_string(), 0)));
+    }
+
+    /// A worker whose ranks take no pull (`/server_info` `peer_kv_pull`, e.g.
+    /// a hybrid cache without SWA branch replay under DP attention) gets no
+    /// hint on any rank, so no pull is priced for it: its slots keep their
+    /// own hit. A worker that does not report keeps its hints.
+    #[test]
+    fn a_worker_whose_ranks_take_no_pull_gets_no_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let kv = dp_kv(&[P1, P2], 2);
+        let ix = KvHintInjector::new(&kv);
+        let cf = cost_function(&dir, PlacementCostParams::default(), &kv);
+        let pool = vec![worker(P1), worker(P2)];
+        pool[1].set_peer_kv_pull(Some(crate::workers::PeerKvPull {
+            takes: false,
+            replay_tokens: 0,
+        }));
+        // P1 rank 1 holds 30,000 tokens; P2 rank 0 holds 2,000.
+        let answer = ix.answer_from_reply(&dp_reply(&[(0, 1, 30_000), (1, 0, 2_000)]), 1.0);
+        let c = cf.candidates(&ix, Some(&answer), 40_000, &pool);
+        let row = |key: &str| {
+            let c = c.iter().find(|c| c.worker_url == key).unwrap();
+            (c.local_hit, c.expected_hit, c.hint.is_some())
+        };
+        assert_eq!(row(&slot_key(P1, Some(0))), (0, 30_000, true));
+        assert_eq!(row(&slot_key(P2, Some(0))), (2_000, 2_000, false));
+        assert_eq!(row(&slot_key(P2, Some(1))), (0, 0, false));
+    }
+
+    /// A reader that replays the last 256 tokens of a pulled prefix (SWA branch
+    /// replay after a FULL-only pull) is credited with the prefix it then
+    /// matches, the source's hit less 256, while the hint still names the
+    /// source's whole hit; a pull that would save less than the floor once the
+    /// replay is taken off is not made.
+    #[test]
+    fn a_pull_is_credited_net_of_the_readers_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let kv = dp_kv(&[P1, P2], 2);
+        let ix = KvHintInjector::new(&kv);
+        let cf = cost_function(&dir, PlacementCostParams::default(), &kv);
+        let pool = vec![worker(P1), worker(P2)];
+        pool[1].set_peer_kv_pull(Some(crate::workers::PeerKvPull {
+            takes: true,
+            replay_tokens: 256,
+        }));
+        // P1 rank 1 holds 30,000 tokens; P2 rank 1 holds 29,440 of them (560
+        // short: 304 tokens saved after the replay, below the 512 floor).
+        let answer = ix.answer_from_reply(&dp_reply(&[(0, 1, 30_000), (1, 1, 29_440)]), 1.0);
+        let c = cf.candidates(&ix, Some(&answer), 40_000, &pool);
+        let row = |key: &str| {
+            let c = c.iter().find(|c| c.worker_url == key).unwrap();
+            let pulled = c
+                .hint
+                .as_ref()
+                .map(|h| h["expected_hit_tokens"].as_u64().unwrap());
+            (c.local_hit, c.expected_hit, pulled)
+        };
+        assert_eq!(row(&slot_key(P2, Some(0))), (0, 29_744, Some(30_000)));
+        assert_eq!(row(&slot_key(P2, Some(1))), (29_440, 29_440, None));
+        // A reader that reports no replay is credited with the whole hit.
+        assert_eq!(row(&slot_key(P1, Some(0))), (0, 30_000, Some(30_000)));
+    }
+
+    /// One progress poll of a DP worker gives each rank's row to its slot; a
+    /// worker with several rows and no ranks in the map is refused, as is a
+    /// row of a rank the map does not name.
+    #[test]
+    fn progress_rows_go_to_their_rank_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let kv = dp_kv(&[P1], 2);
+        let cf = cost_function(&dir, PlacementCostParams::default(), &kv);
+        let row = |dp_rank: Option<u32>, sequence: u64| crate::load_refresh::ProgressRow {
+            dp_rank,
+            progress: crate::prefill_work::PrefillProgress {
+                epoch: format!("e{}", dp_rank.unwrap_or(9)),
+                sequence,
+                remaining: Default::default(),
+                truncated: false,
+            },
+            load: Value::Null,
+            routing: None,
+        };
+        let slots: Vec<String> = cf
+            .slot_rows(&worker(P1), vec![row(Some(1), 5), row(Some(0), 7)])
+            .unwrap()
+            .into_iter()
+            .map(|(slot, _)| slot)
+            .collect();
+        assert_eq!(slots, [slot_key(P1, Some(1)), slot_key(P1, Some(0))]);
+        assert!(cf.slot_rows(&worker(P1), vec![row(Some(2), 1)]).is_err());
+        assert!(cf
+            .slot_rows(&worker(P2), vec![row(Some(0), 1), row(Some(1), 1)])
+            .is_err());
+        let whole = cf.slot_rows(&worker(P2), vec![row(None, 1)]).unwrap();
+        assert_eq!(whole[0].0, P2);
+        let rows = [row(Some(0), 7), row(Some(1), 5)];
+        assert_eq!(
+            crate::load_refresh::rows_cursor(&rows),
+            ("e0|e1".to_string(), 12)
+        );
+        assert_eq!(
+            crate::load_refresh::rows_cursor(&rows[..1]),
+            ("e0".to_string(), 7)
+        );
+    }
+
     /// The indexer reply of `rows` (`(worker id, cpu, gpu)`).
     fn reply(rows: &[(u64, u32, u32)]) -> Value {
         let mut instances = serde_json::Map::new();
@@ -1388,7 +1984,15 @@ mod tests {
             gpu_hit: None,
             expected_hit: hit,
             hint: None,
+            pull_queued: 0,
         }
+    }
+
+    /// Each worker of `pool` as one slot with its engine chunk.
+    fn chunks(pool: &[Arc<Worker>]) -> Vec<(String, (u64, &'static str))> {
+        pool.iter()
+            .map(|w| (w.url.clone(), queue::chunk_of(w)))
+            .collect()
     }
 
     /// Hold-free classification: bound iff h1 - h2 >= C, with C the engine
@@ -1398,21 +2002,21 @@ mod tests {
     fn queue_classify_uses_the_owner_chunk() {
         let pool = pool();
         let c = [cand(P1, 20_000), cand(P2, 5_000), cand(P3, 0)];
-        let (bound, h1, h2, chunk, source, owner) = queue::classify(&c, &pool, 40_000);
+        let (bound, h1, h2, chunk, source, owner) = queue::classify(&c, &chunks(&pool), 40_000);
         assert!(bound, "15,000 >= 8,192");
         assert_eq!((h1, h2, chunk, source), (20_000, 5_000, 8192, "default"));
         assert_eq!(owner.as_deref(), Some(P1));
         pool[0].set_chunk_tokens(16_384);
-        let (bound, _, _, chunk, source, _) = queue::classify(&c, &pool, 40_000);
+        let (bound, _, _, chunk, source, _) = queue::classify(&c, &chunks(&pool), 40_000);
         assert!(!bound, "15,000 < 16,384");
         assert_eq!((chunk, source), (16_384, "server_info"));
         // The hits are clamped to the prompt: 12,000 - 5,000 < 8,192.
         pool[0].set_chunk_tokens(0);
-        assert!(!queue::classify(&c, &pool, 12_000).0);
+        assert!(!queue::classify(&c, &chunks(&pool), 12_000).0);
         let tie = [cand(P1, 20_000), cand(P2, 20_000), cand(P3, 0)];
-        assert!(!queue::classify(&tie, &pool, 40_000).0);
+        assert!(!queue::classify(&tie, &chunks(&pool), 40_000).0);
         let cold = [cand(P1, 0), cand(P2, 0), cand(P3, 0)];
-        let (bound, h1, _, _, _, owner) = queue::classify(&cold, &pool, 40_000);
+        let (bound, h1, _, _, _, owner) = queue::classify(&cold, &chunks(&pool), 40_000);
         assert!(!bound && h1 == 0 && owner.is_none());
     }
 
@@ -2313,5 +2917,354 @@ mod tests {
         let snapshot = cf.book.snapshot();
         assert!(snapshot.get("session_moves").is_none());
         drop(reservation);
+    }
+
+    /// Helper: build a 24-rank Router v2 `CostFunction` (v4.1 prefill time
+    /// model, `λ = 0`, `l2_single_copy`, `hold_all`, `sptf-aging`, work-stealing,
+    /// explicit `max_inflight_prefill_ms` quota, no disk trace) + its 24-worker
+    /// pool and `KvHintConfig`.
+    fn stress_24_rank_setup(
+        max_inflight_prefill_ms: u64,
+    ) -> (Arc<CostFunction>, KvHintConfig, Vec<Arc<Worker>>, Vec<String>) {
+        let urls: Vec<String> = (0..24)
+            .map(|i| format!("http://p{i:02}:30000"))
+            .collect();
+        let url_refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+        let kv = kv(512, &url_refs);
+        let pool: Vec<Arc<Worker>> = urls.iter().map(|u| worker(u)).collect();
+        let mut cost_params = PlacementCostParams {
+            copy_price: 0.0,
+            l2_single_copy: true,
+            prefill_time_model: crate::scheduler::placement_cost::PrefillTimeModel::v41_gb300(),
+            ..PlacementCostParams::default()
+        };
+        cost_params.copy_price_mode = CopyPriceMode::Fixed;
+        let cf = CostFunction::new(
+            SymmetricPdCostFunctionConfig {
+                cost_params,
+                placement_trace: None,
+                load_poll_ms: 100,
+                unknown_expire_secs: 60,
+                global_queue: Some(crate::config::GlobalQueueConfig {
+                    max_wait_ms: 300_000,
+                    room: crate::global_queue::GlobalQueueRoom::Forecast, // verifies Bug #3 skips forecast when explicit quota set
+                    policy: crate::global_queue::GlobalQueuePolicy::SptfAging,
+                    aging_tau_ms: 2_000,
+                    work_stealing: true,
+                    hold_all: true,
+                    max_inflight_tokens: None,
+                    max_inflight_prefill_ms: Some(max_inflight_prefill_ms),
+                    ..Default::default()
+                }),
+                trace_session_moves: false,
+                forecast: None,
+                pull_from_any_holder: false,
+            },
+            &kv,
+        );
+        let pool_provider = pool.clone();
+        cf.queue
+            .as_ref()
+            .unwrap()
+            .set_pool(Box::new(move || pool_provider.clone()));
+        (cf, kv, pool, urls)
+    }
+
+    /// Bug #4 Stress Test 1: With `Q = 8,000` held entries across `P = 24`
+    /// saturated ranks (`any_room == false`), `queue_pass` must exit via the
+    /// `O(P)` fast path in `< 0.5 ms` (release) without scanning `Q` or cloning
+    /// candidates.
+    #[test]
+    fn queue_pass_8k_no_room_under_half_ms() {
+        let (cf, _kv, _pool, urls) = stress_24_rank_setup(250);
+        // Saturate all 24 ranks above the 250 ms quota and give fresh views.
+        let mut busy = Vec::with_capacity(urls.len());
+        for (i, url) in urls.iter().enumerate() {
+            let rid = format!("busy-{i}");
+            let mut r = cf
+                .book
+                .reserve_cost(
+                    40_000,
+                    Some(rid.clone()),
+                    vec![cand(url, 0)],
+                    cf.cfg.cost_params,
+                )
+                .unwrap()
+                .1;
+            r.mark_dispatched().unwrap();
+            view(&cf, url, 1, &[(&rid, 40_000)]);
+            busy.push(r);
+        }
+        // Seed 8,000 realistic held entries (24 candidates each).
+        let mut rxs = Vec::with_capacity(8_000);
+        for i in 0..8_000u64 {
+            let tokens = 12_000 + (i % 64) * 800;
+            let hit_rank = (i as usize) % urls.len();
+            let hit_tokens = ((i % 5) * 2_000).min(tokens / 2);
+            let cands: Vec<Candidate> = urls
+                .iter()
+                .enumerate()
+                .map(|(r, u)| cand(u, if r == hit_rank { hit_tokens } else { 0 }))
+                .collect();
+            rxs.push(cf.queue_push_for_test(format!("q-{i}"), tokens, cands));
+        }
+        assert_eq!(cf.queue_len(), 8_000);
+
+        // Warm up 2 passes (first pass populates `pool_urls` and advances watermark).
+        let warm = cf.queue_pass(1, 1);
+        assert_eq!((warm.released, warm.held), (0, 8_000));
+        let warm2 = cf.queue_pass(1, 2);
+        assert_eq!((warm2.released, warm2.held), (0, 8_000));
+
+        // Measure 20 consecutive no-room passes.
+        let mut samples_us = Vec::with_capacity(20);
+        for pass in 3..23u64 {
+            let t0 = Instant::now();
+            let out = cf.queue_pass(1, pass);
+            let us = t0.elapsed().as_micros();
+            assert_eq!((out.released, out.held), (0, 8_000));
+            samples_us.push(us);
+        }
+        samples_us.sort_unstable();
+        let median_us = samples_us[samples_us.len() / 2];
+        let max_us = *samples_us.last().unwrap();
+        eprintln!(
+            "[STRESS-1] Q=8000 P=24 no-room queue_pass: median={median_us} us, max={max_us} us"
+        );
+        let limit_us = if cfg!(debug_assertions) { 5_000 } else { 500 };
+        assert!(
+            median_us < limit_us,
+            "no-room queue_pass at Q=8000 P=24 exceeded {limit_us} us: median={median_us} us, max={max_us} us"
+        );
+        drop((rxs, busy));
+    }
+
+    /// Bug #4 Stress Test 2: Burst batch release across all `P = 24` newly
+    /// freed ranks from `Q = 8,000` held entries in ONE single `queue_pass`
+    /// call must complete in `< 5 ms` (release) with `walk_mismatch == 0`.
+    #[test]
+    fn queue_pass_8k_batch_release_24_ranks_under_5ms() {
+        let (cf, _kv, _pool, urls) = stress_24_rank_setup(180);
+        // Saturate all 24 ranks initially (~420 ms > 180 ms quota).
+        let mut busy = Vec::with_capacity(urls.len());
+        for (i, url) in urls.iter().enumerate() {
+            let rid = format!("busy-{i}");
+            let mut r = cf
+                .book
+                .reserve_cost(
+                    50_000,
+                    Some(rid.clone()),
+                    vec![cand(url, 0)],
+                    cf.cfg.cost_params,
+                )
+                .unwrap()
+                .1;
+            r.mark_dispatched().unwrap();
+            view(&cf, url, 1, &[(&rid, 50_000)]);
+            busy.push(r);
+        }
+        // Seed 8,000 held entries whose shortest predicted prefill is ~201 ms
+        // (> 180 ms quota), so freeing all 24 ranks triggers an exact 24-rank
+        // batch release (`released == 24`, 1 per rank) in ONE pass.
+        let mut rxs = Vec::with_capacity(8_000);
+        for i in 0..8_000u64 {
+            let tokens = 26_000 + (i % 64) * 800;
+            let hit_rank = (i as usize) % urls.len();
+            let hit_tokens = if i % 4 == 0 { 2_000 } else { 0 };
+            let cands: Vec<Candidate> = urls
+                .iter()
+                .enumerate()
+                .map(|(r, u)| cand(u, if r == hit_rank { hit_tokens } else { 0 }))
+                .collect();
+            rxs.push(cf.queue_push_for_test(format!("b-{i}"), tokens, cands));
+        }
+        // Populate `pool_urls` before timing the burst pass.
+        assert_eq!(cf.queue_pass(1, 1).released, 0);
+
+        // Free all 24 ranks simultaneously.
+        for mut r in busy {
+            r.finish("done").unwrap();
+        }
+        for url in &urls {
+            view(&cf, url, 2, &[]);
+        }
+
+        let t0 = Instant::now();
+        let out = cf.queue_pass(2, 2);
+        let elapsed = t0.elapsed();
+        let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
+        let counters = cf.queue_counters();
+        eprintln!(
+            "[STRESS-2] Q=8000 P=24 24-rank batch release: released={}, held={}, elapsed={elapsed_ms:.3} ms, walk_mismatch={}",
+            out.released, out.held, counters["walk_mismatch"]
+        );
+        assert!(
+            out.released >= 24,
+            "expected >= 24 releases across 24 idle ranks in one pass, got {}",
+            out.released
+        );
+        assert_eq!(counters["walk_mismatch"], json!(0), "{counters}");
+        let limit_ms = if cfg!(debug_assertions) { 50.0 } else { 5.0 };
+        assert!(
+            elapsed_ms < limit_ms,
+            "24-rank batch release from Q=8000 took {elapsed_ms:.3} ms (limit {limit_ms} ms)"
+        );
+        // Verify all 24 distinct ranks received work in that single batch.
+        let mut distinct_workers = std::collections::HashSet::new();
+        for mut rx in rxs {
+            if let Ok((selected, reservation, _)) = rx.try_recv() {
+                distinct_workers.insert(selected.worker_url);
+                drop(reservation);
+            }
+        }
+        assert_eq!(
+            distinct_workers.len(),
+            24,
+            "expected all 24 ranks to receive work in one batch pass"
+        );
+    }
+
+    /// Bug #4 Stress Test 3: 2,000 concurrent Tokio arrival tasks calling
+    /// `reserve_queue` against a saturated 24-rank pool (and then draining to
+    /// completion through the dedicated OS dispatcher thread) must NEVER stall
+    /// an independent Tokio timer task (`max timer jitter < 20 ms` in release).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tokio_runtime_unblocked_under_2000_concurrent_arrivals() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        let (cf, kv, pool, urls) = stress_24_rank_setup(900);
+        // Saturate all 24 ranks so all 2,000 arrivals queue up first.
+        let mut busy = Vec::with_capacity(urls.len());
+        for (i, url) in urls.iter().enumerate() {
+            let rid = format!("busy-{i}");
+            let mut r = cf
+                .book
+                .reserve_cost(
+                    120_000,
+                    Some(rid.clone()),
+                    vec![cand(url, 0)],
+                    cf.cfg.cost_params,
+                )
+                .unwrap()
+                .1;
+            r.mark_dispatched().unwrap();
+            view(&cf, url, 1, &[(&rid, 120_000)]);
+            busy.push(r);
+        }
+
+        // Start independent Tokio heartbeat measuring max timer jitter.
+        let stop = Arc::new(AtomicBool::new(false));
+        let max_jitter_us = Arc::new(AtomicU64::new(0));
+        let heartbeat = {
+            let stop = Arc::clone(&stop);
+            let max_jitter_us = Arc::clone(&max_jitter_us);
+            tokio::spawn(async move {
+                let period = Duration::from_millis(5);
+                while !stop.load(Ordering::Relaxed) {
+                    let t0 = Instant::now();
+                    tokio::time::sleep(period).await;
+                    let jitter_us = t0.elapsed().saturating_sub(period).as_micros() as u64;
+                    max_jitter_us.fetch_max(jitter_us, Ordering::Relaxed);
+                }
+            })
+        };
+
+        // Launch 2,000 concurrent HTTP arrival tasks on the Tokio runtime.
+        let ix = Arc::new(KvHintInjector::new(&kv));
+        let pool = Arc::new(pool);
+        let mut tasks = Vec::with_capacity(2_000);
+        for i in 0..2_000u64 {
+            let cf = Arc::clone(&cf);
+            let ix = Arc::clone(&ix);
+            let pool = Arc::clone(&pool);
+            tasks.push(tokio::spawn(async move {
+                let rid = format!("conc-{i}");
+                let tokens = 4_000 + (i % 32) * 1_000;
+                let (selected, mut reservation, _, queued) = cf
+                    .reserve_queue(&ix, &place(&rid, None), tokens, None, 1.0, &pool, &[])
+                    .await
+                    .unwrap();
+                assert!(queued);
+                reservation.mark_dispatched().unwrap();
+                reservation.finish("done").unwrap();
+                selected.worker_url
+            }));
+            // Yield every 100 spawns so the heartbeat task gets fair scheduling
+            // during spawn fan-out.
+            if i % 100 == 99 {
+                tokio::task::yield_now().await;
+            }
+        }
+
+        // Wait until all 2,000 arrivals are queued behind the 24 full ranks.
+        let wait_deadline = Instant::now() + Duration::from_secs(10);
+        while cf.queue_len() < 2_000 && Instant::now() < wait_deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(cf.queue_len(), 2_000, "all 2,000 arrivals should be queued");
+
+        // Trigger 20 poll wakeups while saturated (simulating live 100ms polls).
+        for _ in 0..20 {
+            cf.queue_wake_poll();
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+
+        // Release all 24 busy ranks -> dedicated OS dispatcher drains all 2,000!
+        for mut r in busy {
+            r.finish("done").unwrap();
+        }
+        for url in &urls {
+            view(&cf, url, 2, &[]);
+        }
+        cf.queue_wake_poll();
+
+        for task in tasks {
+            tokio::time::timeout(Duration::from_secs(15), task)
+                .await
+                .expect("concurrent arrival drained cleanly")
+                .unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        heartbeat.await.unwrap();
+
+        let max_jitter_ms = max_jitter_us.load(Ordering::Relaxed) as f64 / 1000.0;
+        let counters = cf.queue_counters();
+        eprintln!(
+            "[STRESS-3] 2000 concurrent Tokio arrivals + full drain: max_timer_jitter={max_jitter_ms:.3} ms, walk_mismatch={}",
+            counters["walk_mismatch"]
+        );
+        assert_eq!(cf.queue_len(), 0);
+        assert_eq!(counters["walk_mismatch"], json!(0), "{counters}");
+        let limit_ms = if cfg!(debug_assertions) { 100.0 } else { 20.0 };
+        assert!(
+            max_jitter_ms < limit_ms,
+            "Tokio runtime timer jitter {max_jitter_ms:.3} ms exceeded {limit_ms} ms under 2,000 concurrent arrivals"
+        );
+    }
+
+    /// Verifies queued per-request footprint stays minimal: `Held` struct and
+    /// `reserve_queue` async future state machine both remain compact (< 2 KiB),
+    /// ensuring thousands of queued requests at `c = 7040` never retain parsed
+    /// JSON trees or prompt token vectors across `.await`.
+    #[test]
+    fn queued_request_future_and_held_footprint_stays_tiny() {
+        let held_bytes = CostFunction::held_struct_bytes();
+        let (cf, kv, pool, _) = stress_24_rank_setup(900);
+        let ix = KvHintInjector::new(&kv);
+        let input = place("mem-check", None);
+        let fut = cf.reserve_queue(&ix, &input, 200_000, None, 1.0, &pool, &[]);
+        let fut_bytes = size_of_val(&fut);
+        drop(fut);
+        eprintln!(
+            "[MEM-CHECK] Held={held_bytes} B, reserve_queue future={fut_bytes} B"
+        );
+        assert!(
+            held_bytes <= 512,
+            "Held struct grew too large: {held_bytes} bytes"
+        );
+        assert!(
+            fut_bytes <= 2048,
+            "reserve_queue future grew too large: {fut_bytes} bytes"
+        );
     }
 }

@@ -264,10 +264,21 @@ async def init_multi_tokenizer() -> ServerArgs:
         "API key is not supported in multi-tokenizer mode"
     )
 
-    # Create a new ipc name for the current process
-    port_args.tokenizer_ipc_name = (
-        f"ipc://{tempfile.NamedTemporaryFile(delete=False).name}"
-    )
+    # Create a new ipc name for the current process. A remote frontend's worker
+    # (entrypoints/remote_frontend.py) takes a TCP socket on its own host
+    # instead, on the port its bind takes (TokenizerManager.init_ipc_channels):
+    # node 0's detokenizers push its outputs there.
+    remote_ip = envs.SGLANG_REMOTE_FRONTEND_IP.get()
+    if remote_ip:
+        from decoupled_engine.srt.entrypoints.remote_frontend import (
+            worker_output_endpoint,
+        )
+
+        port_args.tokenizer_ipc_name = worker_output_endpoint(remote_ip)
+    else:
+        port_args.tokenizer_ipc_name = (
+            f"ipc://{tempfile.NamedTemporaryFile(delete=False).name}"
+        )
     logger.info(
         f"Start multi-tokenizer worker process {os.getpid()}, "
         f"ipc_name={port_args.tokenizer_ipc_name}"
@@ -276,6 +287,11 @@ async def init_multi_tokenizer() -> ServerArgs:
     # Launch multi-tokenizer manager process
     tokenizer_worker_class = get_tokenizer_worker_class(server_args)
     tokenizer_manager = tokenizer_worker_class(server_args, port_args)
+    if remote_ip:
+        logger.info(
+            f"Remote tokenizer worker {os.getpid()} takes its outputs on "
+            f"{port_args.tokenizer_ipc_name}"
+        )
     template_manager = TemplateManager()
     template_manager.initialize_templates(
         tokenizer_manager=tokenizer_manager,
@@ -490,7 +506,14 @@ class ORJSONRoute(APIRoute):
         original_handler = super().get_route_handler()
 
         async def custom_handler(request: Request):
-            return await original_handler(ORJSONRequest(request.scope, request.receive))
+            orjson_request = ORJSONRequest(request.scope, request.receive)
+            try:
+                return await original_handler(orjson_request)
+            finally:
+                # The endpoint's arguments are built. A streamed response keeps the
+                # request until its last chunk, and with it this parse: for a token
+                # prompt, a Python list of every prompt id.
+                orjson_request.__dict__.pop("_json", None)
 
         return custom_handler
 
@@ -2859,6 +2882,77 @@ def _run_granian_server(
         server.serve()
 
 
+def run_http_workers() -> None:
+    """Serve the app from --tokenizer-worker-num HTTP processes, each its own tokenizer worker
+    (multi-tokenizer mode), until the server stops. Node 0's server runs it, and so does a remote
+    frontend (entrypoints/remote_frontend.py), so both start their workers with the same options."""
+    # Child processes re-import the app, so no stop hook here.
+    from uvicorn.config import LOGGING_CONFIG
+
+    LOGGING_CONFIG["loggers"]["decoupled_engine.srt.entrypoints.http_server"] = {
+        "handlers": ["default"],
+        "level": "INFO",
+        "propagate": False,
+    }
+
+    if get_serving().enable_ssl_refresh:
+        logger.warning(
+            "--enable-ssl-refresh is not supported with multiple "
+            "tokenizer workers (--tokenizer-worker-num > 1). "
+            "SSL refresh will be disabled."
+        )
+
+    if get_serving().enable_http2:
+        logger.info(
+            f"Starting embedded Granian HTTP/2 server on "
+            f"{get_serving().host}:{get_serving().port}"
+        )
+        _run_granian_server(
+            host=get_serving().host,
+            port=get_serving().port,
+            log_level=get_observability().log_level_http
+            or get_observability().log_level,
+            http2_max_concurrent_streams=(
+                get_serving().http2_max_concurrent_streams
+            ),
+            http2_initial_connection_window_size=(
+                get_serving().http2_initial_connection_window_size
+            ),
+            tokenizer_worker_num=get_serving().tokenizer_worker_num,
+            ssl_certfile=get_serving().ssl_certfile,
+            ssl_keyfile=get_serving().ssl_keyfile,
+            ssl_ca_certs=get_serving().ssl_ca_certs,
+            ssl_keyfile_password=get_serving().ssl_keyfile_password,
+        )
+    else:
+        app_path = envs.SGLANG_HTTP_SERVER_APP_PATH.get()
+        uvicorn_options = {
+            "host": get_serving().host,
+            "port": get_serving().port,
+            "root_path": get_serving().fastapi_root_path,
+            "log_level": get_observability().log_level_http
+            or get_observability().log_level,
+            "timeout_keep_alive": envs.SGLANG_TIMEOUT_KEEP_ALIVE.get(),
+            "timeout_worker_healthcheck": envs.SGLANG_UVICORN_WORKER_HEALTHCHECK_TIMEOUT.get(),
+            "loop": "uvloop",
+            "workers": get_serving().tokenizer_worker_num,
+            "ssl_keyfile": get_serving().ssl_keyfile,
+            "ssl_certfile": get_serving().ssl_certfile,
+            "ssl_ca_certs": get_serving().ssl_ca_certs,
+            "ssl_keyfile_password": get_serving().ssl_keyfile_password,
+        }
+        if get_serving().enable_http_worker_reuseport:
+            config = uvicorn.Config(app_path, **uvicorn_options)
+            supervisor = _ReusePortMultiprocess(config)
+            logger.info(
+                f"Uvicorn running on {config.host}:{config.port} "
+                f"with {config.workers} SO_REUSEPORT workers"
+            )
+            supervisor.run()
+        else:
+            uvicorn.run(app_path, **uvicorn_options)
+
+
 def _setup_and_run_http_server(
     server_args: ServerArgs,
     tokenizer_manager,
@@ -3030,72 +3124,7 @@ def _setup_and_run_http_server(
                 )
                 server.run()
         else:
-            # Multiple tokenizer and http processes.
-            # Child processes re-import the app, so no stop hook here.
-            from uvicorn.config import LOGGING_CONFIG
-
-            LOGGING_CONFIG["loggers"]["decoupled_engine.srt.entrypoints.http_server"] = {
-                "handlers": ["default"],
-                "level": "INFO",
-                "propagate": False,
-            }
-
-            if get_serving().enable_ssl_refresh:
-                logger.warning(
-                    "--enable-ssl-refresh is not supported with multiple "
-                    "tokenizer workers (--tokenizer-worker-num > 1). "
-                    "SSL refresh will be disabled."
-                )
-
-            if get_serving().enable_http2:
-                logger.info(
-                    f"Starting embedded Granian HTTP/2 server on "
-                    f"{get_serving().host}:{get_serving().port}"
-                )
-                _run_granian_server(
-                    host=get_serving().host,
-                    port=get_serving().port,
-                    log_level=get_observability().log_level_http
-                    or get_observability().log_level,
-                    http2_max_concurrent_streams=(
-                        get_serving().http2_max_concurrent_streams
-                    ),
-                    http2_initial_connection_window_size=(
-                        get_serving().http2_initial_connection_window_size
-                    ),
-                    tokenizer_worker_num=get_serving().tokenizer_worker_num,
-                    ssl_certfile=get_serving().ssl_certfile,
-                    ssl_keyfile=get_serving().ssl_keyfile,
-                    ssl_ca_certs=get_serving().ssl_ca_certs,
-                    ssl_keyfile_password=get_serving().ssl_keyfile_password,
-                )
-            else:
-                app_path = envs.SGLANG_HTTP_SERVER_APP_PATH.get()
-                uvicorn_options = {
-                    "host": get_serving().host,
-                    "port": get_serving().port,
-                    "root_path": get_serving().fastapi_root_path,
-                    "log_level": get_observability().log_level_http
-                    or get_observability().log_level,
-                    "timeout_keep_alive": envs.SGLANG_TIMEOUT_KEEP_ALIVE.get(),
-                    "timeout_worker_healthcheck": envs.SGLANG_UVICORN_WORKER_HEALTHCHECK_TIMEOUT.get(),
-                    "loop": "uvloop",
-                    "workers": get_serving().tokenizer_worker_num,
-                    "ssl_keyfile": get_serving().ssl_keyfile,
-                    "ssl_certfile": get_serving().ssl_certfile,
-                    "ssl_ca_certs": get_serving().ssl_ca_certs,
-                    "ssl_keyfile_password": get_serving().ssl_keyfile_password,
-                }
-                if get_serving().enable_http_worker_reuseport:
-                    config = uvicorn.Config(app_path, **uvicorn_options)
-                    supervisor = _ReusePortMultiprocess(config)
-                    logger.info(
-                        f"Uvicorn running on {config.host}:{config.port} "
-                        f"with {config.workers} SO_REUSEPORT workers"
-                    )
-                    supervisor.run()
-                else:
-                    uvicorn.run(app_path, **uvicorn_options)
+            run_http_workers()
     finally:
         if get_serving().tokenizer_worker_num > 1:
             if multi_tokenizer_args_shm is not None:

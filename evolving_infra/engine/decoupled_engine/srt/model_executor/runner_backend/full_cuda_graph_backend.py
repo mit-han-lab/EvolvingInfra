@@ -11,17 +11,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
+# Adapted from SGLang python/sglang/srt/model_executor/runner_backend/full_cuda_graph_backend.py (commit 297e54fd10), modified for evolving-infra.
 """FullCudaGraphBackend — captures the entire model forward as one
 torch.cuda.CUDAGraph per shape.
 """
 
 from __future__ import annotations
 
+import logging
+from collections import defaultdict
 from contextlib import AbstractContextManager, contextmanager
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
 import torch
+
+try:
+    from cuda.bindings import driver as cuda_drv
+except ImportError:
+    cuda_drv = None
 
 from decoupled_engine.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
 from decoupled_engine.srt.distributed.device_communicators.pynccl_allocator import (
@@ -36,6 +44,7 @@ from decoupled_engine.srt.model_executor.runner_utils.pool import (
     graph_pool_capture_scope,
     graph_pool_replay_scope,
 )
+from decoupled_engine.srt.environ import envs
 from decoupled_engine.srt.runtime_context import get_parallel
 from decoupled_engine.srt.utils import get_bool_env_var
 from decoupled_engine.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
@@ -46,6 +55,110 @@ if TYPE_CHECKING:
         BaseCudaGraphRunner,
     )
     from decoupled_engine.srt.model_executor.runner.shape_key import ShapeKey
+
+logger = logging.getLogger(__name__)
+
+# DeepGEMM mega mHC's split barriers: kNumSplitBarriers (2) rows of kNumMaxMBlocks (16,384)
+# lines of kSplitBarrierLineBytes (128) (deep_gemm/include/deep_gemm/layout/mega_mhc.cuh).
+_MEGA_MHC_BARRIER_ROWS = 2
+_MEGA_MHC_BARRIER_PITCH = 16384 * 128
+_MEGA_MHC_KERNEL = "sm100_mega_mhc_impl"
+
+
+def _driver_result(result):
+    if int(result[0]) != 0:
+        raise RuntimeError(f"CUDA driver error {int(result[0])}")
+    return result[1] if len(result) == 2 else result[1:]
+
+
+def _kernel_name(drv, node) -> str:
+    params = _driver_result(drv.cuGraphKernelNodeGetParams(node))
+    for getter, handle in (
+        ("cuFuncGetName", getattr(params, "func", None)),
+        ("cuKernelGetName", getattr(params, "kern", None)),
+    ):
+        if handle is None or not int(handle) or not hasattr(drv, getter):
+            continue
+        result = getattr(drv, getter)(handle)
+        if int(result[0]) == 0:
+            name = result[1]
+            return name.decode() if isinstance(name, bytes) else str(name)
+    return ""
+
+
+def _add_dependency(drv, graph, src, dst) -> None:
+    try:
+        _driver_result(drv.cuGraphAddDependencies(graph, [src], [dst], None, 1))
+    except TypeError:  # bindings without edge data
+        _driver_result(drv.cuGraphAddDependencies(graph, [src], [dst], 1))
+
+
+def drop_mega_mhc_barrier_memsets(graph, drv=None) -> int:
+    """Remove from a captured graph (before instantiation) the memset nodes that
+    zero DeepGEMM mega mHC's split barriers, and return how many.
+
+    The image's DeepGEMM launcher (sgl-deep-gemm 0.2.3.post2) zeroes the used lines
+    of its cached per-stream barriers with ``cudaMemset2DAsync`` (2 rows, 2 MiB
+    pitch) before every ``mega_mhc``, so a graph replays one memset node in front of
+    every mHC kernel. The kernel does not need it: each launch stores its own
+    per-grid epoch into its barrier lines before any CTA waits on them
+    (``sched::mega_mhc::SplitBarrier``). DeepGEMM 1fc9c66, as DeepInfer vendors it,
+    zeroes them once per stream and never again (``csrc/apis/mega_mhc.hpp``, MIT).
+
+    Only a memset of that shape whose dependents are all mega mHC kernels is
+    removed; its dependencies become those kernels' dependencies, so the graph keeps
+    its order."""
+    drv = drv or cuda_drv
+    count = _driver_result(drv.cuGraphGetNodes(graph, 0))[-1]
+    nodes = _driver_result(drv.cuGraphGetNodes(graph, count))[0]
+    num_edges = _driver_result(drv.cuGraphGetEdges(graph, 0))[-1]
+    edges = _driver_result(drv.cuGraphGetEdges(graph, num_edges))
+    parents, children = defaultdict(list), defaultdict(list)
+    for src, dst in zip(edges[0], edges[1]):
+        parents[int(dst)].append(src)
+        children[int(src)].append(dst)
+    node_type = drv.CUgraphNodeType
+
+    def is_mega_mhc(node) -> bool:
+        return _driver_result(
+            drv.cuGraphNodeGetType(node)
+        ) == node_type.CU_GRAPH_NODE_TYPE_KERNEL and _MEGA_MHC_KERNEL in _kernel_name(
+            drv, node
+        )
+
+    dropped = 0
+    for node in nodes:
+        if (
+            _driver_result(drv.cuGraphNodeGetType(node))
+            != node_type.CU_GRAPH_NODE_TYPE_MEMSET
+        ):
+            continue
+        params = _driver_result(drv.cuGraphMemsetNodeGetParams(node))
+        if (int(params.height), int(params.pitch), int(params.value)) != (
+            _MEGA_MHC_BARRIER_ROWS,
+            _MEGA_MHC_BARRIER_PITCH,
+            0,
+        ):
+            continue
+        key = int(node)
+        kids = children[key]
+        if not kids or not all(is_mega_mhc(kid) for kid in kids):
+            continue
+        ups = parents.pop(key, [])
+        del children[key]
+        _driver_result(drv.cuGraphDestroyNode(node))
+        for up in ups:
+            children[int(up)] = [c for c in children[int(up)] if int(c) != key]
+        for kid in kids:
+            kid_parents = [p for p in parents[int(kid)] if int(p) != key]
+            for up in ups:
+                if all(int(p) != int(up) for p in kid_parents):
+                    _add_dependency(drv, graph, up, kid)
+                    kid_parents.append(up)
+                    children[int(up)].append(kid)
+            parents[int(kid)] = kid_parents
+        dropped += 1
+    return dropped
 
 
 def _allocate_output_buffer(output: Any) -> Optional[Any]:
@@ -122,6 +235,16 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
             enable=enable_memory_saver
             and get_bool_env_var("SGLANG_MEMORY_SAVER_CUDA_GRAPH")
         )
+        # Plain graphs only: the memory saver's capture instantiates on its own.
+        self._drop_mhc_memsets = (
+            envs.SGLANG_OPT_DROP_MEGA_MHC_BARRIER_MEMSETS.get()
+            and cuda_drv is not None
+            and not (
+                self._memory_saver_adapter is not None
+                and self._memory_saver_adapter.enabled
+            )
+        )
+        self._mhc_memsets_dropped = 0
 
     @contextmanager
     def capture_session(self, stream: torch.cuda.Stream):
@@ -179,7 +302,12 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
             self._reuse_output_buffer = self._output_buffer is not None
         del warmup_output
 
-        graph = torch.cuda.CUDAGraph()
+        # keep_graph: the captured graph is edited before it is instantiated.
+        graph = (
+            torch.cuda.CUDAGraph(keep_graph=True)
+            if self._drop_mhc_memsets
+            else torch.cuda.CUDAGraph()
+        )
 
         graph_ctx: Callable[..., AbstractContextManager]
         if (
@@ -208,6 +336,17 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
                 self._reuse_output_buffer = shared_output is not None
                 if shared_output is not None:
                     out = shared_output
+
+        if self._drop_mhc_memsets:
+            dropped = drop_mega_mhc_barrier_memsets(graph.raw_cuda_graph())
+            graph.instantiate()
+            if dropped and not self._mhc_memsets_dropped:
+                logger.info(
+                    "Dropped %d DeepGEMM mega mHC split-barrier memsets from the %s graph",
+                    dropped,
+                    shape_key,
+                )
+            self._mhc_memsets_dropped += dropped
 
         if profiler is not None:
             profiler.step()

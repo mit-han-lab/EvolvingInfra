@@ -48,14 +48,7 @@ from decoupled_engine.srt.layers.quantization.fp8_utils import (
     flashinfer_per_tensor_fp8_supported,
 )
 from decoupled_engine.srt.layers.quantization.kv_cache import BaseKVCacheMethod
-from decoupled_engine.srt.layers.quantization.marlin_utils_fp4 import (
-    apply_fp4_marlin_linear,
-    prepare_moe_nvfp4_layer_for_marlin,
-    prepare_nvfp4_layer_for_marlin,
-)
-from decoupled_engine.srt.layers.quantization.marlin_utils_fp8 import (
-    prepare_fp8_layer_for_marlin,
-)
+apply_fp4_marlin_linear = prepare_moe_nvfp4_layer_for_marlin = prepare_nvfp4_layer_for_marlin = prepare_fp8_layer_for_marlin = None
 from decoupled_engine.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from decoupled_engine.srt.layers.quantization.utils import (
     convert_to_channelwise,

@@ -147,6 +147,9 @@ class TargetHiddenKvInjector:
         state_slot: Optional[torch.Tensor] = None,
         final_pos: Optional[torch.Tensor] = None,
         target_hidden_is_projected: bool = False,
+        compact_row_to_req: Optional[torch.Tensor] = None,
+        compact_row_within: Optional[torch.Tensor] = None,
+        compact_req_pool_indices: Optional[torch.Tensor] = None,
     ) -> None:
         self._inject(
             target_hidden=target_hidden,
@@ -157,6 +160,9 @@ class TargetHiddenKvInjector:
             state_slot=state_slot,
             final_pos=final_pos,
             target_hidden_is_projected=target_hidden_is_projected,
+            compact_row_to_req=compact_row_to_req,
+            compact_row_within=compact_row_within,
+            compact_req_pool_indices=compact_req_pool_indices,
         )
 
     def _inject(
@@ -171,6 +177,9 @@ class TargetHiddenKvInjector:
         final_pos: Optional[torch.Tensor] = None,
         target_hidden_is_projected: bool = False,
         swa_loc: Optional[torch.Tensor] = None,
+        compact_row_to_req: Optional[torch.Tensor] = None,
+        compact_row_within: Optional[torch.Tensor] = None,
+        compact_req_pool_indices: Optional[torch.Tensor] = None,
     ) -> None:
         if target_hidden is None or target_hidden.numel() == 0:
             return
@@ -216,6 +225,9 @@ class TargetHiddenKvInjector:
                 state_slot=state_slot,
                 final_pos=final_pos,
                 swa_loc=swa_loc,
+                compact_row_to_req=compact_row_to_req,
+                compact_row_within=compact_row_within,
+                compact_req_pool_indices=compact_req_pool_indices,
             )
             return
 
@@ -230,6 +242,63 @@ class TargetHiddenKvInjector:
                 target_hidden_is_projected=target_hidden_is_projected,
             )
 
+    def store_preprojected_target_hidden(
+        self,
+        *,
+        kvs: list[torch.Tensor],
+        cache_loc: torch.Tensor,
+        positions: torch.Tensor,
+        cache_loc_2d: Optional[torch.Tensor] = None,
+        commit_lens: Optional[torch.Tensor] = None,
+        state_slot: Optional[torch.Tensor] = None,
+        final_pos: Optional[torch.Tensor] = None,
+        compact_row_to_req: Optional[torch.Tensor] = None,
+        compact_row_within: Optional[torch.Tensor] = None,
+        compact_req_pool_indices: Optional[torch.Tensor] = None,
+    ) -> None:
+        """Store pre-projected per-stage commit KVs (skipping ``project_commit_kv``)."""
+        if not kvs or positions.numel() == 0:
+            return
+        device = self.model_runner.device
+        cache_loc = cache_loc.to(device=device, dtype=torch.int64, non_blocking=True)
+        positions = positions.to(device=device, dtype=torch.int64, non_blocking=True)
+        if cache_loc_2d is not None:
+            cache_loc_2d = cache_loc_2d.to(
+                device=device, dtype=torch.int64, non_blocking=True
+            )
+        if commit_lens is not None:
+            commit_lens = commit_lens.to(
+                device=device, dtype=torch.int32, non_blocking=True
+            )
+        if state_slot is not None:
+            state_slot = state_slot.to(
+                device=device, dtype=torch.int64, non_blocking=True
+            )
+        if final_pos is not None:
+            final_pos = final_pos.to(
+                device=device, dtype=torch.int64, non_blocking=True
+            )
+        pool = self.draft_model_runner.token_to_kv_pool
+        swa_loc = self.committed_swa_loc(
+            pool=pool,
+            cache_loc=cache_loc,
+            positions=positions,
+            cache_loc_2d=cache_loc_2d,
+            commit_lens=commit_lens,
+            state_slot=state_slot,
+            final_pos=final_pos,
+            compact_row_to_req=compact_row_to_req,
+            compact_row_within=compact_row_within,
+            compact_req_pool_indices=compact_req_pool_indices,
+        )
+        with torch.inference_mode():
+            self.draft_model.store_commit_kv(
+                kvs=kvs,
+                swa_loc=swa_loc,
+                positions=positions,
+                pool=pool,
+            )
+
     def _inject_mla(
         self,
         *,
@@ -242,6 +311,9 @@ class TargetHiddenKvInjector:
         state_slot: Optional[torch.Tensor] = None,
         final_pos: Optional[torch.Tensor] = None,
         swa_loc: Optional[torch.Tensor] = None,
+        compact_row_to_req: Optional[torch.Tensor] = None,
+        compact_row_within: Optional[torch.Tensor] = None,
+        compact_req_pool_indices: Optional[torch.Tensor] = None,
     ) -> None:
         if swa_loc is None:
             swa_loc = self.committed_swa_loc(
@@ -252,6 +324,9 @@ class TargetHiddenKvInjector:
                 commit_lens=commit_lens,
                 state_slot=state_slot,
                 final_pos=final_pos,
+                compact_row_to_req=compact_row_to_req,
+                compact_row_within=compact_row_within,
+                compact_req_pool_indices=compact_req_pool_indices,
             )
         with torch.inference_mode():
             self.draft_model.write_target_hidden_kv(
@@ -271,8 +346,41 @@ class TargetHiddenKvInjector:
         commit_lens: Optional[torch.Tensor],
         state_slot: Optional[torch.Tensor] = None,
         final_pos: Optional[torch.Tensor] = None,
+        compact_row_to_req: Optional[torch.Tensor] = None,
+        compact_row_within: Optional[torch.Tensor] = None,
+        compact_req_pool_indices: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """The draft SWA rows the committed context tokens store into, -1 elsewhere."""
+        if (
+            compact_row_to_req is not None
+            and compact_row_within is not None
+            and commit_lens is not None
+        ):
+            if pool.swa_req_ring_size is not None:
+                from decoupled_engine.kernels.ops.speculative.dspark.commit_swa import (
+                    committed_ring_swa_locations_compact,
+                )
+
+                assert compact_req_pool_indices is not None
+                return committed_ring_swa_locations_compact(
+                    compact_req_pool_indices,
+                    positions,
+                    commit_lens,
+                    compact_row_to_req,
+                    compact_row_within,
+                    pool.swa_req_ring_size,
+                )
+            from decoupled_engine.kernels.ops.speculative.dspark.commit_swa import (
+                committed_swa_locations_compact,
+            )
+
+            return committed_swa_locations_compact(
+                cache_loc,
+                pool.full_to_swa_index_mapping,
+                commit_lens,
+                compact_row_to_req,
+                compact_row_within,
+            )
         if pool.swa_req_ring_size is not None:
             swa_loc = self._ring_inject_loc(
                 pool=pool,

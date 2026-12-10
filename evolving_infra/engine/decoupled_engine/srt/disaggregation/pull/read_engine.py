@@ -100,6 +100,28 @@ class MooncakeReadEngine:
         remote_ptrs: Sequence[int],
         lengths: Sequence[int],
     ) -> int:
+        from decoupled_engine.srt.environ import envs
+
+        if envs.SGLANG_OPT_FAST_PULL_READ_PLAN.get():
+            if not lengths:
+                return 0
+            if 0 in lengths:
+                keep = [i for i, n in enumerate(lengths) if n != 0]
+                local_ptrs = [local_ptrs[i] for i in keep]
+                remote_ptrs = [remote_ptrs[i] for i in keep]
+                lengths = [lengths[i] for i in keep]
+                if not lengths:
+                    return 0
+            lp = local_ptrs if type(local_ptrs) is list else list(local_ptrs)
+            rp = remote_ptrs if type(remote_ptrs) is list else list(remote_ptrs)
+            ln = lengths if type(lengths) is list else list(lengths)
+            try:
+                rc = int(self._te.batch_transfer_sync_read(session, lp, rp, ln))
+            except Exception as exc:
+                raise ReadNotQuiescentError(f"Mooncake READ raised: {exc}") from exc
+            if rc != 0:
+                raise ReadNotQuiescentError(f"Mooncake READ failed: rc={rc}")
+            return rc
         if any(int(n) == 0 for n in lengths):
             # Elided (0-row) layers have nothing to read; Mooncake rejects zero-length descriptors.
             keep = [i for i, n in enumerate(lengths) if int(n) != 0]

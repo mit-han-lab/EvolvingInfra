@@ -73,15 +73,10 @@ def _validate_flashinfer_kda_prefill(
 
 def flashinfer_kda_prefill_default(model_runner: ModelRunner) -> Optional[str]:
     """Default safe-gate KDA prefill to FlashInfer on SM100/SM103."""
-    from decoupled_engine.srt.configs.bailing_hybrid import BailingHybridConfig
     from decoupled_engine.srt.configs.hybrid_arch import hybrid_kda_config
 
     config = hybrid_kda_config(model_runner.model_config)
-    lower_bound = (
-        config.kda_lower_bound
-        if isinstance(config, BailingHybridConfig)
-        else config.linear_attn_config.get("gate_lower_bound")
-    )
+    lower_bound = config.linear_attn_config.get("gate_lower_bound")
     execution = get_exec()
     if (
         lower_bound is not None

@@ -1,0 +1,19 @@
+# DeepSeek-V4.1-Flash on 12 GB300 nodes in a decode-heavy 5P:7D split: 5 prefill workers of
+# one node each (EP4) and one decode worker over the other 7 nodes (EP28, 28 DP-attention ranks).
+# Uses the same node-scoped symmetric expert placement (--ep-placement-scope=node) as
+# v41-flash-6p1d-ep24.yaml (zero cross-node weight moves), trading one prefill node for a seventh
+# decode node to cut decode TPOT by ~12-15% (p50) / ~30% (p99) at low/mid concurrency (c=3k-4k).
+# Run without --planner:
+#   evolving-infra serve --config examples/gb300/v41-flash-5p1d-ep28.yaml --hosts <12 nodes>
+base: v41-flash-6p1d-ep24.yaml
+prefill_workers: 5
+roles:
+  decode:
+    hosts_per_worker: 7
+    engine_args:
+      - --ep-size=28
+      - --max-running-requests=3584        # 128 sequences per DP rank across 28 ranks
+      - --cuda-graph-max-bs-decode=128
+      - --chunked-prefill-size=86016       # 3,072 tokens per DP rank: the decode MegaMoE cap
+      - --detokenizer-worker-num=28
+    remote_frontends: {hosts: [1, 2, 3, 4], workers: 12, port: 30500}

@@ -24,6 +24,7 @@ Contract:
 
 from __future__ import annotations
 
+import bisect
 import logging
 from typing import List, Optional
 
@@ -275,6 +276,90 @@ class DeferredContextCommit:
 
 def _capturing() -> bool:
     return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+
+
+class OverlappedCommitKvProj:
+    """Same-step overlap of draft ``project_commit_kv`` with post-verify
+    ``accept_and_finalize`` (``SGLANG_OPT_DSV41_OVERLAP_COMMIT_KV_PROJ``).
+
+    ``project_commit_kv`` (``main_proj + main_norm + CommitKvProj``) depends only
+    on target aux hidden states, which are ready as soon as target verify returns.
+    Forking it onto a side stream right before ``accept_and_finalize`` hides its
+    GEMMs behind the memory-bound ``top_k_thresholds`` + ``BlockwiseRejection``
+    kernels without competing with compute-bound target ``lm_head`` for SMs.
+    ``consume()`` joins the side stream inside ``commit_hidden`` during the same
+    step, leaving zero cross-step state (safe under ``attn_dp``, HiCache, and P/D).
+    """
+
+    def __init__(
+        self,
+        *,
+        device,
+        kv_injector,
+    ) -> None:
+        self._device = device
+        self._kv_injector = kv_injector
+        self._proj_stream: Optional[torch.cuda.Stream] = None
+        self._proj_done: Optional[torch.cuda.Event] = None
+        self._pending_kvs: Optional[List[torch.Tensor]] = None
+        self._logged_first = False
+
+    def _pool(self):
+        return self._kv_injector.draft_model_runner.token_to_kv_pool
+
+    def start(self, main_hidden: torch.Tensor) -> bool:
+        """Fork ``project_commit_kv`` onto a side stream while accept runs."""
+        if self._pending_kvs is not None:
+            self.discard()
+        if main_hidden is None or main_hidden.numel() == 0:
+            return False
+        pool = self._pool()
+        if pool is None or not hasattr(pool, "set_swa_key_buffer_radix_fused_norm_rope"):
+            return False
+        if not main_hidden.is_cuda:
+            return False
+        if self._proj_stream is None:
+            self._proj_stream = torch.cuda.Stream(device=self._device)
+            self._proj_done = torch.cuda.Event()
+        cur_stream = torch.cuda.current_stream()
+        self._proj_stream.wait_stream(cur_stream)
+        main_hidden.record_stream(self._proj_stream)
+        with torch.cuda.stream(self._proj_stream), torch.inference_mode():
+            kvs = self._kv_injector.draft_model.project_commit_kv(
+                main_hidden=main_hidden, pool=pool
+            )
+            self._proj_done.record(self._proj_stream)
+        self._pending_kvs = kvs
+        if not self._logged_first:
+            self._logged_first = True
+            logger.info(
+                "DSpark verify: overlapping project_commit_kv with accept_and_finalize "
+                "(same-step side stream, rows=%d).",
+                int(main_hidden.shape[0]),
+            )
+        return True
+
+    def consume(self) -> Optional[List[torch.Tensor]]:
+        """Join the side stream and return pre-projected KVs, or None if not started."""
+        kvs = self._pending_kvs
+        if kvs is None:
+            return None
+        self._pending_kvs = None
+        if self._proj_done is not None:
+            cur_stream = torch.cuda.current_stream()
+            cur_stream.wait_event(self._proj_done)
+            for kv in kvs:
+                if kv.is_cuda:
+                    kv.record_stream(cur_stream)
+        return kvs
+
+    def discard(self) -> None:
+        """Join and drop any unconsumed projection (e.g. on an exceptional exit)."""
+        if self._pending_kvs is None:
+            return
+        self._pending_kvs = None
+        if self._proj_done is not None and torch.cuda.is_available():
+            torch.cuda.current_stream().wait_event(self._proj_done)
 
 
 def defer_context_kv_refusal(

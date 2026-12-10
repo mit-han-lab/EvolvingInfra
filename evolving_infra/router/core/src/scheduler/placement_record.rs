@@ -58,7 +58,8 @@ struct Pages {
 }
 
 /// See the module docs. `instances`: the instance ids of `--kv-worker-map`,
-/// whose positions are the mask bits, with their worker URLs.
+/// whose positions are the mask bits, with their slot keys
+/// ([`crate::kv_hint::slot_key`]: the worker URL, or `<url>#dp<rank>`).
 #[derive(Debug)]
 pub struct PlacementRecord {
     instances: Vec<(u64, String)>,
@@ -83,13 +84,28 @@ impl PlacementRecord {
         }
     }
 
-    /// The mask bit of the first instance of worker `url` (a trailing `/` is
-    /// ignored), None when the map names none or it is past [`MAX_INSTANCES`].
-    pub fn worker_instance(&self, url: &str) -> Option<usize> {
-        let url = url.trim_end_matches('/');
+    /// The mask bit of the instance of slot `slot` ([`crate::kv_hint::slot_key`];
+    /// a trailing `/` of its URL is ignored): its own instance, else, for a
+    /// plain worker URL, the worker's first instance. None when the map names
+    /// none or it is past [`MAX_INSTANCES`].
+    pub fn worker_instance(&self, slot: &str) -> Option<usize> {
+        let norm = |key: &str| {
+            let (url, rank) = crate::kv_hint::split_slot(key);
+            (url.trim_end_matches('/').to_string(), rank)
+        };
+        let (url, rank) = norm(slot);
         self.instances
             .iter()
-            .position(|(_, u)| u.trim_end_matches('/') == url)
+            .position(|(_, key)| norm(key) == (url.clone(), rank))
+            .or_else(|| {
+                rank.is_none()
+                    .then(|| {
+                        self.instances
+                            .iter()
+                            .position(|(_, key)| norm(key).0 == url)
+                    })
+                    .flatten()
+            })
             .filter(|&i| i < MAX_INSTANCES)
     }
 
@@ -189,6 +205,29 @@ mod tests {
         assert!(rec
             .reply(&page_hashes(&(5_000_000..5_001_000).collect::<Vec<u32>>()))
             .is_none());
+    }
+
+    /// A prompt placed on one DP rank is recorded on that rank's instance; a
+    /// plain worker URL names the worker's first instance.
+    #[test]
+    fn the_record_names_the_routed_rank_s_instance() {
+        let rec = PlacementRecord::with_capacity(
+            vec![
+                (20001, "http://a:30000#dp0".into()),
+                (20002, "http://b:30000".into()),
+                (21001, "http://a:30000#dp1".into()),
+            ],
+            MAX_PAGES,
+        );
+        assert_eq!(rec.worker_instance("http://a:30000/#dp1"), Some(2));
+        assert_eq!(rec.worker_instance("http://a:30000"), Some(0));
+        assert_eq!(rec.worker_instance("http://a:30000#dp2"), None);
+        assert_eq!(rec.worker_instance("http://b:30000"), Some(1));
+        let prompt: Vec<u32> = (0..3 * PAGE_TOKENS as u32).collect();
+        rec.record(&page_hashes(&prompt), 2);
+        let reply = rec.reply(&page_hashes(&prompt)).unwrap();
+        assert_eq!(reply["instances"]["21001"]["gpu"], 3 * PAGE_TOKENS);
+        assert!(reply["instances"].get("20001").is_none());
     }
 
     /// The record keeps at most its page limit; the least recently placed

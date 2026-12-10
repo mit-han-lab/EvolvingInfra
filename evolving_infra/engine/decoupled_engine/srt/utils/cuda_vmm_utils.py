@@ -307,6 +307,27 @@ def make_device_allocation_prop(
     return prop
 
 
+def make_host_numa_allocation_prop(device_id: int):
+    """A pinned host allocation on the NUMA node closest to ``device_id`` (the
+    driver picks its page size), exportable as a POSIX fd to the processes of
+    this host; map it with the device's access to read it from the GPU."""
+    drv = _get_cuda_driver()
+    numa = check_drv(
+        drv.cuDeviceGetAttribute(
+            drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, int(device_id)
+        ),
+        "cuDeviceGetAttribute(HOST_NUMA_ID)",
+    )
+    prop = drv.CUmemAllocationProp()
+    prop.type = drv.CUmemAllocationType.CU_MEM_ALLOCATION_TYPE_PINNED
+    prop.location.type = drv.CUmemLocationType.CU_MEM_LOCATION_TYPE_HOST_NUMA
+    prop.location.id = max(0, int(numa))
+    prop.requestedHandleTypes = (
+        drv.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+    )
+    return prop
+
+
 def get_allocation_granularity(prop, flag=_RECOMMENDED_GRANULARITY) -> int:
     """Return allocation granularity for a CUDA policy flag."""
     drv = _get_cuda_driver()

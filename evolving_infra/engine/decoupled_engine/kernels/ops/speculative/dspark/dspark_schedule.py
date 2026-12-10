@@ -258,3 +258,144 @@ def schedule_verify_lens_topk_triton(
         BLOCK=BLOCK,
     )
     return verify_lens
+
+
+# 2-slot persistent scratch ring per CUDA device for fused schedule+qo_indptr.
+_SCHEDULE_QO_SCRATCH: dict[object, list[object]] = {}
+
+
+@triton.jit
+def _schedule_topk_and_qo_fused_kernel(
+    confidence_ptr,
+    verify_lens_out_ptr,
+    qo_indptr_out_ptr,
+    budget,
+    bs,
+    gamma,
+    cols,
+    min_verify_len,
+    lower_bound,
+    max_len,
+    survival_eps,
+    BLOCK_R: tl.constexpr,
+    G_P2: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Single-CTA fused cumprod + exact value-independent top-k selection +
+    clamp + qo_indptr prefix sum (0 atomics, 0 intermediate buffers).
+
+    Encodes each valid candidate (r, p) into a strictly unique positive int64
+    sort key: descending float32 survival prob (canonicalized -0.0 -> +0.0),
+    ascending position p, ascending request r. After tl.sort, the budget-th
+    smallest key is an exact threshold with zero tie ambiguity.
+    """
+    r = tl.arange(0, BLOCK_R)
+    g = tl.arange(0, G_P2)
+    rmask = r < bs
+    gmask = g < gamma
+    conf = tl.load(
+        confidence_ptr + r[:, None].to(tl.int64) * gamma + g[None, :],
+        mask=rmask[:, None] & gmask[None, :],
+        other=1.0,
+    ).to(tl.float32)
+    surv = tl.cumprod(conf, axis=1)
+    cmask = rmask[:, None] & (g[None, :] < cols)
+    valid = cmask & (surv >= survival_eps)
+
+    if budget <= 0 or bs * cols == 0:
+        extra = tl.zeros([BLOCK_R], dtype=tl.int32)
+    elif budget >= bs * cols:
+        extra = tl.sum(valid.to(tl.int32), axis=1)
+    else:
+        mp = tl.where(valid, tl.where(surv == 0.0, 0.0, surv), 0.0)
+        f_u32 = tl.cast(mp, tl.uint32, bitcast=True)
+        ord_u32 = tl.where(
+            (f_u32 & 0x80000000) != 0,
+            f_u32 ^ 0xFFFFFFFF,
+            f_u32 ^ 0x80000000,
+        )
+        inv_i64 = (ord_u32 ^ 0xFFFFFFFF).to(tl.int64) & 0xFFFFFFFF
+        valid_key = (
+            (inv_i64 << 16)
+            | (g[None, :].to(tl.int64) << 8)
+            | r[:, None].to(tl.int64)
+        )
+        keys_2d = tl.where(valid, valid_key, 0x7FFFFFFFFFFFFFFF)
+        flat_keys = tl.reshape(keys_2d, [BLOCK_N])
+        sorted_keys = tl.sort(flat_keys)
+        idx = tl.arange(0, BLOCK_N)
+        zero_n = tl.zeros([BLOCK_N], dtype=tl.int64)
+        thresh = tl.sum(tl.where(idx == budget - 1, sorted_keys, zero_n))
+        selected = valid & (keys_2d <= thresh)
+        extra = tl.sum(selected.to(tl.int32), axis=1)
+
+    lens = tl.minimum(tl.maximum(min_verify_len + extra, lower_bound), max_len)
+    lens_masked = tl.where(rmask, lens, 0)
+    tl.store(verify_lens_out_ptr + r, lens, mask=rmask)
+    qo_next = tl.cumsum(lens_masked, axis=0)
+    tl.store(qo_indptr_out_ptr, 0)
+    tl.store(qo_indptr_out_ptr + 1 + r, qo_next, mask=rmask)
+
+
+def schedule_verify_lens_and_qo_triton(
+    *,
+    confidence: torch.Tensor,
+    budget: int,
+    cfg: DSparkScheduleConfig,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Single-launch fused verify-len scheduler + qo_indptr for bs <= 256, gamma <= 8.
+
+    Returns ``(verify_lens, qo_indptr)`` (int32 CUDA views into a 2-slot
+    persistent scratch ring) or ``None`` if dimensions exceed single-CTA bounds.
+    """
+    num_requests, gamma = confidence.shape
+    max_len = cfg.resolved_max_verify_len()
+    cols = min(max_len, gamma)
+    if (
+        not confidence.is_cuda
+        or num_requests <= 0
+        or num_requests > 256
+        or gamma <= 0
+        or gamma > 8
+    ):
+        return None
+
+    block_r = max(16, triton.next_power_of_2(num_requests))
+    g_p2 = max(1, triton.next_power_of_2(gamma))
+    block_n = block_r * g_p2
+    device = confidence.device
+    entry = _SCHEDULE_QO_SCRATCH.get(device)
+    if entry is None:
+        slots = [
+            (
+                torch.empty(256, dtype=torch.int32, device=device),
+                torch.empty(257, dtype=torch.int32, device=device),
+            )
+            for _ in range(2)
+        ]
+        entry = [0, slots]
+        _SCHEDULE_QO_SCRATCH[device] = entry
+    ring_idx = entry[0]
+    entry[0] = (ring_idx + 1) & 1
+    vl_buf, qo_buf = entry[1][ring_idx]
+    verify_lens = vl_buf[:num_requests]
+    qo_indptr = qo_buf[: num_requests + 1]
+    conf_c = confidence if confidence.is_contiguous() else confidence.contiguous()
+
+    _schedule_topk_and_qo_fused_kernel[(1,)](
+        conf_c,
+        verify_lens,
+        qo_indptr,
+        int(budget),
+        num_requests,
+        gamma,
+        cols,
+        int(cfg.min_verify_len),
+        max(cfg.min_verify_len, 1),
+        int(max_len),
+        float(cfg.survival_eps),
+        BLOCK_R=block_r,
+        G_P2=g_p2,
+        BLOCK_N=block_n,
+    )
+    return verify_lens, qo_indptr

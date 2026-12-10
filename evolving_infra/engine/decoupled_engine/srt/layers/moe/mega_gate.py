@@ -1,3 +1,17 @@
+# Copyright 2023-2024 SGLang Team
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+# Adapted from SGLang python/sglang/srt/layers/moe/mega_gate.py (commit 297e54fd10), modified for evolving-infra.
 from __future__ import annotations
 
 import functools
@@ -8,7 +22,10 @@ import torch
 
 from decoupled_engine.kernels.ops.moe.mega_gate import bf16_mega_gate
 from decoupled_engine.srt.environ import envs
-from decoupled_engine.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from decoupled_engine.srt.eplb.expert_distribution import (
+    get_draft_expert_distribution_recorder,
+    get_global_expert_distribution_recorder,
+)
 from decoupled_engine.srt.layers.moe.topk import (
     TopKConfig,
     _post_process_topk_ids,
@@ -111,8 +128,11 @@ def _ones(num_experts: int, device: torch.device) -> torch.Tensor:
 
 def _physical_dispatch_maps(info) -> tuple[torch.Tensor, torch.Tensor]:
     if info.ep_dispatch_algorithm == "static":
-        rank_map = info.partial_logical_to_rank_dispatch_physical_map
-        return rank_map.to(torch.int32)[:, None], _ones(len(rank_map), rank_map.device)
+        # The metadata's int32 copy: no cast kernel in front of every gate.
+        rank_map = info.partial_logical_to_rank_dispatch_physical_map_int32
+        if rank_map is None:
+            rank_map = info.partial_logical_to_rank_dispatch_physical_map.to(torch.int32)
+        return rank_map[:, None], _ones(len(rank_map), rank_map.device)
     return (
         info.partial_logical_to_all_physical_map.to(torch.int32),
         info.partial_logical_to_all_physical_map_num_valid.to(torch.int32),
@@ -168,8 +188,11 @@ def _gate_row_masks(moe, num_tokens, bound, image_input_ids, device, forward_bat
 
 
 def run_mega_gate(
-    moe, hidden_states, input_ids, buf=None, forward_batch=None
+    moe, hidden_states, input_ids, buf=None, forward_batch=None, dispatch_map=None
 ) -> Optional[MegaGateRouting]:
+    """``dispatch_map``: replaces the dispatch info's map of logical ids to
+    replicas (``[logical, X]`` int32, the same replicas in another id space, such
+    as a Mega MoE active-slot store's) for routing written into ``buf``."""
     bound, dispatch_info = moe.topk.routing_inputs()
     if dispatch_info is not None and dispatch_info.ep_dispatch_algorithm in (
         "lp",
@@ -212,6 +235,8 @@ def run_mega_gate(
         # NOTE(kpham-sgl): MegaMoE reads physical expert slots from this buffer, so
         # under EPLB the gate must map logical ids in-kernel to stay on this path.
         to_physical_map, logical_count = _physical_dispatch_maps(dispatch_info)
+        if dispatch_map is not None:
+            to_physical_map = dispatch_map
     weights, ids = bf16_mega_gate(
         hidden_states,
         moe.gate.weight,
@@ -248,9 +273,7 @@ def run_mega_gate(
             ),
         )
     if in_buffer:
-        get_global_expert_distribution_recorder().on_select_experts(
-            topk_ids=buf.topk_idx[:num_tokens]
-        )
+        # The caller records the routing: the Mega MoE kernel counts it.
         return MegaGateRouting(None, None, 1.0, True)
 
     if moe.is_hash:
@@ -273,9 +296,12 @@ def run_mega_gate(
         padded_rows_masked=True,
     )
     if recorder_ids is not None:
-        get_global_expert_distribution_recorder().on_select_experts(
-            topk_ids=recorder_ids
+        recorder = (
+            get_draft_expert_distribution_recorder()
+            if moe.topk.is_draft
+            else get_global_expert_distribution_recorder()
         )
+        recorder.on_select_experts(topk_ids=recorder_ids)
     return MegaGateRouting(
         weights, ids, 1.0 if fused_in_topk else routed_scaling_factor, False
     )

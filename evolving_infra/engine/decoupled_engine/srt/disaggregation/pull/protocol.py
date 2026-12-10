@@ -18,6 +18,25 @@ Message flow per TP rank (rank i <-> rank i, homogeneous TP):
     reader <--- FINAL        {aux_index, state_indices, gens} ---- owner
     reader ---- DONE | ABORT {reason} ---------------------------> owner
 
+Under DP attention (attention TP 1) each DP rank holds whole requests, so an
+owner rank pairs with any reader rank of the same layout: CHUNK_READY, FINAL
+and ABORT carry the owner's channel (``owner_addr``), and the reader sends its
+later messages there (pull/importer.py). Registrations then match on the
+attention-TP rank (check_compatible). The owner sends a transfer's publications
+to one rank on the reader worker's first host (symmetric/planes.py
+import_dp_rank). The import itself sits on the rank the reader worker's DP
+controller chose by load, which may be another rank, on another host. When that
+rank begins the import it sends CLAIM {reader_addr} to the ranks of its worker's
+first host:
+
+    holder ---- CLAIM {reader_addr} ----> first-host reader ranks (same worker)
+
+A rank passes a claimed transfer's publications on to the holder, with any that
+arrived before the claim. So the owner's worker may have fewer DP ranks than the
+reader's, and the reader's ranks may run on several hosts. A registration names
+its worker's DP size (``dp_size``): a reader's notice before the first
+publication goes to that many owner ranks.
+
 With SGLANG_SYMMETRIC_PD_EXPORT_AWAIT_READER the reader also sends BEGIN {} when the
 scheduler admits the import (pages allocated); the owner queues the P-leg for
 prefill only after it (reader-first exports). BEGIN may overtake the owner's
@@ -62,12 +81,16 @@ MSG_BEGIN = "BEGIN"  # reader -> owner: import admitted (reader-first exports)
 MSG_ADMIT = "ADMIT"  # owner rank 0 -> reader rank 0: late D, allocate now
 # owner rank 0 -> reader rank 0: late D stage 2, another candidate won (409)
 MSG_RELEASE = "RELEASE"
+# reader rank -> the first-host reader ranks of its worker (DP attention): this
+# rank holds the transfer's import
+MSG_CLAIM = "CLAIM"
 
 OWNER_TO_READER = frozenset(
     {MSG_REGISTER, MSG_CHUNK_READY, MSG_FINAL, MSG_ABORT, MSG_ADMIT, MSG_RELEASE}
 )
 READER_TO_OWNER = frozenset({MSG_REGISTER_REQ, MSG_DONE, MSG_ABORT, MSG_BEGIN})
-ALL_TYPES = OWNER_TO_READER | READER_TO_OWNER
+READER_TO_READER = frozenset({MSG_CLAIM})
+ALL_TYPES = OWNER_TO_READER | READER_TO_OWNER | READER_TO_READER
 
 # REGISTER_REQ / REGISTER belong to an (owner, reader, rank) pair, not a transfer.
 REGISTRATION_TRANSFER_ID = 0
@@ -78,6 +101,17 @@ _decoder = msgspec.msgpack.Decoder()
 
 class ProtocolError(ValueError):
     """Malformed or unexpected wire message."""
+
+
+def _validated_prompt_tail_hash(value: Any) -> Optional[str]:
+    """Validate an optional 64-char hex SHA256 page hash on FINAL."""
+    if not isinstance(value, str) or len(value) != 64:
+        return None
+    try:
+        int(value, 16)
+    except ValueError:
+        return None
+    return value
 
 
 def _validated_owner_cache_epoch(value: Optional[str]) -> Optional[str]:
@@ -172,9 +206,17 @@ class Registration(msgspec.Struct):
     # decodes as "off". A mismatch never makes the pair incompatible
     # (check_compatible); the reader logs it (late_d_mismatch).
     late_d: str = "off"
+    # Which part of a request's KV this rank holds inside its DP replica
+    # ((attn_cp_rank * attn_tp_size) + attn_tp_rank; 0 for every rank under DP
+    # attention with attention TP 1). Additive like late_d: None from a peer
+    # that does not send it, and check_compatible then compares tp_rank.
+    kv_shard: Optional[int] = None
+    # The attention-DP size of this rank's worker under DP pairing; None
+    # otherwise and from a peer that does not send it (additive like kv_shard).
+    dp_size: Optional[int] = None
 
     def to_wire(self) -> Dict[str, Any]:
-        return {
+        out = {
             "v": self.version,
             "session_id": self.session_id,
             "tp_rank": self.tp_rank,
@@ -186,6 +228,11 @@ class Registration(msgspec.Struct):
             "worker": self.worker,
             "late_d": self.late_d,
         }
+        if self.kv_shard is not None:
+            out["kv_shard"] = int(self.kv_shard)
+        if self.dp_size is not None:
+            out["dp_size"] = int(self.dp_size)
+        return out
 
     @classmethod
     def from_wire(cls, d: Mapping[str, Any]) -> Registration:
@@ -202,6 +249,8 @@ class Registration(msgspec.Struct):
             },
             worker=str(d.get("worker", "")),
             late_d=str(d.get("late_d", "off")),
+            kv_shard=int(d["kv_shard"]) if d.get("kv_shard") is not None else None,
+            dp_size=int(d["dp_size"]) if d.get("dp_size") is not None else None,
         )
 
     @classmethod
@@ -215,6 +264,8 @@ class Registration(msgspec.Struct):
         worker: str = "",
         default_pool: str = "full",
         late_d: str = "off",
+        kv_shard: Optional[int] = None,
+        dp_size: Optional[int] = None,
     ) -> Registration:
         """Build from a disaggregation ``KVArgs`` (base/conn.py). Without
         ``pool_layouts`` every kv_data_ptrs entry belongs to one pool named
@@ -259,6 +310,8 @@ class Registration(msgspec.Struct):
             states=states,
             worker=worker,
             late_d=late_d,
+            kv_shard=kv_shard,
+            dp_size=dp_size,
         )
 
 
@@ -285,13 +338,28 @@ def _pool_region_from_layout(
     )
 
 
+def rank_channel(base_addr: str, rank: int) -> str:
+    """The channel of ``rank`` from a worker's rank-0 channel: rank i listens on
+    port + 2*i (owner = bootstrap_port, reader = bootstrap_port + 1)."""
+    if rank == 0 or not base_addr.startswith("tcp://"):
+        return base_addr
+    host, _, port = base_addr[len("tcp://") :].rpartition(":")
+    if not port.isdigit():
+        return base_addr
+    return f"tcp://{host}:{int(port) + 2 * rank}"
+
+
 def check_compatible(*, local: Registration, remote: Registration) -> Optional[str]:
-    """Homogeneous-TP / identical-layout precondition.
-    Returns a failure reason or None."""
+    """Identical-layout precondition: the same KV shard (``kv_shard``; the
+    tp_rank when a peer does not send it) and the same pool layouts. Returns a
+    failure reason or None."""
     if local.version != remote.version:
         return f"protocol_version {local.version}!={remote.version}"
-    if local.tp_rank != remote.tp_rank:
-        return f"tp_rank {local.tp_rank}!={remote.tp_rank} (homogeneous TP only)"
+    if local.kv_shard is None or remote.kv_shard is None:
+        if local.tp_rank != remote.tp_rank:
+            return f"tp_rank {local.tp_rank}!={remote.tp_rank} (homogeneous TP only)"
+    elif local.kv_shard != remote.kv_shard:
+        return f"kv_shard {local.kv_shard}!={remote.kv_shard}"
     if local.attn_tp_size != remote.attn_tp_size:
         return f"attn_tp_size {local.attn_tp_size}!={remote.attn_tp_size}"
     if local.page_size != remote.page_size:
@@ -362,6 +430,21 @@ def build_page_read_plan(
         raise ProtocolError(
             f"entry count mismatch: local {len(local.ptrs)} vs remote {len(remote.ptrs)}"
         )
+    from decoupled_engine.srt.environ import envs
+
+    if envs.SGLANG_OPT_FAST_PULL_READ_PLAN.get():
+        if len(local_pages) != len(remote_pages):
+            raise ProtocolError(
+                f"page count mismatch: src {len(remote_pages)} vs dst {len(local_pages)}"
+            )
+        if not local_pages or not local.ptrs:
+            return [], [], []
+        return _build_page_read_plan_numpy(
+            local=local,
+            remote=remote,
+            local_pages=local_pages,
+            remote_pages=remote_pages,
+        )
     runs = _contiguous_runs(remote_pages, local_pages)
     local_ptrs: List[int] = []
     remote_ptrs: List[int] = []
@@ -378,6 +461,58 @@ def build_page_read_plan(
             remote_ptrs.append(rbase + r0 * stride)
             lengths.append(n * stride)
     return local_ptrs, remote_ptrs, lengths
+
+
+def _build_page_read_plan_numpy(
+    *,
+    local: PoolRegion,
+    remote: PoolRegion,
+    local_pages: Sequence[int],
+    remote_pages: Sequence[int],
+) -> Tuple[List[int], List[int], List[int]]:
+    """NumPy C-vectorized build_page_read_plan (releases Python GIL during array math
+    and filters zero-stride entries up front so batch_read skips O(N) zero scans)."""
+    import numpy as np
+
+    n_entries = len(local.ptrs)
+    l_strides = np.asarray(local.page_nbytes, dtype=np.int64)
+    r_strides = np.asarray(remote.page_nbytes, dtype=np.int64)
+    if l_strides.shape != r_strides.shape or not np.array_equal(l_strides, r_strides):
+        for e in range(n_entries):
+            stride = int(local.page_nbytes[e])
+            if stride != int(remote.page_nbytes[e]):
+                raise ProtocolError(
+                    f"entry {e}: page stride {stride}!={remote.page_nbytes[e]}"
+                )
+        raise ProtocolError("entry stride shape mismatch")
+
+    src = np.asarray(remote_pages, dtype=np.int64)
+    dst = np.asarray(local_pages, dtype=np.int64)
+    if src.size == 0:
+        return [], [], []
+    if src.size == 1:
+        r0 = src.astype(np.uint64)
+        l0 = dst.astype(np.uint64)
+        cnt = np.ones((1,), dtype=np.uint64)
+    else:
+        breaks = np.empty(src.size, dtype=np.bool_)
+        breaks[0] = True
+        breaks[1:] = (np.diff(src) != 1) | (np.diff(dst) != 1)
+        idx = np.flatnonzero(breaks)
+        r0 = src[idx].astype(np.uint64)
+        l0 = dst[idx].astype(np.uint64)
+        cnt = np.diff(np.append(idx, src.size)).astype(np.uint64)
+
+    nz = l_strides > 0
+    if not np.any(nz):
+        return [], [], []
+    st = l_strides[nz].astype(np.uint64)[:, None]
+    lb = np.asarray(local.ptrs, dtype=np.uint64)[nz][:, None]
+    rb = np.asarray(remote.ptrs, dtype=np.uint64)[nz][:, None]
+    lp = (lb + l0[None, :] * st).ravel().tolist()
+    rp = (rb + r0[None, :] * st).ravel().tolist()
+    ln = (cnt[None, :] * st).ravel().tolist()
+    return lp, rp, ln
 
 
 def build_item_read_plan(
@@ -449,6 +584,7 @@ class Message(msgspec.Struct):
             # Optional: owners that predate it (or run no servicer) omit it.
             owner_peer_kv_addr=str(addr) if addr else None,
             owner_cache_epoch=_validated_owner_cache_epoch(p.get("owner_cache_epoch")),
+            prompt_tail_hash=_validated_prompt_tail_hash(p.get("prompt_tail_hash")),
         )
 
     def final_generations(self) -> Dict[str, Dict[int, int]]:
@@ -542,9 +678,9 @@ def _validate(msg: Message) -> None:
     elif msg.type == MSG_REGISTER:
         if "reg" not in p or "owner_addr" not in p:
             raise ProtocolError("REGISTER missing reg/owner_addr")
-    elif msg.type == MSG_REGISTER_REQ:
+    elif msg.type in (MSG_REGISTER_REQ, MSG_CLAIM):
         if "reader_addr" not in p:
-            raise ProtocolError("REGISTER_REQ missing reader_addr")
+            raise ProtocolError(f"{msg.type} missing reader_addr")
     elif msg.type in (MSG_ADMIT, MSG_RELEASE):
         seq = p.get("seq")
         if isinstance(seq, bool) or not isinstance(seq, int) or seq < 0:
@@ -568,6 +704,16 @@ def make_register_req(
     )
 
 
+def make_claim(*, transfer_id: int, reader_addr: str) -> Message:
+    """The rank whose channel is ``reader_addr`` holds ``transfer_id``'s import."""
+    return Message(
+        type=MSG_CLAIM,
+        transfer_id=int(transfer_id),
+        attempt_id=0,
+        payload={"reader_addr": str(reader_addr)},
+    )
+
+
 def make_register(*, reg: Registration, owner_addr: str) -> Message:
     """``owner_addr`` is the owner's advertised channel (ImportMark.owner_addr),
     the key under which the reader caches this registration."""
@@ -579,26 +725,38 @@ def make_register(*, reg: Registration, owner_addr: str) -> Message:
     )
 
 
-def make_chunk_ready(*, chunk: ChunkReady, attempt_id: int) -> Message:
+def _with_owner(payload: Dict[str, Any], owner_addr: str) -> Dict[str, Any]:
+    """Name the sending owner's channel on a publication (DP attention: the
+    reader learns its owner rank from it). Additive: readers that predate it
+    ignore the key."""
+    if owner_addr:
+        payload["owner_addr"] = str(owner_addr)
+    return payload
+
+
+def make_chunk_ready(*, chunk: ChunkReady, attempt_id: int, owner_addr: str = "") -> Message:
     return Message(
         type=MSG_CHUNK_READY,
         transfer_id=chunk.transfer_id,
         attempt_id=attempt_id,
-        payload={
-            "chunk_seq": int(chunk.chunk_seq),
-            "token_start": int(chunk.token_start),
-            "token_end": int(chunk.token_end),
-            "is_last": bool(chunk.is_last),
-            "tier": chunk.tier,
-            "pools": [
-                {
-                    "pool": pp.pool,
-                    "pages": [int(x) for x in pp.page_indices],
-                    "gens": [int(x) for x in pp.generations],
-                }
-                for pp in chunk.pools
-            ],
-        },
+        payload=_with_owner(
+            {
+                "chunk_seq": int(chunk.chunk_seq),
+                "token_start": int(chunk.token_start),
+                "token_end": int(chunk.token_end),
+                "is_last": bool(chunk.is_last),
+                "tier": chunk.tier,
+                "pools": [
+                    {
+                        "pool": pp.pool,
+                        "pages": [int(x) for x in pp.page_indices],
+                        "gens": [int(x) for x in pp.generations],
+                    }
+                    for pp in chunk.pools
+                ],
+            },
+            owner_addr,
+        ),
     )
 
 
@@ -607,6 +765,7 @@ def make_final(
     final: FinalMeta,
     attempt_id: int,
     generations: Optional[Mapping[str, Mapping[int, int]]] = None,
+    owner_addr: str = "",
 ) -> Message:
     """``generations`` is the owner's current {pool: {page: gen}} for every page it
     published; the reader verifies it against CHUNK_READY."""
@@ -629,11 +788,14 @@ def make_final(
     epoch = _validated_owner_cache_epoch(final.owner_cache_epoch)
     if epoch is not None:
         payload["owner_cache_epoch"] = epoch
+    tail_hash = _validated_prompt_tail_hash(final.prompt_tail_hash)
+    if tail_hash is not None:
+        payload["prompt_tail_hash"] = tail_hash
     return Message(
         type=MSG_FINAL,
         transfer_id=final.transfer_id,
         attempt_id=attempt_id,
-        payload=payload,
+        payload=_with_owner(payload, owner_addr),
     )
 
 
@@ -716,12 +878,13 @@ def make_release(*, transfer_id: int, attempt_id: int, seq: int) -> Message:
     )
 
 
-def make_abort(*, transfer_id: int, attempt_id: int, reason: str) -> Message:
+def make_abort(*, transfer_id: int, attempt_id: int, reason: str, owner_addr: str = "") -> Message:
+    """Either direction; an owner names its channel (``owner_addr``)."""
     return Message(
         type=MSG_ABORT,
         transfer_id=transfer_id,
         attempt_id=attempt_id,
-        payload={"reason": str(reason)},
+        payload=_with_owner({"reason": str(reason)}, owner_addr),
     )
 
 

@@ -779,61 +779,6 @@ def get_kv_class(
             KVClassType.RECEIVER: MooncakeKVReceiver,
             KVClassType.BOOTSTRAP_SERVER: MooncakeKVBootstrapServer,
         }
-    elif transfer_backend == TransferBackend.MORI:
-        from decoupled_engine.srt.disaggregation.mori import (
-            MoriKVBootstrapServer,
-            MoriKVManager,
-            MoriKVReceiver,
-            MoriKVSender,
-        )
-
-        class_mapping = {
-            KVClassType.MANAGER: MoriKVManager,
-            KVClassType.SENDER: MoriKVSender,
-            KVClassType.RECEIVER: MoriKVReceiver,
-            KVClassType.BOOTSTRAP_SERVER: MoriKVBootstrapServer,
-        }
-    elif transfer_backend == TransferBackend.ASCEND:
-        from decoupled_engine.srt.disaggregation.ascend import (
-            AscendKVBootstrapServer,
-            AscendKVManager,
-            AscendKVReceiver,
-            AscendKVSender,
-        )
-
-        class_mapping = {
-            KVClassType.MANAGER: AscendKVManager,
-            KVClassType.SENDER: AscendKVSender,
-            KVClassType.RECEIVER: AscendKVReceiver,
-            KVClassType.BOOTSTRAP_SERVER: AscendKVBootstrapServer,
-        }
-    elif transfer_backend == TransferBackend.NIXL:
-        from decoupled_engine.srt.disaggregation.nixl import (
-            NixlKVBootstrapServer,
-            NixlKVManager,
-            NixlKVReceiver,
-            NixlKVSender,
-        )
-
-        class_mapping = {
-            KVClassType.MANAGER: NixlKVManager,
-            KVClassType.SENDER: NixlKVSender,
-            KVClassType.RECEIVER: NixlKVReceiver,
-            KVClassType.BOOTSTRAP_SERVER: NixlKVBootstrapServer,
-        }
-    elif transfer_backend == TransferBackend.FAKE:
-        from decoupled_engine.srt.disaggregation.fake import (
-            FakeKVManager,
-            FakeKVReceiver,
-            FakeKVSender,
-        )
-
-        # No bootstrap server: the fake backend never registers one.
-        class_mapping = {
-            KVClassType.MANAGER: FakeKVManager,
-            KVClassType.SENDER: FakeKVSender,
-            KVClassType.RECEIVER: FakeKVReceiver,
-        }
     else:
         raise ValueError(f"Unsupported transfer backend: {transfer_backend}")
 
@@ -1507,7 +1452,6 @@ def setup_state_kv_args(
     req_to_token_pool=None,
 ) -> None:
     from decoupled_engine.srt.disaggregation.base.conn import StateType
-    from decoupled_engine.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
     from decoupled_engine.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
     from decoupled_engine.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
     from decoupled_engine.srt.mem_cache.memory_pool import (
@@ -1739,12 +1683,10 @@ def setup_state_kv_args(
                     compressed_item_lens,
                     layer_ids=compressed_layer_ids,
                 )
-        elif isinstance(token_to_kv_pool, (DSATokenToKVPool, NPUMLATokenToKVPool)):
-            tail_ptrs, tail_lens, tail_item_lens = [], [], []
-            if isinstance(token_to_kv_pool, DSATokenToKVPool):
-                tail_ptrs, tail_lens, tail_item_lens = (
-                    token_to_kv_pool.get_compress_tail_buf_infos()
-                )
+        elif isinstance(token_to_kv_pool, DSATokenToKVPool):
+            tail_ptrs, tail_lens, tail_item_lens = (
+                token_to_kv_pool.get_compress_tail_buf_infos()
+            )
             if draft_token_to_kv_pool is not None and isinstance(
                 draft_token_to_kv_pool, DSATokenToKVPool
             ):
@@ -1762,26 +1704,17 @@ def setup_state_kv_args(
                 tail_ptrs = tail_ptrs + draft_tail_ptrs
                 tail_lens = tail_lens + draft_tail_lens
                 tail_item_lens = tail_item_lens + draft_tail_item_lens
-            if isinstance(token_to_kv_pool, NPUMLATokenToKVPool):
-                kv_args.kv_buf_groups = (
-                    3 if token_to_kv_pool.index_head_dim is not None else 2
-                )
-                kv_args.hidden_kv_layers = total_kv_layers
-                kv_args.draft_kv_layers = (
-                    draft_token_to_kv_pool.layer_num if draft_token_to_kv_pool else 0
-                )
-            else:
+            append_state_component(
+                kv_args, StateType.DSA, data_ptrs, data_lens, item_lens
+            )
+            if tail_ptrs:
                 append_state_component(
-                    kv_args, StateType.DSA, data_ptrs, data_lens, item_lens
+                    kv_args,
+                    StateType.DSA_TAIL,
+                    tail_ptrs,
+                    tail_lens,
+                    tail_item_lens,
                 )
-                if tail_ptrs:
-                    append_state_component(
-                        kv_args,
-                        StateType.DSA_TAIL,
-                        tail_ptrs,
-                        tail_lens,
-                        tail_item_lens,
-                    )
 
     if is_npu() and isinstance(token_to_kv_pool, DSV4NPUTokenToKVPool):
         from decoupled_engine.srt.disaggregation.ascend.conn import AscendStateType

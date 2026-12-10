@@ -54,16 +54,38 @@ def _jit_hicache_module(*, element_size: int, unroll: int, block_quota: int) -> 
     )
 
 
+DEFAULT_STAGED_MIN_BATCH_BYTES = 128 * 1024
+
+
+def _default_staged_min_batch_bytes() -> int:
+    if envs.SGLANG_OPT_HICACHE_STAGED_BATCH_ALL_SIZES.get():
+        return 0
+    return DEFAULT_STAGED_MIN_BATCH_BYTES
+
+
 @cache_once
 def _jit_hicache_staged_module(
-    *, element_size: int, unroll: int, block_quota: int
+    *,
+    element_size: int,
+    unroll: int,
+    block_quota: int,
+    min_batch_bytes: int = DEFAULT_STAGED_MIN_BATCH_BYTES,
 ) -> Module:
-    args = make_cpp_args(
-        element_size,
-        unroll,
-        block_quota,
-        1024,  # num_threads, kept for template compatibility
-    )
+    if min_batch_bytes == DEFAULT_STAGED_MIN_BATCH_BYTES:
+        args = make_cpp_args(
+            element_size,
+            unroll,
+            block_quota,
+            1024,  # num_threads, kept for template compatibility
+        )
+    else:
+        args = make_cpp_args(
+            element_size,
+            unroll,
+            block_quota,
+            1024,  # num_threads, kept for template compatibility
+            min_batch_bytes,
+        )
     return load_jit(
         "hicache_staged",
         *args,
@@ -180,6 +202,7 @@ def can_use_write_back_jit_kernel(
     element_size: int,
     unroll: int | None = None,  # can be tuned for performance
     block_quota: int | None = None,  # can be tuned for less interference
+    min_batch_bytes: int | None = None,
 ) -> bool:
     logger = logging.getLogger(__name__)
     if element_size % 16 != 0:
@@ -188,10 +211,13 @@ def can_use_write_back_jit_kernel(
     try:
         unroll = unroll or _default_unroll(element_size)
         block_quota = block_quota or DEFAULT_BLOCK_QUOTA
+        if min_batch_bytes is None:
+            min_batch_bytes = _default_staged_min_batch_bytes()
         _jit_hicache_staged_module(
             element_size=element_size,
             unroll=unroll,
             block_quota=block_quota,
+            min_batch_bytes=min_batch_bytes,
         )
         return True
     except Exception as e:
@@ -431,6 +457,7 @@ def transfer_hicache_all_layer_staged_lf_pf(
         element_size=element_size,
         unroll=unroll,
         block_quota=block_quota,
+        min_batch_bytes=_default_staged_min_batch_bytes(),
     )
     staging_page_capacity = staging_k.shape[0] // page_size
     staging_k = staging_k.view(staging_k.shape[0], staging_k.shape[1], -1)
@@ -477,6 +504,7 @@ def transfer_hicache_all_layer_mla_staged_lf_pf(
         element_size=element_size,
         unroll=unroll,
         block_quota=block_quota,
+        min_batch_bytes=_default_staged_min_batch_bytes(),
     )
     staging_page_capacity = staging.shape[0] // page_size
     staging = staging.view(staging.shape[0], staging.shape[1], -1)

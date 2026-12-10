@@ -1,0 +1,265 @@
+# DeepSeek-V4.1-Flash on GB300: one worker per 4-GPU node, each GPU a DP-attention rank, experts
+# over the node's 4 GPUs (EP4, DeepGEMM Mega MoE), DSpark speculative decoding with 5 drafts, and
+# DeepSeek's EPLB values per role. A config that starts from this one sets the split and the
+# workload; `examples/gb300/v41-flash-6p6d-ep4.yaml` is the 12-node static one.
+
+model: /models/DeepSeek-V4.1-Flash
+served_model_name: deepseek-v4.1-flash
+page_size: 256                 # the engine forces 256 for DeepSeek-V4
+context_length: 1048576
+gpus_per_worker: 4
+dp_attention: true             # every GPU of a worker is one DP-attention rank (--dp-size 4)
+retention: false               # KV session retention needs a FULL-only cache tree; V4.1's is FULL+SWA
+engine_args:
+  - --trust-remote-code
+  - --ep-size=4
+  - --moe-a2a-backend=megamoe
+  - --enable-dp-lm-head
+  - --speculative-algorithm=DSPARK
+  - --speculative-dspark-block-size=5
+  - --mem-fraction-static=0.85            # weights, MegaMoE buffers and KV; the derived default leaves no KV
+  - --chunked-prefill-size=131072         # 32,768 prefill tokens per DP rank and step
+  - --max-prefill-tokens=32768
+  - --enable-eplb
+  - --expert-balancedness-report-mode=server_log
+  - --enable-dp-attention-local-control-broadcast  # control messages to each DP rank, no per-pass broadcast
+  - --dist-timeout=3600
+  - --watchdog-timeout=3600
+engine_env:
+  SGLANG_DSV4_KV_LAYOUT: v41_new                         # FlashMLA's per-token interleaved V4.1 caches
+  SGLANG_OPT_DSV41_MEGA_MHC_PREFILL: 1
+  SGLANG_OPT_DEEPGEMM_MEGA_GATE: 1                       # decode and verify steps only
+  SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK: 65536  # covers a 32,768-token prefill step
+  SGLANG_V41_EPLB_EARLY_FIRST_REBALANCE: 1               # first rebalance after interval // 4 passes
+  SGLANG_OPT_DSV41_BLOCKWISE_REJECTION: 1                # sampled DSpark accepts (top-k too) from logit statistics
+  SGLANG_OPT_DSV41_MERGE_INDEX_Q: 1                      # one wq_b GEMM also makes the indexer's queries
+  SGLANG_OPT_DSV41_MERGE_INDEX_WEIGHTS: 1                # one compressor GEMM also makes the indexer's head weights
+  SGLANG_OPT_DSV41_DSPARK_MHC_FUSIONS: 1                 # one mega mHC per seam in the DSpark draft, as the target
+  SGLANG_OPT_DSV41_WQ_B_DEEPGEMM: 1                      # wq_b on DeepGEMM at the decode tiers where it is faster
+  # Lossless Blackwell kernel & host-path speedups shared across prefill and decode:
+  # static N,K DeepGEMM specialization, persistent-SM Engram gather (32 SMs),
+  # single-pass TF32 mHC prenorm fallback, CUDA-graph fill fast path, GIL-free
+  # pull read-plan assembly, and fast batch-detokenizer output streaming.
+  SGLANG_OPT_DEEPGEMM_COMPILED_DIMS_NK: 1
+  SGLANG_OPT_DSV41_ENGRAM_PERSISTENT_SMS: 32
+  SGLANG_OPT_DSV41_MHC_SINGLE_PASS_TF32: 1
+  SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH: 1
+  SGLANG_OPT_FAST_PULL_READ_PLAN: 1
+  SGLANG_OPT_FAST_OUTPUT_STREAMER: 1
+  # Engram tables in host memory, sharded over each node's GPUs (docs/configuration.md): the same
+  # rows on every node in either role, read in place with no collective; the GPU memory they
+  # would take (51 GB per GPU on a 4-GPU worker) goes to the KV cache.
+  SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE: 1
+  SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT: numa
+# A worker keeps the settings of its starting role, so these need fixed roles (no --planner).
+# DeepSeek's EPLB values: prefill 4 redundant experts per GPU, a 100-pass window, rebalance every
+# 1,000 passes; decode 1 per GPU, 1,000 and 10,000. Batches: 64 prefill and 128 decode
+# sequences per DP rank.
+roles:
+  prefill:
+    engine_args:
+      - --max-running-requests=256
+      - --ep-num-redundant-experts=16
+      - --expert-distribution-recorder-buffer-size=100
+      - --eplb-rebalance-num-iterations=1000
+      - --swa-prefix-tails-from-pool
+      # Prefill steps of up to 16,384 tokens per DP rank replay breakable CUDA graphs (~12.7 GB per GPU on GB300,
+      # leaving ~21 GB free VRAM). At 8,192 tokens/rank, ~61 ms BCG dispatch + ~45-60 ms host launch_gap exceeds
+      # the ~98 ms GPU forward under high concurrency (c=4096/5120), capping prefill at ~63K tok/s/GPU (~78% GPU busy).
+      # At 16,384 tokens/rank, GPU forward (~190 ms) hides all host launch overhead, unlocking ~85K tok/s/GPU (100%
+      # graph replay) while staying 2x shorter than 32K chunks for low TTFT under FCFS chunk sharing.
+      - --cuda-graph-backend-prefill=breakable
+      - --cuda-graph-max-bs-prefill=16384
+      - --chunked-prefill-size=65536
+    engine_env:
+      # Each prefill chunk's KV is written through to the host tier via unpaced Copy-Engine staged
+      # batch DMA (0 SMs during D2H) with post-launch export release drained in the same step's GPU
+      # forward shadow (FLUSH_SLACK_MAX_HOLD=0 avoids multi-pass prefix-hit delay while cutting
+      # export poll stalls -99.6% and cold launch_gap -84% with 0.00% prefix-hit loss).
+      SGLANG_HICACHE_WRITE_BACK_SM_COPY: 0
+      SGLANG_OPT_HICACHE_STAGED_BATCH_ALL_SIZES: 1
+      SGLANG_OPT_HICACHE_STAGED_PAGE_CHUNK: 256
+      SGLANG_OPT_HICACHE_ASYNC_WRITE_SUBMIT: 1
+      SGLANG_HICACHE_HOST_HEADROOM_TOKENS: 1048576
+      SGLANG_HICACHE_WRITE_PACE_BYTES: 0
+      SGLANG_OPT_DEFER_EXPORT_RELEASE: 1
+      SGLANG_FINISH_RELEASE_TOKENS_PER_PASS: 8388608
+      SGLANG_FLUSH_SLACK_MAX_HOLD: 0
+      # Keep Python GC synchronized across DP4 prefill ranks every 500 steps to avoid STW gather-barrier skew.
+      SGLANG_OPT_LOCKSTEP_GC_INTERVAL: 500
+      # An exported chunk's page ids and generations are read on a copy-engine side stream after the last
+      # pre-WAR mark. Cache each sub-allocator's _page_gen snapshot per mark (batched into the first chunk read)
+      # so chunk and lease generation queries reuse pinned host memory without extra event sync round trips.
+      SGLANG_SYMMETRIC_PUBLISH_ASYNC_READBACK: 1
+      SGLANG_OPT_PUBLISH_READBACK_CACHE_GEN: 1
+      # FCFS chunk sharing: while a long prompt's 8,192-token chunks run, the waiting prompts that fit whole beside
+      # them join each pass in arrival order (none is reordered), and the chunk keeps at least half the pass. Under
+      # plain FCFS they waited for all its chunks: at CC c=3072, 98% of the P-legs that queued >= 1 s did so.
+      # Fast-skip avoids re-walking the radix tree on waiting requests already proven too large at the current
+      # UnifiedRadixCache.insert_epoch.
+      SGLANG_PREFILL_CHUNK_SHARE: 0.5
+      SGLANG_OPT_PREFILL_CHUNK_SHARE_FAST_SKIP: 1
+      # A chunked prompt lets other prompts join its passes up to a tenth of its own uncached tokens, then takes
+      # whole passes again: it ends at most 10% later than under plain FCFS, however many short prompts arrive. At CC
+      # c=3072 (two same-rack pairs each against chunk sharing alone): server-side TTFT p99 -36% and -30%, prompts
+      # over 32K tokens +4% and +2% at p99. A quarter cost those prompts +8% and +15%.
+      SGLANG_PREFILL_CHUNK_SHARE_ALLOWANCE: 0.1
+      # A peer pull's host pages are bound when the prefill engine takes the P-leg, so its reads start right
+      # after the owner's LOOKUP instead of at the next scheduler pass, and the pull lands a pass earlier.
+      SGLANG_PEER_PULL_ALLOC_AT_ISSUE: 1
+  decode:
+    engine_args:
+      - --max-running-requests=512
+      - --cuda-graph-max-bs-decode=128
+      - --ep-num-redundant-experts=4
+      - --expert-distribution-recorder-buffer-size=1000
+      - --eplb-rebalance-num-iterations=10000
+      - --mem-fraction-static=0.88
+      - --chunked-prefill-size=12288      # 3,072 tokens/rank: matches the decode MegaMoE cap (fallback prefill only)
+      - --swa-prefix-tails=5450           # explicit per-rank SWA tail cap (~2.3M SWA tokens, ~91M FULL KV on GB300;
+                                          # avoids --swa-prefix-tails-from-pool scaling SWA 5.3x at 3,072-token chunks)
+      - --tokenizer-worker-num=4          # one tokenizer manager capped a one-host decode worker at ~13 req/s
+    engine_env:
+      # Compact decode MegaMoE buffers (3,072 tokens/rank) + decode-tuned Blackwell MegaMoE tiles:
+      # cuts symmetric ring 5.3x and saves 0.5-1.5 ms/step on Target/Draft MoE across c=3k..7k.
+      SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK: 3072
+      SGLANG_OPT_DEEPGEMM_MEGA_MOE_DECODE_TILES: 1
+      # A finished request's write-through to the host tier uses staged batch DMA
+      # (cudaMemcpyBatchAsync for all DSv4 pool page sizes, 0 SMs during D2H): on
+      # GB300, SM copy held 1-2 SMs for up to 11 ms per 32 MiB SWA slice and
+      # wave-quantized 152-SM decode kernels across 24 lockstep ranks; staged batch
+      # DMA runs 18x faster on SWA (209 us vs 3.8 ms) with zero SM wave contention.
+      SGLANG_HICACHE_WRITE_BACK_SM_COPY: 0
+      SGLANG_OPT_HICACHE_STAGED_BATCH_ALL_SIZES: 1
+      SGLANG_OPT_HICACHE_STAGED_PAGE_CHUNK: 256
+      SGLANG_OPT_HICACHE_ASYNC_WRITE_SUBMIT: 1
+      # Each decode pass's DP-attention sync rows are gathered one pass ahead, so no rank's launch waits for
+      # another rank's import or finish work (scheduler_components/dp_sync_ahead.py).
+      SGLANG_DP_SYNC_AHEAD: 1
+      # O(1) 2-hop TCP_NODELAY star transport for SGLANG_DP_SYNC_AHEAD (avoids Gloo AllgatherRing's O(N) hops
+      # that stall EP28-36 decode workers by 3.5-5.5 ms/step).
+      SGLANG_DP_SYNC_AHEAD_TRANSPORT: star
+      # Free pages kept ahead of the imports (~2% of a rank's FULL and SWA pools), evicted in passes without
+      # import work, so an import's own pass seldom evicts (symmetric/import_queue.py, top_up_headroom).
+      SGLANG_SYMMETRIC_IMPORT_HEADROOM_TOKENS: 1048576
+      SGLANG_SYMMETRIC_IMPORT_HEADROOM_SWA_TOKENS: 32768
+      SGLANG_SYMMETRIC_IMPORT_HEADROOM_BUDGET_MS: 0.5
+      # A burst of imports on one rank is admitted one per pass, not all in the same pass.
+      SGLANG_SYMMETRIC_IMPORT_ADMITS_PER_PASS: 1
+      # A finished request's write-through backs up its whole prompt (~70 MB at c=3072). Host-tier room is freed
+      # ahead of it, right after each launch. Under Copy-Engine staged batch DMA (SM_COPY=0 + STAGED_BATCH_ALL_SIZES=1,
+      # 0 SMs during D2H), keep write-through unpaced (0): the legacy 32 MiB SM-copy pacer hits its 512 MiB backlog
+      # limit under high decode concurrency and drains 16+ slices synchronously (~32-54 ms stall across lockstep ranks);
+      # setting 0 cut decode step -4.5% (6P:6D c=4096) and -18.9% to -40.6% (7P:5D c=4096/5120) with sync_ahead -40% to -74%.
+      SGLANG_HICACHE_HOST_HEADROOM_TOKENS: 2097152
+      SGLANG_HICACHE_HOST_HEADROOM_TOKENS_PER_PASS: 262144
+      SGLANG_HICACHE_WRITE_PACE_BYTES: 0
+      # Cap page-first H2D load-back kernels to 4 SMs so host-tier restores do not wave-contend with lockstep decode.
+      SGLANG_OPT_HICACHE_LOAD_BLOCK_QUOTA: 4
+      # The finished request's release itself (tree insert of its prompt, KV events, backup) runs right after the
+      # next launch, not between the forward's wait and that launch; at most 1 request / 128 K prompt tokens per pass,
+      # so a rank that finishes several long prompts in one step spreads them (scheduler_components/finish_release_queue.py).
+      SGLANG_FINISH_RELEASE_TOKENS_PER_PASS: 131072
+      SGLANG_OPT_FINISH_RELEASE_MAX_PER_PASS: 1
+      # Static DP decode workers never serve P-legs, so skip D-role KV event publication on the decode scheduler thread.
+      SGLANG_SYMMETRIC_SKIP_D_ROLE_KV_EVENTS: 1
+      # Less eager glue between a DSpark step's draft and target-verify graphs: the verify's attention-metadata
+      # prep replays as a captured glue graph, which the verify replay reads by address; one launch builds the
+      # verify window and the draft anchor column; the draft graph writes the verify ids itself; a pre-planned
+      # verify does not copy its inputs again.
+      SGLANG_OPT_DSV41_TARGET_VERIFY_METADATA_GLUE: 1
+      SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW: 1
+      SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE: 1
+      SGLANG_OPT_DSV41_DSPARK_MID_FOLD: 1
+      SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS: 1
+      # The decode graphs drop the memset in front of each of a step's ~80 mega mHC kernels (DeepGEMM's
+      # launcher zeroes split barriers the kernel sets itself per launch; DeepInfer's DeepGEMM does not).
+      SGLANG_OPT_DROP_MEGA_MHC_BARRIER_MEMSETS: 1
+      # A new D-leg's admission (its pages' allocation and the start of its pull) runs once per pass right after
+      # the launch, in the forward's shadow, not at its arrival before the launch (symmetric/admit_after_launch.py;
+      # allowed without late D on this worker, which prefills no P-leg). It needs the decode load-consumer fix.
+      SGLANG_SYMMETRIC_ADMIT_AFTER_LAUNCH: 1
+      SGLANG_HICACHE_DECODE_CLEAR_CONSUMER: 1
+      # The flush's optional work (finish releases, host-tier top-up, pacing pump) runs only while this rank is
+      # ahead of its GPU; a finished request waits at most 8 flushes for such a pass.
+      SGLANG_FLUSH_SLACK_MAX_HOLD: 8
+      # That work and the import walk after the launch also share 3 ms a pass (a larger item runs nearly alone), so
+      # they do not pile up on one rank's post-launch window; an import waits at most 8 passes.
+      SGLANG_POST_LAUNCH_BUDGET_MS: 3
+      # Each DP-attention rank owns its requests for their whole decode lifetime, so ranks push directly to
+      # detokenizer[dp_rank % N] on node 0 instead of funneling through a single Python MultiDetokenizerRouter
+      # (which hit 105.5% CPU at EP24 and hard-saturated at 132.5% CPU with a 9s egress queue at EP32 on Putnam).
+      SGLANG_DIRECT_DP_DETOKENIZER: 1
+      # SpecPilot DSpark & decode dense GEMM optimizations (all lossless under T=1.0, top_k=1024;
+      # measured -342 to -490 us/step matched-batch on GB300 1P1D EP4 with 0.00% acceptance drift):
+      # draft-only DeepGEMM MXFP8 lm_head, BF16 target-verify logits + tuned 2-pass BF16 radix top-k
+      # + BF16 draft step logits + fused draft LSE, fused draft wqkv_a + rmsnorm_mxfp8 wq_b,
+      # same-step project_commit_kv overlapped with accept_and_finalize, and DeepGEMM dense routing
+      # for Engram.wkv & DSpark main_proj at decode/verify batch sizes (M <= 768).
+      SGLANG_OPT_DSV41_DSPARK_MXFP8_LM_HEAD: 1
+      SGLANG_OPT_DSV41_BF16_VERIFY_LOGITS: 1
+      SGLANG_OPT_DSV41_FAST_TOPK_THRESHOLDS: 1
+      SGLANG_OPT_DSV41_DSPARK_STEP_LOGITS_BF16: 1
+      SGLANG_OPT_DSV41_DSPARK_FUSED_DRAFT_LSE: 1
+      SGLANG_OPT_DSV41_DSPARK_ATTN_MXFP8: 1
+      SGLANG_OPT_DSV41_OVERLAP_COMMIT_KV_PROJ: 1
+      SGLANG_OPT_DSV41_DENSE_DEEPGEMM: 1
+      # Large-batch decode scaling (c=3k..7k+, all lossless under Proc 3 FP32-LM-head p=1.0):
+      # keep all decode/verify M<=3072 (and fused mHC MXFP8 M<=4096) on DeepGEMM instead of FlashInfer
+      # fallbacks, and capture fine 4-request CUDA graph steps above bs=32 to avoid 48-token verify padding jumps.
+      # Optional: set SGLANG_OPT_DSV41_DRAFT_VOCAB_SUBSET_PATH to a lossless Vs=65536 draft vocab subset JSON.
+      SGLANG_OPT_DSV41_DECODE_ALL_M_DEEPGEMM: 1
+      SGLANG_OPT_DSV41_HIGH_M_DEEPGEMM: 1
+      SGLANG_OPT_DSV41_FINE_DECODE_BS_STEP: 4
+      # Decode TPOT parity optimizations (all 100% lossless, zero algorithmic changes):
+      # CUDA graph hygiene (skip empty MegaMoE / redundant mHC forks), lockstep GC
+      # freeze/collect every 500 decode steps, DSparkAttention MegaAttention + fp8_einsum,
+      # SM100 BF16 indexer cleanup + multi-tile hc_combine_norm_mxfp8, DP-attention
+      # DSpark sampling-accept CUDA graph (top-k + overlapped commit KV), decode/verify
+      # EngramPrefetch side-stream overlap, and per-rank DP decode CUDA graph bucketing.
+      SGLANG_OPT_DSV41_DECODE_GRAPH_HYGIENE: 1
+      SGLANG_OPT_LOCKSTEP_GC_INTERVAL: 500
+      SGLANG_OPT_DSV41_DSPARK_MEGA_ATTN: 1
+      SGLANG_OPT_DSV41_INDEXER_BF16_CLEANUP: 1
+      SGLANG_OPT_DSV41_MHC_COMBINE_NORM_ALL_M: 1
+      SGLANG_OPT_DSV41_DP_SAMPLING_ACCEPT_GRAPH: 1
+      SGLANG_OPT_DSV41_DECODE_ENGRAM_PREFETCH: 1
+      SGLANG_OPT_DP_LOCAL_DECODE_GRAPH_BUCKETING: 1
+      # On multi-node node-scoped decode workers (--ep-redundant-experts-mode=runtime), rewrite each node's
+      # 4 intra-node redundant rows over NVLink (base rows untouched, zero cross-node weight moves) alongside
+      # active-replica switching to cut EP20/EP24 rank load max/mean from ~1.42 -> ~1.05 (safe no-op on 1-node EP4).
+      SGLANG_OPT_DECODE_NODE_REDUNDANT_ROW_REWRITE: 1
+      # Reader-side symmetric import dst_pages runs on a dedicated non-blocking CUDA side stream (no Stream 0),
+      # skips unused page_generations H2D/D2H syncs, strides SWA translation by page size, and fuses D2H readback.
+      SGLANG_OPT_DECODE_ASYNC_DST_PAGES: 1
+      # Reduce per-step decode update_running_batch CPU overhead (NumPy writes into pinned length buffers,
+      # reusable pinned keep_indices buffer ring in filter_batch, and page-aligned SWA eviction gating).
+      SGLANG_OPT_DECODE_FAST_BATCH_PREP: 1
+      # Track 4 SpecPilot lossless DSpark decode defaults (verified on GB300 at c=3k..7k):
+      # in-place Markov W2 draft sampling, 8-slot pinned host+device DP sync ring, and
+      # fine-bucket rp_topt verify alignment (eliminating ~180+ redundant sampling-accept captures).
+      SGLANG_OPT_DSV41_DSPARK_INPLACE_MARKOV_W2: 1
+      SGLANG_OPT_DSV41_DSPARK_DRAFT_PINNED_RING: 1
+      SGLANG_OPT_DSV41_RP_TOPT_FINE_BUCKETS: 1
+router_args:
+  - --pd-late-decode=off                   # late decode choice needs single-engine workers (no DP attention)
+  # P placement: the preset's cost function, one candidate per (worker, DP rank), each rank with its own
+  # servicer, so a rank fetches a prefix another rank holds. The paper runs' token-count wait without the
+  # global queue (the forecast error table covers 8,192-token chunks and 64-token pages only); the copy price and
+  # the rate R come from the router's own measurements.
+  - --prefill-wait=tokens
+  - --global-queue=false
+  - --copy-price=auto
+  - --prefill-rate-tokens-per-s=auto
+  # A pull's time under load, measured on GB300 with this config in DeepSeek's 12-node layout (6 P + one EP24 D,
+  # v41-flash-6p1d-ep24.yaml) on the CC trace at c = 2048 and 3072: from the prefetch's start to the scheduler
+  # seeing it done, the 9,097 pulls of four scored windows, each joined by its request to the router's decision.
+  # Median 125-145 ms below 4k tokens (most pulls top up a few pages) and 164-180 ms at 64k or more: ~135 ms per
+  # pull and ~35 ms per 100k tokens. A single pull on an idle stack takes 24 ms + 106 ms per 100k.
+  - --fetch-fixed-ms=135
+  - --fetch-ms-per-100k-tokens=35
+  # Head-node KV-indexer deadline headroom under high concurrency (c=4096/5120): default paper preset
+  # (200 ms + 40 ms/100K) timed out 14K/9K queries and failed open to hit=0 (99% of the prefix-hit drop).
+  # Paired with CPU-scaled indexer threads (16) and query adapters (32) in launch/serve.py.
+  - --kv-indexer-timeout-ms=1000
+  - --kv-indexer-timeout-ms-per-100k-tokens=100

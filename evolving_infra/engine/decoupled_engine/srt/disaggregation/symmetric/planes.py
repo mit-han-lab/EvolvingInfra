@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import TYPE_CHECKING, Any, Optional, Tuple
+from typing import TYPE_CHECKING, Any, List, Optional, Sequence, Tuple
 
 import msgspec
 
@@ -179,16 +179,71 @@ def advertised_host(server_args: ServerArgs) -> str:
     return host
 
 
+def _mix64(x: int) -> int:
+    """splitmix64 finalizer: decorrelates consecutive transfer ids."""
+    x &= (1 << 64) - 1
+    x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & ((1 << 64) - 1)
+    x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & ((1 << 64) - 1)
+    return x ^ (x >> 31)
+
+
+def import_dp_rank(transfer_id: int, dp_size: int) -> int:
+    """The DP rank that the prefill leg's owner sends ``transfer_id``'s
+    publications to under DP attention, given the owner's own DP size: a rank
+    of the reader worker's first host (launch/layout.py keeps an owner's DP
+    size within it).
+
+    The owner computes it alone. The decode leg sits on the rank the decode
+    worker's DP controller chose by load (dp_placement.py), which claims the
+    transfer at the first host's ranks, and this rank passes the publications
+    on to it (``claim_channels``). The prefill leg's own DP rank is free
+    (prefix affinity); the reader learns it from the owner's first
+    publication (``owner_addr`` in CHUNK_READY, FINAL and ABORT)."""
+    return _mix64(int(transfer_id)) % max(1, int(dp_size))
+
+
+def dp_pairing(parallel: Any) -> bool:
+    """Whether P and D legs may sit on different DP ranks: under DP attention
+    with attention TP 1 and no attention CP each DP rank holds whole requests,
+    so any owner rank can serve any reader rank of the same layout."""
+    return (
+        int(getattr(parallel, "attn_dp_size", 1) or 1) > 1
+        and int(getattr(parallel, "attn_tp_size", 1) or 1) == 1
+        and int(getattr(parallel, "attn_cp_size", 1) or 1) == 1
+    )
+
+
+def claim_channels(reader_addr: str, parallel: Any) -> List[str]:
+    """DP attention: the reader channels of the other ranks of this worker's
+    first host, where owners send their publications (``import_dp_rank``).
+
+    The rank that begins an import claims the transfer there, and the rank that
+    receives its publications passes them on (pull/importer.py). Every rank's
+    channel, at its own host's address, is gathered once over the TP group
+    (rank = DP rank under DP pairing)."""
+    import torch.distributed as dist
+
+    from decoupled_engine.srt.distributed.parallel_state import get_tp_group
+
+    channels: List[Optional[str]] = [None] * parallel.tp_size
+    dist.all_gather_object(channels, reader_addr, group=get_tp_group().cpu_group)
+    per_host = parallel.tp_size // max(1, int(parallel.nnodes))
+    return first_host_peers(channels, per_host, parallel.attn_dp_rank)
+
+
+def first_host_peers(channels: Sequence[str], ranks_per_host: int, dp_rank: int) -> List[str]:
+    """See claim_channels: ``channels[r]`` is DP rank r's reader channel, and
+    the first ``ranks_per_host`` ranks run on the worker's first host."""
+    return [channels[r] for r in range(min(int(ranks_per_host), len(channels))) if r != dp_rank]
+
+
 def rank_addr(base_addr: str, tp_rank: int) -> str:
     """Per-rank endpoint from the rank-0 endpoint the router/driver advertises
     (owner = bootstrap_port, reader = bootstrap_port + 1): rank i lives at
     port + 2*i on both channels (homogeneous TP, rank i talks to rank i)."""
-    if tp_rank == 0 or not base_addr.startswith("tcp://"):
-        return base_addr
-    host, _, port = base_addr[len("tcp://") :].rpartition(":")
-    if not port.isdigit():
-        return base_addr
-    return f"tcp://{host}:{int(port) + 2 * tp_rank}"
+    from decoupled_engine.srt.disaggregation.pull.protocol import rank_channel
+
+    return rank_channel(base_addr, tp_rank)
 
 
 def _build_real_planes(ctx: PlaneBuildContext) -> Tuple[OwnerPlane, ReaderPlane]:
@@ -231,6 +286,10 @@ def _build_real_planes(ctx: PlaneBuildContext) -> Tuple[OwnerPlane, ReaderPlane]
         kvcache=ctx.token_to_kv_pool, kv_args=ctx.kv_args
     )
     late_d = _late_d_mode()
+    from decoupled_engine.srt.runtime_context import get_parallel
+
+    parallel = get_parallel()
+    pairing = dp_pairing(parallel)
     registration = Registration.from_kv_args(
         kv_args=ctx.kv_args,
         session_id=te.get_session_id(),
@@ -239,6 +298,10 @@ def _build_real_planes(ctx: PlaneBuildContext) -> Tuple[OwnerPlane, ReaderPlane]
         worker=ctx.worker_id,
         # Readers compare it at REGISTER (mixed late-D flags).
         late_d=late_d,
+        # The part of a request's KV this rank holds within its DP replica.
+        kv_shard=parallel.attn_cp_rank * parallel.attn_tp_size + parallel.attn_tp_rank,
+        # How many owner ranks a reader's early notice reaches.
+        dp_size=parallel.attn_dp_size if pairing else None,
     )
     if extra_pools:
         registration = msgspec.structs.replace(
@@ -274,6 +337,10 @@ def _build_real_planes(ctx: PlaneBuildContext) -> Tuple[OwnerPlane, ReaderPlane]
         bind_addr=reader_addr,
         worker_name=ctx.worker_id,
         send_begin=True if late_on else None,
+        # DP attention: an import's owner is any DP rank of the prefill worker,
+        # and publications reach the rank that holds the import.
+        owner_ranks=parallel.attn_dp_size if pairing else 1,
+        claim_channels=claim_channels(reader_addr, parallel) if pairing else None,
     )
     logger.info(
         "symmetric-pd planes bound: owner=%s reader=%s session=%s",

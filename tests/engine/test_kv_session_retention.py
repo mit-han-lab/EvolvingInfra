@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
-SRT = Path(__file__).resolve().parents[2] / "evolving_infra/engine/decoupled_engine/srt"
+MEMORY = Path(__file__).resolve().parents[2] / "evolving_infra/memory"
 PKG = "decoupled_engine.srt"
 BOOT = "boot-1"
 CAP = 4
@@ -32,7 +32,7 @@ def stub(monkeypatch, name, **attrs):
 
 
 def load(monkeypatch, name, rel):
-    spec = importlib.util.spec_from_file_location(name, SRT / rel)
+    spec = importlib.util.spec_from_file_location(name, MEMORY / rel)
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, name, module)
     spec.loader.exec_module(module)
@@ -49,9 +49,9 @@ def tracker(monkeypatch):
          timed_phase=lambda _name: (lambda f: f))
     stub(monkeypatch, f"{PKG}.managers.schedule_batch", FINISH_ABORT=FinishAbort)
     load(monkeypatch, f"{PKG}.mem_cache.unified_cache.retention_order",
-         "mem_cache/unified_cache/retention_order.py")
+         "unified_cache/retention_order.py")
     return load(monkeypatch, f"{PKG}.mem_cache.unified_cache.session_ref_tracker",
-                "mem_cache/unified_cache/session_ref_tracker.py")
+                "unified_cache/session_ref_tracker.py")
 
 
 class Tree:

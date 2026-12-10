@@ -26,8 +26,6 @@ import logging
 
 from torch import nn
 
-from decoupled_engine.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
-from decoupled_engine.srt.layers.quantization.quark.quark import QuarkConfig
 from decoupled_engine.srt.models.glm4_moe import GlmMoeDsaForCausalLM
 from decoupled_engine.srt.models.kimi_k25 import (
     K2VLMultiModalProjector,
@@ -60,9 +58,7 @@ class Glm5vForConditionalGeneration(KimiK25ForConditionalGeneration):
         self.vision_tower = MoonViT3dPretrainedModel(
             config.vision_config,
             use_data_parallel=self.use_data_parallel,
-            quant_config=(
-                quant_config if isinstance(quant_config, ModelSlimConfig) else None
-            ),
+            quant_config=None,
             prefix="vision_tower",
         )
         # MM projector (unquantized; linear_2 out = vision_config.text_hidden_size).
@@ -74,11 +70,7 @@ class Glm5vForConditionalGeneration(KimiK25ForConditionalGeneration):
             self.language_model = GlmMoeDsaForCausalLM(
                 config.text_config,
                 quant_config,
-                prefix=(
-                    "language_model"
-                    if isinstance(quant_config, (ModelSlimConfig, QuarkConfig))
-                    else ""
-                ),
+                prefix="",
             )
 
         # Match vision/projector dtype to the language model (parent behavior).

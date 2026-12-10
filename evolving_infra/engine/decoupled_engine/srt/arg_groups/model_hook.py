@@ -36,7 +36,8 @@ from decoupled_engine.srt.configs.embedding_model_spec import BCGPrefillPolicy
 from decoupled_engine.srt.configs.linear_attn_model_registry import get_linear_attn_spec
 from decoupled_engine.srt.connector import ConnectorType
 from decoupled_engine.srt.environ import envs
-from decoupled_engine.srt.hardware_backend.mlx.runtime import use_mlx
+def use_mlx() -> bool:
+    return False
 from decoupled_engine.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from decoupled_engine.srt.runtime_context import (
     attn_dp_enabled_of,
@@ -1045,6 +1046,9 @@ def handle_model_capability_adjustments(server_args: Any):
         validate_deepseek_v41_encoder_replay_budget(server_args)
     elif cfg.enable_encoder_swa_bounded_replay:
         raise ValueError("--enable-encoder-swa-bounded-replay requires DeepSeek-V4.1")
+    elif cfg.enable_swa_branch_replay:
+        # Only the DeepSeek-V4.1 prefill attention floors the SWA window.
+        raise ValueError("--enable-swa-branch-replay requires DeepSeek-V4.1")
 
 
 def handle_mamba_radix_cache(server_args: Any, hf_config: Any):

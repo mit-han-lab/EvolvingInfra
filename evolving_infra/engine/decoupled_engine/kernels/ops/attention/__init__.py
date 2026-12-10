@@ -39,7 +39,6 @@ _TRITON_KERNELS = [
     ("dsa.kpool_metadata.decode", "fused_dsa_decode_metadata_kpool"),
     ("dsa.kpool_metadata.verify", "fused_dsa_target_verify_metadata_kpool"),
     ("dsa.kpool_metadata.draft_extend", "fused_dsa_draft_extend_metadata_kpool"),
-    ("rocm_mla_decode_rope", "decode_attention_fwd_grouped_rope"),
     ("verify_splitkv", "verify_splitkv_fwd"),
     ("unified_attention_3d_mtp", "unified_attention_3d_mtp_func"),
     ("pad", "pad_sequence_with_mask"),
@@ -73,17 +72,6 @@ for _mod, _fn in _TRITON_KERNELS:
     )
 del _mod, _fn
 
-register_kernel(
-    KernelSpec(
-        op="attention.kda_qwen38_qsa_sm121",
-        backend=KernelBackend.KDA,
-        target=("decoupled_engine.kernels.kda_kernels.qwen38_qsa_sm121:qwen38_qsa_sm121"),
-        capabilities=frozenset(
-            {CapabilityRequirement.cuda(min_sm=(12, 1), max_sm=(12, 1))}
-        ),
-    )
-)
-
 
 def can_use_kda_qwen38_qsa_sm121(
     q: torch.Tensor,
@@ -94,11 +82,8 @@ def can_use_kda_qwen38_qsa_sm121(
     max_seqlen_k: int,
 ) -> bool:
     """Check the exact E2E-qualified Qwen3.8/SM121 QSA contract."""
-    from decoupled_engine.kernels.kda_kernels.qwen38_qsa_sm121 import (
-        can_use_qwen38_qsa_sm121,
-    )
-
-    return can_use_qwen38_qsa_sm121(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_k)
+    del q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_k
+    return False
 
 
 def qwen38_qsa_sm121_varlen(
@@ -242,31 +227,11 @@ del _mod, _fn
 # Kernels introduced with Kimi-K3, inventoried by logical operator group.
 for _mod, _fn, _backend, _device in [
     ("attn_res", "attn_res_fused_tma", KernelBackend.JIT, CapabilityRequirement.CUDA),
-    ("attn_res_hip", "attn_res_hip", KernelBackend.TRITON, CapabilityRequirement.HIP),
     (
         "kda_decode_mtp",
         "fused_kda_decode_mtp_dspark",
         KernelBackend.CUTE_DSL,
         CapabilityRequirement.CUDA,
-    ),
-    (
-        "kda_flydsl.kimi_k3_kda_decode",
-        "flydsl_kimi_k3_kda_decode_with_f_b",
-        KernelBackend.FLYDSL,
-        CapabilityRequirement.HIP,
-    ),
-    # TODO(aiter#5882): remove once ROCm/aiter#5882 is in the aiter pin
-    (
-        "dsv4.flydsl_v4nm.mla_v4_decode",
-        "flydsl_mla_decode_fwd_v4_nm",
-        KernelBackend.FLYDSL,
-        CapabilityRequirement.HIP,
-    ),
-    (
-        "dsv4.flydsl_v4nm.mla_v4_decode",
-        "flydsl_mla_v4_decode_fused",
-        KernelBackend.FLYDSL,
-        CapabilityRequirement.HIP,
     ),
 ]:
     register_kernel(
@@ -278,15 +243,6 @@ for _mod, _fn, _backend, _device in [
         )
     )
 del _mod, _fn, _backend, _device
-# Called through ops.attention.kda_fused_decode_gfx950, which checks for gfx950.
-register_kernel(
-    KernelSpec(
-        op="attention.kda_decode_gfx950",
-        backend=KernelBackend.KDA,
-        target="decoupled_engine.kernels.kda_kernels.kda_decode_gfx950:kda_decode_gfx950",
-        capabilities=frozenset({CapabilityRequirement.HIP}),
-    )
-)
 
 
 # Public entry points inventoried by logical operator group (RFC #29630).
@@ -403,14 +359,6 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
-register_kernel(
-    KernelSpec(
-        op="attention.update_msa_v1_decode_plan",
-        backend=KernelBackend.TRITON,
-        target="decoupled_engine.kernels.ops.attention.msa_v1.decode_plan:update_msa_v1_decode_plan",
-    )
-)
-
 for _fn in ("fp4_index_logits_paged", "finish_paged_indexer_topk"):
     register_kernel(
         KernelSpec(
@@ -422,25 +370,10 @@ for _fn in ("fp4_index_logits_paged", "finish_paged_indexer_topk"):
     )
 del _fn
 
-# Muse Spark QK norm (+ RoPE, + KV store), built per layer: inventoried through
-# its class methods.
-for _bk in ("torch", "triton", "helion"):
-    register_kernel(
-        KernelSpec(
-            op="attention.muse_spark_qk_norm_rope_store",
-            backend=KernelBackend(_bk),
-            target="decoupled_engine.kernels.ops.attention.muse_spark_qk_norm_rope_store:FusedQKNorm."
-            + ("forward_native" if _bk == "torch" else f"forward_{_bk}"),
-            capabilities=frozenset() if _bk == "torch" else CUDA_ONLY,
-        )
-    )
-del _bk
 for _mod, _fn in [
     ("mla_qk_prep", "concat_and_cast_q_fp8_pad"),
     ("mla_qk_prep", "absorbed_bmm_concat_cast_q_fp8"),
     ("metadata", "q8kv8_topk_length_from_indices"),
-    ("minimax_sparse.decode.topk_sparse", "flash_decode_with_gqa_share_sparse"),
-    ("minimax_sparse.prefill.topk_sparse", "flash_prefill_with_gqa_share_sparse"),
 ]:
     register_kernel(
         KernelSpec(
@@ -460,55 +393,6 @@ register_kernel(
         ),
     )
 )
-register_kernel(
-    KernelSpec(
-        op="attention.topk_index_reduce",
-        backend=KernelBackend.TORCH,
-        target="decoupled_engine.kernels.ops.attention.minimax_sparse.common.index:topk_index_reduce",
-    )
-)
-# The context-parallel indexer serves only the gfx950 ROCm top-k contract.
-for _fn in ("score_local_blocks", "select_local_candidates", "merge_candidates"):
-    register_kernel(
-        KernelSpec(
-            op=f"attention.{_fn}",
-            backend=KernelBackend.TRITON,
-            target=f"decoupled_engine.kernels.ops.attention.minimax_sparse.decode.indexer_cp:{_fn}",
-            capabilities=frozenset({CapabilityRequirement.HIP}),
-        )
-    )
-del _fn
-register_kernel(
-    KernelSpec(
-        op="attention.gluon_sparse_prefill",
-        backend=KernelBackend.AITER,
-        target="decoupled_engine.kernels.ops.attention.minimax_sparse.prefill.gluon_prefill:gluon_sparse_prefill",
-        capabilities=frozenset({CapabilityRequirement.HIP}),
-    )
-)
-register_kernel(
-    KernelSpec(
-        op="attention.mtp_verify_attn_fwd_asm",
-        backend=KernelBackend.JIT,
-        target="decoupled_engine.kernels.ops.attention.vattn_asm_gfx950:mtp_verify_attn_fwd_asm",
-        capabilities=frozenset({CapabilityRequirement.HIP}),
-    )
-)
-for _mod, _fn in [
-    ("helion.kda_decode", "helion_fused_recurrent_kda_packed_decode"),
-    ("helion.kda_replayssm", "helion_fused_recurrent_kda_replayssm_decode"),
-    ("helion.kda_prefill", "chunk_kda"),
-    ("helion.kda_verify", "helion_kda_verify"),
-]:
-    register_kernel(
-        KernelSpec(
-            op=f"attention.{_fn}",
-            backend=KernelBackend.HELION,
-            target=f"decoupled_engine.kernels.ops.attention.{_mod}:{_fn}",
-            capabilities=CUDA_ONLY,
-        )
-    )
-del _mod, _fn
 # tcgen05 + TMEM: datacenter Blackwell only (SM100 / SM103), not SM120.
 for _mod, _fn in [
     ("linear.gdn_blackwell", "chunk_gated_delta_rule_cutedsl"),
@@ -536,15 +420,6 @@ register_kernel(
             CapabilityRequirement.cuda(min_sm=sm, max_sm=sm)
             for sm in ((10, 0), (10, 3))
         ),
-    )
-)
-# Called through ops.attention.linear.kda_gfx950_prefill, which checks for gfx950.
-register_kernel(
-    KernelSpec(
-        op="attention.kda_prefill_gfx950",
-        backend=KernelBackend.KDA,
-        target="decoupled_engine.kernels.kda_kernels.kda_prefill_gfx950:kda_prefill_gfx950",
-        capabilities=frozenset({CapabilityRequirement.HIP}),
     )
 )
 register_kernel(

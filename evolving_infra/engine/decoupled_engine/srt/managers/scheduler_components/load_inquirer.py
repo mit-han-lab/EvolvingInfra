@@ -277,6 +277,8 @@ class SchedulerLoadInquirer:
             num_used_tokens=num_used_tokens,
             num_total_tokens=num_total_tokens,
             num_active_tokens=num_active_tokens,
+            num_context_tokens=sum(req.seqlen for req in self.get_running_batch().reqs)
+            + sum(req.seqlen for req in self.get_waiting_queue()),
             num_prealloc_ready_tokens=num_prealloc_ready_tokens,
             max_total_num_tokens=self.max_total_num_tokens,
             max_running_requests=self.max_running_requests,

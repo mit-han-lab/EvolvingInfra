@@ -25,6 +25,7 @@ def _inputs_on_cuda(*args, **kwargs) -> bool:
 class ExpandPrefillCausallyResult(msgspec.Struct):
     seq_lens_casual: torch.Tensor
     req_pool_indices_repeated: torch.Tensor
+    req_slot_indices_repeated: Optional[torch.Tensor] = None
 
 
 class ExpandPrefillCausally:
@@ -95,7 +96,11 @@ def expand_prefill_causally(
     cuda_int32_kwargs = {"dtype": torch.int32, "device": device}
 
     if extend_start_loc is not None:
+        bs = int(req_pool_indices.shape[0])
         repeats = extend_seq_lens.to(torch.int64)
+        req_slot_indices_repeated = torch.repeat_interleave(
+            torch.arange(bs, **cuda_int32_kwargs), repeats, output_size=num_tokens
+        )
         req_pool_indices_repeated = torch.repeat_interleave(
             req_pool_indices, repeats, output_size=num_tokens
         )
@@ -122,12 +127,17 @@ def expand_prefill_causally(
                     req_pool_indices_repeated[-1:].expand(pad_size),
                 )
             )
+            req_slot_indices_repeated = torch.nn.functional.pad(
+                req_slot_indices_repeated, (0, pad_size), value=bs
+            )
         return ExpandPrefillCausallyResult(
             seq_lens_casual=seq_lens_casual,
             req_pool_indices_repeated=req_pool_indices_repeated,
+            req_slot_indices_repeated=req_slot_indices_repeated,
         )
 
     assert seq_lens_cpu is not None and extend_seq_lens_cpu is not None
+    bs = int(req_pool_indices.shape[0])
     seq_lens_casual = torch.empty(num_tokens, **cuda_int32_kwargs)
     idx_to_req_repeated = torch.empty(num_tokens, **cuda_int32_kwargs)
     offset = 0
@@ -139,6 +149,7 @@ def expand_prefill_causally(
 
     assert offset == num_tokens
     req_pool_indices_repeated = req_pool_indices[idx_to_req_repeated]
+    req_slot_indices_repeated = idx_to_req_repeated
 
     if padded_num_tokens is not None and padded_num_tokens > num_tokens:
         pad_size = padded_num_tokens - num_tokens
@@ -151,9 +162,13 @@ def expand_prefill_causally(
                 req_pool_indices_repeated[-1:].expand(pad_size),
             )
         )
+        req_slot_indices_repeated = torch.nn.functional.pad(
+            req_slot_indices_repeated, (0, pad_size), value=bs
+        )
     return ExpandPrefillCausallyResult(
         seq_lens_casual=seq_lens_casual,
         req_pool_indices_repeated=req_pool_indices_repeated,
+        req_slot_indices_repeated=req_slot_indices_repeated,
     )
 
 
@@ -164,6 +179,7 @@ def _expand_prefill_causally_kernel(
     extend_seq_lens_ptr,
     seq_lens_casual_ptr,
     req_pool_repeated_ptr,
+    req_slot_repeated_ptr,
     bs,
     num_tokens,
     total_tokens,
@@ -181,8 +197,11 @@ def _expand_prefill_causally_kernel(
     is_real = offs < num_tokens
     t = tl.where(is_real, offs, 0).to(tl.int32)
     started = (start_locs[None, :] <= t[:, None]) & bmask[None, :]
-    r = tl.sum(started.to(tl.int32), axis=1) - 1
-    r = tl.where(is_real, r, bs - 1).to(tl.int64)
+    r_real = tl.sum(started.to(tl.int32), axis=1) - 1
+    r = tl.where(is_real, r_real, bs - 1).to(tl.int64)
+    # Give trailing padding tokens (offs >= num_tokens) a distinct slot ID `bs`
+    # so 1D ragged indexer MQA never groups seq_len=1 padding rows with real req bs-1.
+    slot_id = tl.where(is_real, r_real, bs).to(tl.int32)
 
     seq_len = tl.load(seq_lens_ptr + r, mask=mask, other=0).to(tl.int32)
     ext = tl.load(extend_seq_lens_ptr + r, mask=mask, other=0).to(tl.int32)
@@ -195,6 +214,7 @@ def _expand_prefill_causally_kernel(
     rp = tl.load(req_pool_ptr + r, mask=mask, other=0)
     tl.store(seq_lens_casual_ptr + offs, causal, mask=mask)
     tl.store(req_pool_repeated_ptr + offs, rp, mask=mask)
+    tl.store(req_slot_repeated_ptr + offs, slot_id, mask=mask)
 
 
 def expand_prefill_causally_triton(
@@ -217,6 +237,9 @@ def expand_prefill_causally_triton(
     req_pool_indices_repeated = torch.empty(
         total_tokens, dtype=req_pool_indices.dtype, device=device
     )
+    req_slot_indices_repeated = torch.empty(
+        total_tokens, dtype=torch.int32, device=device
+    )
     BLOCK = 256
     _expand_prefill_causally_kernel[(triton.cdiv(total_tokens, BLOCK),)](
         req_pool_indices,
@@ -224,6 +247,7 @@ def expand_prefill_causally_triton(
         extend_seq_lens,
         seq_lens_casual,
         req_pool_indices_repeated,
+        req_slot_indices_repeated,
         bs,
         num_tokens,
         total_tokens,
@@ -233,6 +257,7 @@ def expand_prefill_causally_triton(
     return ExpandPrefillCausallyResult(
         seq_lens_casual=seq_lens_casual,
         req_pool_indices_repeated=req_pool_indices_repeated,
+        req_slot_indices_repeated=req_slot_indices_repeated,
     )
 
 

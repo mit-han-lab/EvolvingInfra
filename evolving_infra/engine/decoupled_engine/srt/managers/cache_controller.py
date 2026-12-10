@@ -43,7 +43,12 @@ from decoupled_engine.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
 from decoupled_engine.srt.managers.scheduler_components.phase_timers import timed_phase
-from decoupled_engine.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
+from decoupled_engine.srt.mem_cache.l2_transfer import (
+    L2Transfer,
+    L2TransferEngine,
+    _timing_events_supported,
+)
+from decoupled_engine.srt.mem_cache.write_pacer import WritePacer
 from decoupled_engine.srt.mem_cache.memory_pool import MLATokenToKVPool
 from decoupled_engine.srt.mem_cache.utils import get_storage_hash_str
 from decoupled_engine.srt.runtime_context import get_parallel
@@ -716,6 +721,150 @@ def _settle_digest_check_on() -> bool:
     return bool(envs.SGLANG_HICACHE_SETTLE_DIGEST_CHECK.get())
 
 
+def _async_write_submit_enabled() -> bool:
+    from decoupled_engine.srt.environ import envs
+
+    return bool(envs.SGLANG_OPT_HICACHE_ASYNC_WRITE_SUBMIT.get())
+
+
+def _allocator_uses_transfer_done_event(allocator: Any) -> bool:
+    """True when the allocator records HiCache transfer done events for later
+    stream.wait_event() calls (requires a real device event, not a proxy)."""
+    if allocator is None:
+        return False
+    for obj in (
+        allocator,
+        getattr(allocator, "full_attn_allocator", None),
+        getattr(allocator, "swa_attn_allocator", None),
+        getattr(allocator, "mamba_allocator", None),
+    ):
+        if obj is not None and hasattr(obj, "_hicache_transfer_done_events"):
+            return True
+    return False
+
+
+def _ops_host_rows_sig(ops: List[CacheOperation]) -> int:
+    """host_rows_sig of merged ops without concatenating tensors."""
+    first = last = None
+    for op in ops:
+        idx = op.host_indices
+        if idx is None or getattr(idx, "is_cuda", False):
+            return 0
+        if idx.numel() == 0:
+            continue
+        if first is None:
+            first = int(idx[0])
+        last = int(idx[-1])
+    if first is None:
+        return 0
+    return ((first & _HOST_SIG_MASK) * 1000003 + last + 1) & _HOST_SIG_MASK
+
+
+def _ops_device_span_sig(ops: List[CacheOperation]) -> int:
+    """rows_span_sig of merged ops without concatenating tensors (0 for CUDA)."""
+    lo = hi = None
+    for op in ops:
+        idx = op.device_indices
+        if idx is None or getattr(idx, "is_cuda", False):
+            return 0
+        if idx.numel() == 0:
+            continue
+        cur_lo, cur_hi = int(idx.min()), int(idx.max())
+        lo = cur_lo if lo is None else min(lo, cur_lo)
+        hi = cur_hi if hi is None else max(hi, cur_hi)
+    if lo is None:
+        return 0
+    return span_sig(lo, hi)
+
+
+def _record_ops_stream(ops: List[CacheOperation], stream: Any) -> None:
+    """Protect CUDA index tensors owned by ``ops`` until ``stream`` completes."""
+    if stream is None:
+        return
+    for op in ops:
+        for t in (op.host_indices, op.device_indices):
+            if t is not None and (
+                getattr(t, "is_cuda", False)
+                or getattr(getattr(t, "device", None), "type", None) == "xpu"
+            ):
+                t.record_stream(stream)
+        for pt in op.pool_transfers or ():
+            for t in (pt.host_indices, pt.device_indices):
+                if t is not None and (
+                    getattr(t, "is_cuda", False)
+                    or getattr(getattr(t, "device", None), "type", None) == "xpu"
+                ):
+                    t.record_stream(stream)
+
+
+class _AsyncWriteJob:
+    """Synchronization handle for a write batch submitted on the background
+    write-submit worker thread."""
+
+    __slots__ = ("submitted", "start_event", "finish_event", "error")
+
+    def __init__(self) -> None:
+        self.submitted = threading.Event()
+        self.start_event: Any = None
+        self.finish_event: Any = None
+        self.error: Optional[BaseException] = None
+
+    def complete(self, start_event: Any, finish_event: Any) -> None:
+        self.start_event = start_event
+        self.finish_event = finish_event
+        self.submitted.set()
+
+    def fail(self, error: BaseException) -> None:
+        self.error = error
+        self.submitted.set()
+
+    def ready(self, block: bool) -> bool:
+        if not self.submitted.is_set():
+            if not block:
+                return False
+            self.submitted.wait()
+        if self.error is not None:
+            raise self.error
+        return True
+
+
+class _AsyncWriteEvent:
+    """Device-event proxy backed by an ``_AsyncWriteJob`` (same contract as
+    ``ce_loader.GatedEvent``)."""
+
+    __slots__ = ("_job", "_is_finish")
+
+    def __init__(self, job: _AsyncWriteJob, *, is_finish: bool) -> None:
+        self._job = job
+        self._is_finish = is_finish
+
+    def _unwrap(self) -> Any:
+        return self._job.finish_event if self._is_finish else self._job.start_event
+
+    def query(self) -> bool:
+        return self._job.ready(False) and self._unwrap().query()
+
+    def synchronize(self) -> None:
+        self._job.ready(True)
+        self._unwrap().synchronize()
+
+    def wait(self, stream=None) -> None:
+        self._job.ready(True)
+        self._unwrap().wait(stream)
+
+    def elapsed_time(self, end) -> float:
+        self._job.ready(True)
+        if isinstance(end, _AsyncWriteEvent):
+            end._job.ready(True)
+            end = end._unwrap()
+        return self._unwrap().elapsed_time(end)
+
+    def record(self, stream=None) -> None:
+        raise RuntimeError(
+            "_AsyncWriteEvent is recorded by the async write-submit worker only"
+        )
+
+
 @dataclass
 class PrefetchAck:
     """ACK for prefetch operation.
@@ -920,6 +1069,13 @@ class HiCacheController:
         self.load_fence_stream = None
         self.write_fence_stream = None
         self.ack_write_queue: List[HiCacheAck] = []
+        # Set by enable_write_pacing() (deferred write submit with
+        # SGLANG_HICACHE_WRITE_PACE_BYTES); None: every flush submits whole.
+        self.write_pacer: Optional[WritePacer] = None
+        # SGLANG_OPT_HICACHE_ASYNC_WRITE_SUBMIT: single background worker thread
+        # started lazily on first eligible start_writing().
+        self._async_write_queue: Optional[Queue] = None
+        self._async_write_thread: Optional[threading.Thread] = None
 
         self.l2_transfer_engine = L2TransferEngine(io_backend)
 
@@ -1367,6 +1523,7 @@ class HiCacheController:
         # Reuse detach's queue wakeups and bounded joins, and fail if any
         # storage thread remains alive before clearing shared state.
         self._stop_storage_threads()
+        self._stop_async_write_worker()
 
         self.write_queue.clear()
         self.load_queue.clear()
@@ -1406,6 +1563,7 @@ class HiCacheController:
         """Whether queued or unacknowledged L2 transfers still use device rows."""
         return bool(
             self.write_queue
+            or self.paced_writes_pending()
             or self.load_queue
             or self.ack_write_queue
             or self.ack_load_queue
@@ -1472,6 +1630,9 @@ class HiCacheController:
         ops = self.write_queue if limit is None else self.write_queue[:limit]
         if not ops:
             return
+        if self._can_async_write_submit():
+            self._start_async_write_submit(ops, limit)
+            return
 
         op = CacheOperation.merge_ops(ops)
         host_sig = host_rows_sig(op.host_indices)
@@ -1493,6 +1654,25 @@ class HiCacheController:
         else:
             del self.write_queue[:limit]
 
+        transfers = self._l2_transfers(host_indices, device_indices, pool_transfers)
+        sm_copy = getattr(op, "d2h_sm_copy", False)
+        meta = dict(
+            node_ids=op.node_ids,
+            num_tokens=len(op.device_indices),
+            num_tokens_by_pool=self._num_tokens_by_pool(op),
+            num_bytes=self._transfer_num_bytes(op),
+            host_sig=host_sig,
+            device_sig=device_sig,
+            device_span=device_span,
+        )
+        if self.write_pacer is not None:
+            # Submitted in slices by pump_writes(), acked after the last one.
+            self.write_pacer.enqueue(meta, transfers, sm_copy)
+            return
+        completion = self._submit_write(transfers, sm_copy)
+        self._ack_write(meta, completion, completion)
+
+    def _submit_write(self, transfers: list[L2Transfer], sm_copy: bool):
         if self.write_fence_stream is not None:
             # The copy may read KV a forward is still writing: under overlap
             # scheduling a finished request is cached while the next forward
@@ -1501,30 +1681,215 @@ class HiCacheController:
             self.l2_transfer_engine.device_to_host_stream.wait_stream(
                 self.write_fence_stream
             )
-
         completion = self.l2_transfer_engine.submit_device_to_host(
-            self._l2_transfers(host_indices, device_indices, pool_transfers),
-            sm_copy=getattr(op, "d2h_sm_copy", False),
+            transfers, sm_copy=sm_copy
         )
-
         self.mem_pool_device_allocator.set_hicache_transfer_done_event(
             (id(self), "write"), completion.finish_event
         )
+        return completion
 
+    def _ack_write(self, meta: dict, first, last) -> None:
+        """The write ack of a merged op whose copies started with ``first``'s
+        submission and end with ``last``'s."""
         self.ack_write_queue.append(
             HiCacheAck(
-                start_event=completion.start_event,
-                finish_event=completion.finish_event,
-                node_ids=op.node_ids,
-                num_tokens=len(op.device_indices),
-                timing_enabled=completion.timing_enabled,
-                num_tokens_by_pool=self._num_tokens_by_pool(op),
-                num_bytes=self._transfer_num_bytes(op),
-                host_sig=host_sig,
-                device_sig=device_sig,
-                device_span=device_span,
+                start_event=first.start_event,
+                finish_event=last.finish_event,
+                timing_enabled=first.timing_enabled,
+                **meta,
             )
         )
+
+    def enable_write_pacing(self, bytes_per_pass: int, backlog_bytes: int = 0) -> None:
+        """Copy write-throughs in slices over several flushes (WritePacer).
+        Only a loop that calls pump_writes() after every flush turns it on."""
+        self.write_pacer = WritePacer(
+            bytes_per_pass, backlog_bytes, self._submit_write, self._ack_write
+        )
+
+    def pump_writes(self) -> int:
+        """Submit this pass's share of the paced write copies (no-op unpaced)."""
+        if self.write_pacer is None:
+            return 0
+        return self.write_pacer.pump()
+
+    def drain_writes(self) -> int:
+        """Submit every paced write copy now and wait for any queued async
+        write submissions to be enqueued on the device stream."""
+        drained = 0
+        if self.write_pacer is not None:
+            drained = self.write_pacer.drain()
+        self.wait_pending_async_writes()
+        return drained
+
+    def _can_async_write_submit(self) -> bool:
+        return (
+            _async_write_submit_enabled()
+            and self.write_pacer is None
+            and self.write_policy != "write_back"
+            and self.io_backend != "direct"
+            and not _settle_digest_check_on()
+            and not getattr(self, "is_kv_sharded", False)
+            and not _allocator_uses_transfer_done_event(
+                getattr(self, "mem_pool_device_allocator", None)
+            )
+        )
+
+    def _meta_for_ops(self, ops: List[CacheOperation]) -> dict:
+        node_ids: List[int] = []
+        num_tokens = 0
+        num_bytes = 0
+        tokens_by_pool: dict[str, int] = {}
+        for op in ops:
+            node_ids.extend(op.node_ids)
+            num_tokens += len(op.device_indices)
+            num_bytes += self._transfer_num_bytes(op)
+            for pool_name, count in self._num_tokens_by_pool(op).items():
+                tokens_by_pool[pool_name] = tokens_by_pool.get(pool_name, 0) + count
+        return dict(
+            node_ids=node_ids,
+            num_tokens=num_tokens,
+            num_tokens_by_pool=tokens_by_pool,
+            num_bytes=num_bytes,
+            host_sig=_ops_host_rows_sig(ops),
+            device_sig=_ops_device_span_sig(ops),
+            device_span=None,
+        )
+
+    def _ensure_async_write_worker(self) -> Queue:
+        queue = getattr(self, "_async_write_queue", None)
+        thread = getattr(self, "_async_write_thread", None)
+        if queue is None or thread is None or not thread.is_alive():
+            queue = Queue()
+            self._async_write_queue = queue
+            thread = threading.Thread(
+                target=self._async_write_worker_loop,
+                args=(queue,),
+                name="hicache-async-write-submit",
+                daemon=True,
+            )
+            self._async_write_thread = thread
+            thread.start()
+        return queue
+
+    def _start_async_write_submit(
+        self, ops: List[CacheOperation], limit: Optional[int]
+    ) -> None:
+        batch_ops = list(ops)
+        if limit is None:
+            self.write_queue.clear()
+        else:
+            del self.write_queue[:limit]
+
+        d2h_stream = getattr(self.l2_transfer_engine, "device_to_host_stream", None)
+        caller_event = None
+        fence_event = None
+        if d2h_stream is not None:
+            caller_event = device_module.Event()
+            caller_event.record()
+            if self.write_fence_stream is not None:
+                fence_event = device_module.Event()
+                fence_event.record(self.write_fence_stream)
+            _record_ops_stream(batch_ops, d2h_stream)
+
+        meta = self._meta_for_ops(batch_ops)
+        timing_enabled = (
+            _timing_events_supported() if d2h_stream is not None else False
+        )
+        job = _AsyncWriteJob()
+        self.ack_write_queue.append(
+            HiCacheAck(
+                start_event=_AsyncWriteEvent(job, is_finish=False),
+                finish_event=_AsyncWriteEvent(job, is_finish=True),
+                timing_enabled=timing_enabled,
+                **meta,
+            )
+        )
+        queue = self._ensure_async_write_worker()
+        queue.put((batch_ops, caller_event, fence_event, job))
+
+    def _async_write_worker_loop(self, queue: Queue) -> None:
+        device = getattr(self, "device", None)
+        if device is not None:
+            try:
+                if torch.device(device).type == "cuda":
+                    device_module.set_device(device)
+            except Exception:  # noqa: BLE001 - CPU or fake device in unit tests
+                pass
+        while True:
+            item = queue.get()
+            try:
+                if item is None:
+                    return
+                batch_ops, caller_event, fence_event, job = item
+                try:
+                    d2h_stream = getattr(
+                        self.l2_transfer_engine, "device_to_host_stream", None
+                    )
+                    if d2h_stream is not None:
+                        with device_module.stream(d2h_stream):
+                            if caller_event is not None:
+                                caller_event.wait(d2h_stream)
+                            if fence_event is not None:
+                                fence_event.wait(d2h_stream)
+                            op = CacheOperation.merge_ops(batch_ops)
+                            host_indices, device_indices, pool_transfers = (
+                                self._move_write_operation(op)
+                            )
+                            transfers = self._l2_transfers(
+                                host_indices, device_indices, pool_transfers
+                            )
+                            sm_copy = getattr(op, "d2h_sm_copy", False)
+                            if isinstance(self.l2_transfer_engine, L2TransferEngine):
+                                completion = (
+                                    self.l2_transfer_engine.submit_device_to_host(
+                                        transfers,
+                                        sm_copy=sm_copy,
+                                        start_event=caller_event,
+                                    )
+                                )
+                            else:
+                                completion = (
+                                    self.l2_transfer_engine.submit_device_to_host(
+                                        transfers, sm_copy=sm_copy
+                                    )
+                                )
+                    else:
+                        op = CacheOperation.merge_ops(batch_ops)
+                        host_indices, device_indices, pool_transfers = (
+                            self._move_write_operation(op)
+                        )
+                        transfers = self._l2_transfers(
+                            host_indices, device_indices, pool_transfers
+                        )
+                        sm_copy = getattr(op, "d2h_sm_copy", False)
+                        completion = self.l2_transfer_engine.submit_device_to_host(
+                            transfers, sm_copy=sm_copy
+                        )
+                    job.complete(completion.start_event, completion.finish_event)
+                except BaseException as exc:  # noqa: BLE001 - fail-fast via ack proxy
+                    logger.exception("Async HiCache write submission failed")
+                    job.fail(exc)
+            finally:
+                queue.task_done()
+
+    def wait_pending_async_writes(self) -> None:
+        queue = getattr(self, "_async_write_queue", None)
+        if queue is not None:
+            queue.join()
+
+    def _stop_async_write_worker(self) -> None:
+        queue = getattr(self, "_async_write_queue", None)
+        thread = getattr(self, "_async_write_thread", None)
+        if queue is not None and thread is not None and thread.is_alive():
+            queue.put(None)
+            thread.join(timeout=30.0)
+        self._async_write_queue = None
+        self._async_write_thread = None
+
+    def paced_writes_pending(self) -> int:
+        return 0 if self.write_pacer is None else len(self.write_pacer)
 
     def _transfer_num_bytes(self, op: CacheOperation) -> int:
         return len(op.device_indices) * self.mem_pool_host.size_per_token
@@ -1567,7 +1932,23 @@ class HiCacheController:
         # move indices to GPU if using kernels, to host if using direct indexing
         if self.io_backend == "kernel":
             if not host_indices.is_cuda:
-                host_indices = host_indices.to(self.device, non_blocking=True)
+                from decoupled_engine.srt.mem_cache.pool_host.common import (
+                    PinnedH2DStagingRing,
+                    async_load_indices_enabled,
+                )
+
+                if async_load_indices_enabled():
+                    ring = getattr(self, "_pinned_h2d_ring", None)
+                    if ring is None:
+                        ring = PinnedH2DStagingRing()
+                        self._pinned_h2d_ring = ring
+                    host_indices = ring.copy_to_device(
+                        host_indices,
+                        self.device,
+                        stream=getattr(self, "_load_index_stream", None),
+                    )
+                else:
+                    host_indices = host_indices.to(self.device, non_blocking=True)
             return host_indices, device_indices
         elif self.io_backend == "direct":
             if self.mem_pool_host.layout == "layer_first":
@@ -1694,10 +2075,30 @@ class HiCacheController:
     def _shared_loader(self):
         return getattr(getattr(self, "host_dedup", None), "loader", None)
 
-    def _move_load_op_indices(self, op):
+    def _move_load_op_indices(self, op, *, stream=None):
         """_move_op_indices for loads; with the shared loader, device indices
         stay on the GPU (the loader thread moves them)."""
         if self._shared_loader() is None:
+            from decoupled_engine.srt.mem_cache.pool_host.common import (
+                async_load_indices_enabled,
+            )
+
+            if self.io_backend == "kernel" and async_load_indices_enabled():
+                prev_stream = getattr(self, "_load_index_stream", None)
+                h2d = (
+                    stream
+                    if stream is not None
+                    else getattr(
+                        getattr(self, "l2_transfer_engine", None),
+                        "host_to_device_stream",
+                        None,
+                    )
+                )
+                self._load_index_stream = h2d
+                try:
+                    return self._move_op_indices(op)
+                finally:
+                    self._load_index_stream = prev_stream
             return self._move_op_indices(op)
         self._loader_moves_device_indices = True
         try:
@@ -1914,15 +2315,17 @@ class HiCacheController:
         if len(self.load_queue) == 0:
             return None
         op = CacheOperation.merge_ops(self.load_queue)
-        host_indices, device_indices, pool_transfers = self._move_load_op_indices(op)
-        self.load_queue.clear()
-        start_event = device_module.Event()
-        start_event.record()
         h2d = (
             stream
             if stream is not None
             else self.l2_transfer_engine.host_to_device_stream
         )
+        host_indices, device_indices, pool_transfers = self._move_load_op_indices(
+            op, stream=h2d
+        )
+        self.load_queue.clear()
+        start_event = device_module.Event()
+        start_event.record()
         q3 = self._q3_load(op)
         if self.load_fence_stream is not None and not q3:
             # Reclaimed pages may still be written by the in-flight forward.
@@ -2086,11 +2489,14 @@ class HiCacheController:
         ]
         all_success = True
         completed_pages = 0
+        # A pull bound at issue whose synced hit is below the threshold reads
+        # nothing but still ACKs every batch.
+        declined = getattr(operation, "reads_declined", False)
         for i in range(0, len(operation.hash_value), STORAGE_BATCH_SIZE):
             # When an error is occurred, we should keep looping and produce the same number of
             # PrefetchAck as other ranks do, because prefetch_sync_thread (i.e. consumer of
             # prefetch_sync_queue) perform reduce on the results.  This is so tricky.
-            if all_success and operation.is_terminated():
+            if all_success and (declined or operation.is_terminated()):
                 all_success = False
                 # Let lease-based backends give the owner its pins back now
                 # instead of waiting for TTL expiry (peer_kv).
@@ -2322,6 +2728,25 @@ class HiCacheController:
                 hash_value, storage_hit_count = self._synchronize_storage_hit(
                     operation, hash_value, storage_hit_count
                 )
+                bound_at_issue = getattr(operation, "pulled_at_issue", False)
+                if bound_at_issue:
+                    # SGLANG_PEER_PULL_ALLOC_AT_ISSUE: read at most what the
+                    # pages bound at issue hold (the same on every rank), and
+                    # nothing for a hit below the threshold, which the hit
+                    # drain then revokes. Only the IO thread reads this flag:
+                    # termination stays the scheduler's, at rank-agreed points.
+                    storage_hit_count = min(
+                        storage_hit_count, len(operation.host_indices)
+                    )
+                    storage_hit_count -= storage_hit_count % self.page_size
+                    operation.reads_declined = (
+                        storage_hit_count < self.prefetch_threshold
+                    )
+                read_count = (
+                    0
+                    if bound_at_issue and operation.reads_declined
+                    else storage_hit_count
+                )
 
                 # Lease-based backends (peer_kv): tell the backend what will
                 # actually be fetched after the TP MIN so a rank that was
@@ -2340,7 +2765,7 @@ class HiCacheController:
                             options["attempt_id"] = operation.prefetch_attempt_id
                         reconcile(
                             operation.request_id,
-                            storage_hit_count // self.page_size,
+                            read_count // self.page_size,
                             **options,
                         )
                     except Exception:
@@ -2358,7 +2783,14 @@ class HiCacheController:
                     # F3: the LOOKUP phase ends here (after the TP sync); the
                     # timeout's per-page clock starts now.
                     operation.hit_known_at = time.monotonic()
+                if bound_at_issue:
+                    operation.hit_synced = True
                 self.prefetch_hit_queue.put(operation)
+                if bound_at_issue:
+                    # The IO thread takes it now, not at the next hit drain.
+                    # After the hit item: a drain counts the ACK queue first,
+                    # so it never takes this operation's ACK before its hit.
+                    self.prefetch_buffer.put(operation)
             finally:
                 prefetch_queue.task_done()
 

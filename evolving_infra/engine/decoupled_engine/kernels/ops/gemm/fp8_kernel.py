@@ -760,13 +760,19 @@ def w8a8_mxfp8_matmul_deepgemm(
     As: torch.Tensor,
     Bs: torch.Tensor,
     output_dtype: torch.dtype,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     assert A.is_contiguous() and B.is_contiguous()
     assert output_dtype == torch.bfloat16 and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
 
     M = A.numel() // A.shape[-1]
     N, K = B.shape
-    C = A.new_empty(A.shape[:-1] + (N,), dtype=output_dtype)
+    out_shape = A.shape[:-1] + (N,)
+    if out is not None:
+        assert out.shape == out_shape and out.dtype == output_dtype and out.is_contiguous()
+        C = out
+    else:
+        C = A.new_empty(out_shape, dtype=output_dtype)
 
     deep_gemm_mxfp8_fp8_bf16_nt(A, As, B, Bs, C)
 

@@ -308,6 +308,49 @@ def validate_deepseek_v41_encoder_replay_budget(server_args: ServerArgs) -> None
         )
 
 
+def resolve_swa_branch_replay(server_args: ServerArgs) -> None:
+    """--enable-swa-branch-replay on DeepSeek-V4.1: on by default where the radix
+    tree owns paged SWA and every prefill attention path (paged, the sparse
+    FlashMLA prefill, the decoder tails) floors a request's SWA window at its
+    swa_valid_start. The floor covers every per-position state the tree drops
+    with SWA only when no layer keeps a compressor state in SWA pages (ratios 4
+    and 128 do). The radix cache can still keep the mode off and log why
+    (UnifiedRadixCache._resolve_swa_branch_replay)."""
+    cfg = resolving_view(server_args)
+    model_config = model_config_of(server_args)
+    text_config = getattr(model_config, "hf_text_config", model_config.hf_config)
+    ratios = set(getattr(text_config, "compress_ratios", ()) or ())
+    incompatible = (
+        # The tree does not own a request window's SWA, so it never gates a match.
+        ("--enable-encoder-swa-bounded-replay", cfg.enable_encoder_swa_bounded_replay),
+        ("a radix cache that is disabled", cfg.disable_radix_cache),
+        # The ROCm backend builds its own SWA window metadata.
+        ("hardware other than CUDA", not get_platform().is_cuda),
+        # TRT-LLM's sparse MLA reads a fixed SWA length per row.
+        ("--dsv4-attn-backend trtllm", cfg.dsv4_attn_backend == "trtllm"),
+        ("context parallelism", cfg.enable_prefill_cp or cfg.attn_cp_size > 1),
+        # A PD decode server never prefills a matched prompt.
+        ("PD decode", cfg.disaggregation_mode == "decode"),
+        ("compress ratios 4 or 128", bool(ratios & {4, 128})),
+    )
+    if cfg.enable_swa_branch_replay:
+        for feature, enabled in incompatible:
+            if enabled:
+                raise ValueError(
+                    f"--enable-swa-branch-replay does not support {feature}"
+                )
+        return
+    if cfg.enable_swa_branch_replay is False:
+        return
+    enabled = not any(enabled for _, enabled in incompatible)
+    declare_resolution(
+        server_args,
+        "validate_deepseek_v41_features",
+        enable_swa_branch_replay=enabled,
+    )
+    logger.info("DeepSeek-V4.1 SWA branch replay resolved to %s", enabled)
+
+
 def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
     from decoupled_engine.srt.layers.attention.dsv4.unified_kv_gate import (
         is_unified_kv_triton,
@@ -396,7 +439,9 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
     if cfg.disaggregation_mode != "null" and cfg.speculative_algorithm is not None:
         from decoupled_engine.srt.speculative.ragged_verify import (
             RaggedVerifyMode,
+            online_mtp_varlen_enabled,
             read_ragged_verify_mode,
+            rp_topt_zero_lag_enabled,
         )
 
         # CP size may still be implicit here; validate_deepseek_v4_cp resolves it.
@@ -405,8 +450,15 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             and cfg.enable_prefill_cp
             and cfg.cp_strategy == "interleave"
         )
+        supported_ragged_decode = (
+            cfg.disaggregation_mode in ("decode", "symmetric")
+            and (rp_topt_zero_lag_enabled() or online_mtp_varlen_enabled())
+        )
         if (
-            read_ragged_verify_mode() is not RaggedVerifyMode.STATIC
+            (
+                read_ragged_verify_mode() is not RaggedVerifyMode.STATIC
+                and not supported_ragged_decode
+            )
             or cfg.disaggregation_transfer_backend not in ("mooncake", "nixl")
             or (
                 (cfg.enable_prefill_cp or cfg.attn_cp_size != 1)
@@ -421,6 +473,8 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 "DP attention is supported when "
                 "both servers use the same block size and target/draft KV layout."
             )
+
+    resolve_swa_branch_replay(server_args)
 
     incompatible = (
         (

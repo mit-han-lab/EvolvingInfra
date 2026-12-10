@@ -1,5 +1,7 @@
 """Collapse the hyper-connection streams and normalize the sublayer input."""
 
+from typing import Optional
+
 import torch
 import triton
 import triton.language as tl
@@ -115,9 +117,10 @@ def _hc_combine_norm_mxfp8_kernel(
     )
 
 
-def _parts_for(k: int) -> int:
-    # Row splits: recomputing the statistic beats running 6 CTAs on 148 SMs.
-    parts = 4
+def _parts_for(k: int, m: Optional[int] = None) -> int:
+    # Row splits: recomputing the statistic beats running 6 CTAs on 148 SMs,
+    # while large decode/verify batches already saturate SMs with 1 CTA/row.
+    parts = 4 if (m is None or m <= 8) else (2 if m <= 48 else 1)
     while parts > 1 and (k % (parts * 32)):
         parts //= 2
     return parts
@@ -132,15 +135,21 @@ def _alloc(m, k, device):
 
 
 def hc_combine_norm_mxfp8(
-    x: torch.Tensor, pre: torch.Tensor, weight: torch.Tensor, eps: float
+    x: torch.Tensor,
+    pre: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    *,
+    allow_multi_tile: bool = False,
 ):
     """Four-stream combine + RMSNorm returning ``(y_bf16, y_q, y_sf)``."""
     m = x.shape[0]
-    assert m <= 128, "the MXFP8 scale swizzle addresses a single 128-row tile"
+    if not allow_multi_tile:
+        assert m <= 128, "the MXFP8 scale swizzle addresses a single 128-row tile"
     k = x.shape[1] // 4
     y = torch.empty((m, k), dtype=x.dtype, device=x.device)
     q, s = _alloc(m, k, x.device)
-    parts = _parts_for(k)
+    parts = _parts_for(k, m if allow_multi_tile else None)
     _hc_combine_norm_mxfp8_kernel[(m, parts)](
         x,
         pre,

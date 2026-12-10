@@ -692,7 +692,7 @@ def _row_argmax(logits: torch.Tensor, fused: bool = False) -> torch.Tensor:
         fused
         and logits.is_cuda
         and logits.dim() == 2
-        and logits.dtype == torch.float32
+        and logits.dtype in (torch.float32, torch.bfloat16)
         and logits.stride(1) == 1
         and (
             logits.shape[0] <= 64

@@ -1,10 +1,14 @@
+# Adapted from SGLang python/sglang/srt/model_executor/model_runner_components/moe_ep_setup.py (commit 297e54fd10), modified for evolving-infra.
 from __future__ import annotations
 
 import logging
 from typing import TYPE_CHECKING
 
 from decoupled_engine.srt.environ import envs
-from decoupled_engine.srt.eplb.expert_location import get_global_expert_location_metadata
+from decoupled_engine.srt.eplb.expert_location import (
+    get_global_expert_location_metadata,
+    num_physical_routed_experts,
+)
 from decoupled_engine.srt.eplb.lplb_solver import (
     LPLBSolver,
     assert_lplb_supported_model,
@@ -17,7 +21,7 @@ from decoupled_engine.srt.layers.moe.topk import (
     fused_shared_expert_weight,
     is_routed_scaling_factor_fused_in_topk,
 )
-from decoupled_engine.srt.runtime_context import get_exec, get_parallel
+from decoupled_engine.srt.runtime_context import get_parallel
 from decoupled_engine.srt.utils import get_bool_env_var, is_hip, log_info_on_rank0
 
 if TYPE_CHECKING:
@@ -51,9 +55,7 @@ def prepare_moe_topk(*, model, model_config: ModelConfig) -> None:
         # Static EPLB remaps TopK ids to physical expert ids before Waterfill.
         # Redundant experts therefore need to be included in the per-rank
         # expert count used for Waterfill's shared-expert slot remapping.
-        num_physical_routed_experts = (
-            num_routed_experts + get_exec().moe.ep_num_redundant_experts
-        )
+        num_physical_routed = num_physical_routed_experts(num_routed_experts)
         if isinstance(module, TopK):
             routed_scaling_factor = module.topk_config.routed_scaling_factor
             fused_in_topk = is_routed_scaling_factor_fused_in_topk(module.topk_config)
@@ -61,7 +63,7 @@ def prepare_moe_topk(*, model, model_config: ModelConfig) -> None:
             routed_scaling_factor = module.routed_scaling_factor
             fused_in_topk = module.apply_routed_scaling_factor_on_output
         module.waterfill_balancer = balancer_cls(
-            num_routed_experts=num_physical_routed_experts,
+            num_routed_experts=num_physical_routed,
             world_size=parallel.moe_ep_size,
             rank=parallel.moe_ep_rank,
             layer_id=module.layer_id,

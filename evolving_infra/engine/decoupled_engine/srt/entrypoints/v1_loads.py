@@ -18,10 +18,12 @@ This module provides the /v1/loads endpoint which returns detailed scheduler
 metrics for load balancing, monitoring, and capacity planning.
 """
 
+import asyncio
 import time
 from datetime import datetime, timezone
 from functools import lru_cache
 from typing import Optional
+from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import Response
@@ -114,6 +116,27 @@ async def get_loads(
         JSON response with timestamp, version, accelerator metadata, and
         per-DP-rank loads
     """
+    from decoupled_engine.srt.entrypoints.remote_frontend import (
+        fetch_node0_loads,
+        node0_url,
+    )
+
+    if node0_url() is not None:
+        # A remote frontend (entrypoints/remote_frontend.py): the loads are node 0's.
+        query = urlencode(
+            {
+                key: value
+                for key, value in (
+                    ("dp_rank", dp_rank),
+                    ("include", include),
+                    ("format", format),
+                )
+                if value is not None
+            }
+        )
+        status, content_type, body = await asyncio.to_thread(fetch_node0_loads, query)
+        return Response(content=body, media_type=content_type, status_code=status)
+
     include_list = [s.strip() for s in include.split(",")] if include else None
 
     start = time.perf_counter()

@@ -51,8 +51,10 @@ from decoupled_engine.srt.arg_groups.validation_hook import (
     validate_standard_mps_server_args,
 )
 from decoupled_engine.srt.environ import envs
-from decoupled_engine.srt.hardware_backend.mlx.runtime import use_mlx
-from decoupled_engine.srt.hardware_backend.mps.runtime import validate_mps_runtime
+def use_mlx() -> bool:
+    return False
+def validate_mps_runtime(*_args, **_kwargs):
+    return None
 from decoupled_engine.srt.runtime_context import (
     attn_dp_enabled_of,
     get_platform,
@@ -684,10 +686,18 @@ class EiMemory(msgspec.Struct):
         "one-sided RDMA reads. Requires --enable-hierarchical-cache and the "
         "unified radix cache path with peer-enabled host pools (DeepSeek-V4 or DSA).",
     ] = False
+    disable_peer_kv: A[
+        bool,
+        "Run neither the PeerKVServicer nor the peer_kv reader: the symmetric "
+        "preset turns neither on, and --enable-peer-kv-servicer is refused. For "
+        "a worker that never prefills a P-leg (a static split's decode worker): "
+        "no pull reads its host tier and it pulls nothing.",
+    ] = False
     peer_kv_servicer_port: A[
         int,
         "Base TCP port for the PeerKVServicer's ZMQ REP listener; each TP rank "
-        "binds base_port + attn_tp_rank.",
+        "binds base_port + its TP rank (one port per GPU; under DP attention one "
+        "servicer per DP rank and attention-TP rank).",
     ] = 18100
     enable_peer_kv_gpu_export: A[
         bool,
@@ -1171,6 +1181,28 @@ ZMQ_TCP_PORT_DELTA = 233
 DP_ATTENTION_HANDSHAKE_PORT_DELTA = 13
 
 
+def direct_dp_detokenizer_enabled(server_args: ServerArgs) -> bool:
+    """Return True when DP-attention ranks push outputs directly to per-worker
+    detokenizer TCP endpoints instead of routing through MultiDetokenizerRouter."""
+    if not envs.SGLANG_DIRECT_DP_DETOKENIZER.get():
+        return False
+    cfg = resolving_view(server_args)
+    if not attn_dp_enabled_of(cfg):
+        return False
+    num_detok = server_args.detokenizer_worker_num
+    if num_detok <= 1 or num_detok > num_dp_ranks_of(cfg):
+        return False
+    if ep_joiner_of(cfg) or server_args.elastic_ep_backend is not None:
+        return False
+    if (
+        envs.SGLANG_RUST_SERVER.get()
+        or server_args.skip_tokenizer_init
+        or server_args.use_ray
+    ):
+        return False
+    return True
+
+
 @dataclasses.dataclass
 class PortArgs:
     # The ipc filename for tokenizer to receive inputs from detokenizer (zmq)
@@ -1202,6 +1234,15 @@ class PortArgs:
     # Stable token shared by all processes in one server instance, used to
     # derive the /dev/shm path for load snapshots.
     instance_id: str = ""
+
+    # zmq address of node 0's MultiTokenizerRouter for tokenizer workers on
+    # other hosts (SGLANG_REMOTE_FRONTENDS, dp-attention TCP mode only); empty
+    # when off.
+    tokenizer_worker_tcp_name: str = ""
+
+    # Direct per-worker detokenizer TCP endpoints on node 0
+    # (SGLANG_DIRECT_DP_DETOKENIZER, dp-attention TCP mode only); empty when off.
+    detokenizer_ipc_names: tuple[str, ...] = ()
 
     @staticmethod
     def init_new(
@@ -1274,7 +1315,17 @@ class PortArgs:
             # every init_new call agrees, decrementing below dist_init_port on
             # overflow.
             is_rust_server = envs.SGLANG_RUST_SERVER.get()
+            # A remote frontend (entrypoints/remote_frontend.py) runs on another
+            # host: it derives the same endpoints but binds none of them, so the
+            # availability checks below (of this host's ports) do not apply.
+            in_remote_frontend = bool(envs.SGLANG_REMOTE_FRONTEND_OF.get())
+            remote_frontends = (
+                (envs.SGLANG_REMOTE_FRONTENDS.get() or in_remote_frontend)
+                and server_args.tokenizer_worker_num > 1
+                and not is_rust_server
+            )
             NUM_DERIVED_PORTS = 6 if not is_rust_server else 6 + num_dp_ranks_of(cfg)
+            NUM_DERIVED_PORTS += 1 if remote_frontends else 0
             if ep_scale_joiner_of(resolving_view(server_args)):
                 port_base = server_args.port + ZMQ_TCP_PORT_DELTA
                 if port_base + NUM_DERIVED_PORTS > 65535:
@@ -1288,6 +1339,31 @@ class PortArgs:
             rpc_port = port_base + 2
             metrics_port = port_base + 3
             load_collector_port = port_base + 5
+            # port_base + 6: remote tokenizer workers (the Rust server's per-rank
+            # slots, which would take it, never run with a Python frontend).
+            tokenizer_worker_tcp_port = port_base + 6
+            direct_dp_detok = direct_dp_detokenizer_enabled(server_args)
+            if direct_dp_detok:
+                num_detok = server_args.detokenizer_worker_num
+                if (
+                    dist_init_port
+                    + DP_ATTENTION_HANDSHAKE_PORT_DELTA
+                    + (num_detok - 1)
+                    <= 65535
+                ):
+                    extra_detokenizer_ports = tuple(
+                        dist_init_port + DP_ATTENTION_HANDSHAKE_PORT_DELTA + i
+                        for i in range(1, num_detok)
+                    )
+                else:
+                    below = min(port_base, dist_init_port)
+                    extra_detokenizer_ports = tuple(
+                        below - i for i in range(1, num_detok)
+                    )
+                detokenizer_ports = (detokenizer_port, *extra_detokenizer_ports)
+            else:
+                extra_detokenizer_ports = ()
+                detokenizer_ports = ()
             if dp_rank is None:
                 # TokenizerManager to DataParallelController
                 scheduler_input_port = port_base + 4
@@ -1308,20 +1384,26 @@ class PortArgs:
                 envs.SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE.get()
             )
             try:
-                if dp_rank is None:
+                if dp_rank is None and not in_remote_frontend:
                     if not (is_joiner or dist_init_overridden):
                         wait_port_available(dist_init_port, "dist_init_port")
                     wait_port_available(port_base, "port_base")
                     wait_port_available(detokenizer_port, "detokenizer_port")
+                    for idx, extra_port in enumerate(extra_detokenizer_ports, start=1):
+                        wait_port_available(extra_port, f"detokenizer_port_{idx}")
                     if not dist_init_overridden:
                         wait_port_available(nccl_port, "nccl_port")
                     wait_port_available(rpc_port, "rpc_port")
                     wait_port_available(metrics_port, "metrics_port")
                     if server_args.nnodes > 1:
                         wait_port_available(load_collector_port, "load_collector_port")
+                    if remote_frontends:
+                        wait_port_available(
+                            tokenizer_worker_tcp_port, "tokenizer_worker_tcp_port"
+                        )
                 # Check scheduler_input_port only for dp.
                 # Skip check when using worker_ports since the port is already bound by our ZMQ socket
-                if dp_rank is None or worker_ports is None:
+                if not in_remote_frontend and (dp_rank is None or worker_ports is None):
                     wait_port_available(scheduler_input_port, "scheduler_input_port")
             except ValueError:
                 logger.exception(
@@ -1329,14 +1411,24 @@ class PortArgs:
                 )
                 raise
 
+            detokenizer_ipc_names = tuple(
+                NetworkAddress(dist_init_host, p).to_tcp() for p in detokenizer_ports
+            )
+            if direct_dp_detok and dp_rank is not None:
+                selected_detokenizer_ipc = detokenizer_ipc_names[
+                    dp_rank % len(detokenizer_ipc_names)
+                ]
+            else:
+                selected_detokenizer_ipc = NetworkAddress(
+                    dist_init_host, detokenizer_port
+                ).to_tcp()
+
             return PortArgs(
                 tokenizer_ipc_name=NetworkAddress(dist_init_host, port_base).to_tcp(),
                 scheduler_input_ipc_name=NetworkAddress(
                     dist_init_host, scheduler_input_port
                 ).to_tcp(),
-                detokenizer_ipc_name=NetworkAddress(
-                    dist_init_host, detokenizer_port
-                ).to_tcp(),
+                detokenizer_ipc_name=selected_detokenizer_ipc,
                 nccl_port=nccl_port,
                 rpc_ipc_name=NetworkAddress(dist_init_host, rpc_port).to_tcp(),
                 metrics_ipc_name=NetworkAddress(dist_init_host, metrics_port).to_tcp(),
@@ -1346,4 +1438,10 @@ class PortArgs:
                     dist_init_host, load_collector_port
                 ).to_tcp(),
                 instance_id=instance_id,
+                tokenizer_worker_tcp_name=(
+                    NetworkAddress(dist_init_host, tokenizer_worker_tcp_port).to_tcp()
+                    if remote_frontends
+                    else ""
+                ),
+                detokenizer_ipc_names=detokenizer_ipc_names,
             )
