@@ -8,6 +8,7 @@ GLM-5.2 on these hosts, following `skills/deploy-stack/SKILL.md`".
 | Skill | Use it to | Changes in the repository | Outside the repository |
 |---|---|---|---|
 | [`deploy-stack`](deploy-stack/SKILL.md) | install and start Evolving Infra on one host or several, including a model or GPU without an example | configs under `examples/` | starts GPU processes or a Slurm job |
+| [`launch-dsv41-flash-gb300`](launch-dsv41-flash-gb300/SKILL.md) | launch and verify DeepSeek-V4.1-Flash on GB300 NVL72 with Mooncake Shared L2, Symmetric P:D (`5P:7D`/`6P:6D`/`7P:5D`), and SpecPilot | optional split overlay under `examples/gb300/` | starts a multi-node GB300 stack or Slurm job |
 | [`connect-agent`](connect-agent/SKILL.md) | connect an agent or agent framework to a running stack: identity on every request, the prepared path under the planner, ending branches | nothing | edits the agent's code |
 | [`connect-harness`](connect-harness/SKILL.md) | run Pi, Claude Code or Codex on a running stack: tool-call parsers, the translator for Claude Code and Codex, one prompt and one tool call | nothing | starts a local translator for Claude Code and Codex |
 | [`add-harness`](add-harness/SKILL.md) | add a launch script for another agent harness (OpenCode, Aider, ...): which API it sends, how to set its provider per process, one prompt and one tool call | `examples/agents/<harness>.sh` and a row in its README | runs the harness against the stack |
