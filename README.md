@@ -23,6 +23,9 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License"></a>
 </p>
 
+> [!IMPORTANT]
+> **DeepSeek-V4.1-Flash on 48×GB300 NVL72:** On real Claude Code agent traces (`c=7040`, same-rack verified, 0 errors), Evolving Infra outperforms disk-backed **DeepInfer** (`48×Gen5 NVMe SSD`) by **3.10× Strict SLO Goodput** (`8,921` vs `2,875 tok/s/GPU` at `TTFT ≤ 5s, TPOT ≤ 40ms`), **5.67× faster TTFT** (`0.97s` vs `5.48s`, `-82.4%`), **-31.0% mean E2E latency** (`7.65s` vs `11.08s`), and **+17.3%–18.4% peak output throughput** (`9,670–9,764` vs `8,247 tok/s/GPU`), powered by Unified Shared L2 (`5.5 TB` GPUDirect RDMA), Symmetric Dynamic P:D (`7P:5D`/`5P:7D`, zero weight movement), and SpecPilot (`γ=6`).
+
 > [!TIP]
 > **This is an agent-native repository.** Use your coding agent (Claude Code, Codex, ...) to
 > understand, deploy, benchmark and develop Evolving Infra. It reads [`AGENTS.md`](AGENTS.md) for
