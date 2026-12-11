@@ -267,7 +267,8 @@ def _is_fake_transfer(req: Req) -> bool:
 
 
 def _apply_metadata_gate(polls, decode_reqs, metadata_buffers) -> None:
-    """Downgrade Success → Transferring for requests whose metadata hasn't landed.
+    """Downgrade Success → Transferring for requests whose metadata hasn't landed,
+    and to Failed once it has not landed within the transfer stall timeout.
 
     Mutates `polls` in-place. Called before all-reduce so that MIN across TP
     ranks naturally prevents any rank from committing before all ranks are ready.
@@ -281,7 +282,7 @@ def _apply_metadata_gate(polls, decode_reqs, metadata_buffers) -> None:
                 decode_req.metadata_buffer_index, 0
             ].item()
             if actual_room == 0:
-                polls[i] = int(KVPoll.Transferring)
+                polls[i] = int(decode_req.kv_receiver.poll_awaiting_metadata())
 
 
 def kv_layout_signature(kv_args: KVArgs) -> int:

@@ -374,8 +374,9 @@ class CommonKVManager(BaseKVManager):
     deferred_bootstrap: Optional[DeferredBootstrap] = None
     _staging_ctx = None
 
-    # Wire layout of the prefill->decode terminal status message. The legacy
-    # layout (mooncake, and ascend which inherits it) is three untagged frames
+    # Wire layout of the prefill->decode status message (bootstrap readiness,
+    # chunk progress, terminal status). The legacy layout (mooncake, and
+    # ascend which inherits it) is three untagged frames
     # ``[room, status, prefill_rank]``; backends whose control socket also
     # carries tagged messages prefix a tag frame and may append a reason:
     # ``[tag, room, status, prefill_rank, reason]``.
@@ -496,6 +497,12 @@ class CommonKVManager(BaseKVManager):
         self._socket_lock = threading.Lock()
         self.failure_records: Dict[int, str] = {}
         self.failure_lock = threading.Lock()
+        # SGLANG_DISAGGREGATION_TRANSFER_STALL_TIMEOUT, and the last progress of
+        # each room's KV transfer (time.monotonic()) it is measured from.
+        self.transfer_stall_timeout = float(
+            envs.SGLANG_DISAGGREGATION_TRANSFER_STALL_TIMEOUT.get()
+        )
+        self._transfer_progress: Dict[int, float] = {}
         self._staging_outstanding: Dict[int, int] = defaultdict(int)
         self._deferred_ack_targets: Dict[int, Dict[Tuple[str, int], AckTarget]] = {}
         # A poisoned room has a permanently outstanding transfer whose backend
@@ -809,6 +816,35 @@ class CommonKVManager(BaseKVManager):
         with self.failure_lock:
             self.failure_records[bootstrap_room] = failure_reason
 
+    def note_transfer_progress(self, bootstrap_room: int) -> None:
+        """Restart the stall clock of a room's KV transfer: a chunk completed
+        (prefill) or a status from the prefill arrived (decode)."""
+        if bootstrap_room in self.request_status:
+            self._transfer_progress[bootstrap_room] = time.monotonic()
+            # The scheduler may clear the room meanwhile (request_status first,
+            # then its progress): do not leave the entry behind.
+            if bootstrap_room not in self.request_status:
+                self._transfer_progress.pop(bootstrap_room, None)
+
+    def transfer_stalled_for(
+        self, bootstrap_room: int, since: Optional[float] = None
+    ) -> Optional[float]:
+        """Seconds since the room's last transfer progress, or since ``since``
+        if that is later, once they reach the stall timeout. None before that,
+        with the timeout off, or with nothing to measure from."""
+        if self.transfer_stall_timeout <= 0:
+            return None
+        last = self._transfer_progress.get(bootstrap_room)
+        if since is not None and (last is None or since > last):
+            last = since
+        if last is None:
+            return None
+        stalled = time.monotonic() - last
+        return stalled if stalled >= self.transfer_stall_timeout else None
+
+    def forget_transfer_progress(self, bootstrap_room: int) -> None:
+        self._transfer_progress.pop(bootstrap_room, None)
+
     def _room_notify_targets(self, bootstrap_room: int) -> List[Tuple[str, int]]:
         infos = self.transfer_infos.get(bootstrap_room)
         if not infos:
@@ -894,6 +930,31 @@ class CommonKVManager(BaseKVManager):
             except Exception as e:
                 logger.warning(
                     f"Failed to sync status {status} of room {bootstrap_room} to "
+                    f"{na.to_host_port_str()}: {e}"
+                )
+
+    def report_transfer_progress(
+        self, bootstrap_room: int, targets: List[Tuple[str, int]]
+    ) -> None:
+        """Prefill transfer worker: a chunk of the room other than its last
+        reached ``targets``. Restart the room's stall clock here and on those
+        decode ranks, which receive status Transferring. Best effort: a message
+        that cannot leave at once is dropped; the next chunk sends another."""
+        self.note_transfer_progress(bootstrap_room)
+        parts = self._encode_kv_status_message(
+            bootstrap_room=bootstrap_room,
+            status=KVPoll.Transferring,
+            failure_reason=None,
+        )
+        for endpoint, dst_port in targets:
+            na = NetworkAddress(endpoint, dst_port)
+            try:
+                self._send_multipart_locked(
+                    na.to_tcp(), parts, is_ipv6=na.is_ipv6, flags=zmq.NOBLOCK
+                )
+            except Exception as e:
+                logger.debug(
+                    f"Dropped progress of room {bootstrap_room} to "
                     f"{na.to_host_port_str()}: {e}"
                 )
 
@@ -1048,6 +1109,9 @@ class CommonKVManager(BaseKVManager):
             completed_ranks = self.prefill_response_tracker.get(bootstrap_room)
             if completed_ranks is None:
                 return
+            # A prefill rank finished: transfer progress. The metadata gate
+            # (poll_awaiting_metadata) counts from the last one.
+            self.note_transfer_progress(bootstrap_room)
             expected_response_num = self.required_prefill_response_num_table.get(
                 bootstrap_room
             )
@@ -1074,6 +1138,14 @@ class CommonKVManager(BaseKVManager):
                 bootstrap_room, failure_reason or self.DEFAULT_PREFILL_FAILURE_REASON
             )
             self.update_status(bootstrap_room, KVPoll.Failed)
+            return
+        if status == KVPoll.Transferring:
+            # A chunk of the room reached this rank (the prefill reports each
+            # chunk but the last). With the stall timeout on, it replaces the
+            # waiting timeout from the first report on.
+            if self.transfer_stall_timeout > 0:
+                self.note_transfer_progress(bootstrap_room)
+                self.update_status(bootstrap_room, KVPoll.Transferring)
             return
         logger.warning(
             "Ignoring non-terminal status %s for room %s from prefill rank %s",
@@ -2475,6 +2547,9 @@ class CommonKVSender(BaseKVSender):
             0 for _ in self.kv_mgr.kv_args.state_types
         ]
         self._transfer_start_time: Optional[float] = None
+        # time.monotonic() when the last chunk was queued: the inflight queue's
+        # stall timeout counts from here and from each completed chunk.
+        self._last_chunk_queued_at: Optional[float] = None
         self._early_send_wait_event: Optional[object] = None
         self.trace_ctx = TraceNullContext()
         if self.kv_mgr.sender_trace_module and get_observability().enable_trace:
@@ -2720,6 +2795,8 @@ class CommonKVSender(BaseKVSender):
             trace_ctx=self.trace_ctx.copy_for_thread(),
         )
         self.chunk_id += 1
+        if is_last_chunk:
+            self._last_chunk_queued_at = time.monotonic()
         self._record_transfer_indices(kv_indices, state_indices)
 
     def poll(self) -> KVPoll:
@@ -2751,6 +2828,10 @@ class CommonKVSender(BaseKVSender):
             timeout_status = self._check_bootstrap_timeout()
             if timeout_status is not None:
                 status = timeout_status
+        elif status in (KVPoll.WaitingForInput, KVPoll.Transferring):
+            stall_status = self._check_transfer_stall()
+            if stall_status is not None:
+                status = stall_status
         if status in (KVPoll.Success, KVPoll.Failed):
             self.conclude_state = status
             if (
@@ -2815,6 +2896,43 @@ class CommonKVSender(BaseKVSender):
         self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
         return KVPoll.Failed
 
+    def _check_transfer_stall(self) -> Optional[KVPoll]:
+        """Inflight queue: fail the room when its last chunk is queued and no
+        chunk of it completed for the stall timeout. The room fails here and on
+        its decode ranks, so both free its KV; the MIN all-reduce of the polls
+        fails it on every rank of this prefill."""
+        if self._last_chunk_queued_at is None:
+            return None
+        room = self.bootstrap_room
+        stalled = self.kv_mgr.transfer_stalled_for(
+            room, since=self._last_chunk_queued_at
+        )
+        if stalled is None:
+            return None
+        logger.warning_once(
+            "Some KV transfers made no progress for "
+            "SGLANG_DISAGGREGATION_TRANSFER_STALL_TIMEOUT seconds after their "
+            "last chunk was queued and were failed."
+        )
+        if (
+            self.kv_mgr.enable_deferred_decode_kv_release
+            and self.kv_mgr._staging_outstanding.get(room, 0) > 0
+        ):
+            # A chunk still in the transfer engine may write decode's pages
+            # later, so no drain ACK may release them: decode falls back to its
+            # release timeout.
+            self.kv_mgr.poison_deferred_ack_room(room)
+        self.kv_mgr.conclude_failure(
+            bootstrap_room=room,
+            failure_reason=(
+                f"KV transfer of room {room} made no progress for {stalled:.1f}s "
+                "after its last chunk was queued "
+                "(SGLANG_DISAGGREGATION_TRANSFER_STALL_TIMEOUT="
+                f"{self.kv_mgr.transfer_stall_timeout:g})"
+            ),
+        )
+        return KVPoll.Failed
+
     def clear(self) -> None:
         notification = None
         if self.kv_mgr.deferred_bootstrap is not None:
@@ -2832,6 +2950,7 @@ class CommonKVSender(BaseKVSender):
             if status in (KVPoll.Success, KVPoll.Failed):
                 self.conclude_state = status
         self.kv_mgr.request_status.pop(self.bootstrap_room, None)
+        self.kv_mgr.forget_transfer_progress(self.bootstrap_room)
         self.kv_mgr.req_to_decode_prefix_len.pop(self.bootstrap_room, None)
         self.kv_mgr.transfer_infos.pop(self.bootstrap_room, None)
         # A sender can be cleared while a counted transfer is still writing:
@@ -3060,7 +3179,47 @@ class CommonKVReceiver(BaseKVReceiver):
             timeout = self._check_waiting_timeout()
             if timeout is not None:
                 return timeout
+        elif status == KVPoll.Transferring:
+            # Chunks have arrived: the waiting timeout no longer applies, the
+            # stall timeout since the last progress does.
+            stalled = self.kv_mgr.transfer_stalled_for(self.bootstrap_room)
+            if stalled is not None:
+                return self._fail_stalled_transfer(
+                    f"KV transfer of room {self.bootstrap_room} made no progress "
+                    f"for {stalled:.1f}s after it started "
+                    "(SGLANG_DISAGGREGATION_TRANSFER_STALL_TIMEOUT="
+                    f"{self.kv_mgr.transfer_stall_timeout:g})"
+                )
         return status
+
+    def poll_awaiting_metadata(self) -> KVPoll:
+        """Decode metadata gate, for a room this rank polled Success whose
+        metadata buffer has not been written: Transferring until the stall
+        timeout since the Success, then the room fails."""
+        with self._lifecycle_lock:
+            stalled = self.kv_mgr.transfer_stalled_for(self.bootstrap_room)
+            if stalled is None:
+                return KVPoll.Transferring
+            self.conclude_state = KVPoll.Failed
+            return self._fail_stalled_transfer(
+                f"Prefill reported room {self.bootstrap_room} transferred, but "
+                f"its metadata did not arrive within {stalled:.1f}s "
+                "(SGLANG_DISAGGREGATION_TRANSFER_STALL_TIMEOUT="
+                f"{self.kv_mgr.transfer_stall_timeout:g})"
+            )
+
+    def _fail_stalled_transfer(self, failure_reason: str) -> KVPoll:
+        """Fail a room whose transfer stalled and tell its prefill ranks, which
+        drop the room and free its KV."""
+        logger.warning_once(
+            "Some KV transfers made no progress for "
+            "SGLANG_DISAGGREGATION_TRANSFER_STALL_TIMEOUT seconds and were failed."
+        )
+        self.kv_mgr.record_failure(self.bootstrap_room, failure_reason)
+        self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
+        self.invalidate_cached_bootstrap_infos()
+        self.ensure_abort_notified()
+        return KVPoll.Failed
 
     def _setup_bootstrap_infos(self):
         all_bootstrap_infos = []
@@ -3385,6 +3544,7 @@ class CommonKVReceiver(BaseKVReceiver):
                 status if status in (KVPoll.Success, KVPoll.Failed) else KVPoll.Failed
             )
         self.kv_mgr.request_status.pop(self.bootstrap_room, None)
+        self.kv_mgr.forget_transfer_progress(self.bootstrap_room)
         self.kv_mgr.required_prefill_response_num_table.pop(self.bootstrap_room, None)
         self.kv_mgr.prefill_response_tracker.pop(self.bootstrap_room, None)
         self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].discard(

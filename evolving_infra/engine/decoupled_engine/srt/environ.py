@@ -1783,6 +1783,17 @@ class Envs:
     SGLANG_DISAGGREGATION_HEARTBEAT_INTERVAL = EnvFloat(5.0)
     SGLANG_DISAGGREGATION_HEARTBEAT_MAX_FAILURE = EnvInt(2)
     SGLANG_DISAGGREGATION_WAITING_TIMEOUT = EnvInt(300)
+    # Seconds a KV transfer that has started may go without progress before
+    # the request fails on both sides, which frees its KV on both (0: off).
+    # Prefill: the clock starts when the request's last chunk is queued and
+    # restarts at each chunk the transfer engine completes. Decode: a Mooncake
+    # prefill reports each completed chunk but the last (status Transferring);
+    # the clock restarts at each report and at the Success, and a room whose
+    # metadata has not arrived this long after the Success fails too. Before
+    # the first report the waiting timeout applies, after it only this one, so
+    # a long prefill that keeps sending stays open (late D need mode sends the
+    # destination at the first chunk).
+    SGLANG_DISAGGREGATION_TRANSFER_STALL_TIMEOUT = EnvFloat(300.0)
     # --disaggregation-late-d: the prefill bounds a late room by an admission
     # timer (sender creation -> first ADMIT; unset: max(1800,
     # SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT)) and then by the bootstrap
@@ -2104,6 +2115,13 @@ class Envs:
     SGLANG_FAILED_SESSION_PROBE_INTERVAL_S = EnvFloat(30.0)
     SGLANG_FAILED_SESSION_PROBE_MAX_INTERVAL_S = EnvFloat(300.0)
     SGLANG_FAILED_SESSION_IDLE_TIMEOUT_S = EnvFloat(600.0)
+    # Mooncake prefill: a failed send to a decode session fails its own request
+    # only. The session is marked failed, which fails every later transfer to
+    # it at once until a probe reaches it, after this many consecutive failed
+    # sends (a successful send restarts the count), or when the probe that
+    # follows a failed send fails. Values below 1 count as 1, which marks the
+    # session failed at its first failed send.
+    SGLANG_FAILED_SESSION_CONSECUTIVE_FAILURES = EnvInt(3)
 
     # ===================================================================
     # Mooncake store
