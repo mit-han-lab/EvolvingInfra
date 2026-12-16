@@ -215,3 +215,91 @@ def test_independent_request_cancellation_after_deadline_is_not_boundary_success
     rows = [json.loads(line) for line in writer.output_path.read_text().splitlines()]
     assert sum(r["event"] == "TASK_FAILED" for r in rows) == 1
     assert not any(r["event"] == "TASK_COMPLETE" for r in rows)
+
+
+def _stationary_workload():
+    return [
+        ReplayTrace(
+            "warm-1",
+            [
+                Generate(
+                    max_tokens=1,
+                    recorded_prompt_token_ids=[1, 2, 3, 4],
+                    recorded_output_token_ids=[5],
+                    source_t_s=0.0,
+                ),
+                Generate(
+                    max_tokens=1,
+                    recorded_prompt_token_ids=[1, 2, 3, 4, 5],
+                    recorded_output_token_ids=[6],
+                    source_t_s=10.0,
+                ),
+            ],
+        )
+    ]
+
+
+def test_warmup_stopped_before_admission_emits_no_request_failed(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRIE_BENCHMARK_TIMING_FILE", str(tmp_path / "timing.json"))
+    writer = ClientLifecycleWriter(output_path=tmp_path / "events.jsonl", run_id="cutoff",
+                                   cell_id="c", arm="test", concurrency=1)
+
+    class PreAdmitWarmupClient(Client):
+        async def _prepare_replay_images(self, trace, event, prompt):
+            self._benchmark_boundary.stop_requests()
+            return await super()._prepare_replay_images(trace, event, prompt)
+
+    async def scenario():
+        client = PreAdmitWarmupClient(endpoint="http://127.0.0.1:1/v1", model="fake",
+                                      api_key="unused", max_retries=0, lifecycle_writer=writer)
+        try:
+            await client.run(_stationary_workload(), concurrency=1, duration=10,
+                             replay_once=True, strict_replay=True, drain_timeout=10,
+                             cache_salt_mode="global", warm_start="stationary")
+        finally:
+            await client._client.close()
+
+    asyncio.run(scenario())
+    rows = (
+        [json.loads(line) for line in writer.output_path.read_text().splitlines()]
+        if writer.output_path.exists()
+        else []
+    )
+    assert [r for r in rows if r["event"] == "CLIENT_ADMIT"] == []
+    assert [r for r in rows if r["event"] == "REQUEST_FAILED"] == []
+    timing = json.loads((tmp_path / "timing.json").read_text())
+    assert timing["valid"]
+    assert timing["counters"].get("lifecycle_admission_count", 0) == 0
+
+
+def test_admitted_warmup_stopped_before_send_keeps_cancellation_schema(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRIE_BENCHMARK_TIMING_FILE", str(tmp_path / "timing.json"))
+    writer = ClientLifecycleWriter(output_path=tmp_path / "events.jsonl", run_id="cutoff",
+                                   cell_id="c", arm="test", concurrency=1)
+
+    class LateSendWarmupClient(Client):
+        async def _execute_request(self, *args, **kwargs):
+            self._benchmark_boundary.stop_requests()
+            self._check_benchmark_admission("http_send")
+            pytest.fail("HTTP must not be sent after the fixed cutoff")
+
+    async def scenario():
+        client = LateSendWarmupClient(endpoint="http://127.0.0.1:1/v1", model="fake",
+                                      api_key="unused", max_retries=0, lifecycle_writer=writer)
+        try:
+            await client.run(_stationary_workload(), concurrency=1, duration=10,
+                             replay_once=True, strict_replay=True, drain_timeout=10,
+                             cache_salt_mode="global", warm_start="stationary")
+        finally:
+            await client._client.close()
+
+    asyncio.run(scenario())
+    rows = [json.loads(line) for line in writer.output_path.read_text().splitlines()]
+    admits = [r for r in rows if r["event"] == "CLIENT_ADMIT"]
+    failed = [r for r in rows if r["event"] == "REQUEST_FAILED"]
+    assert len(admits) == 1 and admits[0]["attrs"]["warmup"] is True
+    assert len(failed) == 1 and failed[0]["attrs"]["error_class"] == "CancelledError"
+    timing = json.loads((tmp_path / "timing.json").read_text())
+    assert timing["valid"]
+    assert timing["counters"]["lifecycle_admission_count"] == 1
+    assert timing["counters"].get("http_send_count", 0) == 0

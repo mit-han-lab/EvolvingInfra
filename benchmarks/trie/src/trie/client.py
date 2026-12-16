@@ -2122,6 +2122,7 @@ class Client:
                 "source_prompt_tokens": len(recorded_prompt),
             }
         acquired = False
+        admitted = False
         completed = False
         try:
             if request_semaphore is not None:
@@ -2137,6 +2138,7 @@ class Client:
                        if admit_clock is not None else {}),
                     attrs=tags,
                 )
+            admitted = True
             ideal_cached_tokens = (
                 prefix_registry.match_tokens(cache_prompt)
                 if prefix_registry is not None
@@ -2200,7 +2202,8 @@ class Client:
             if acquired:
                 request_semaphore.release()
             if (
-                not completed
+                admitted
+                and not completed
                 and not isinstance(exc, PhaseEnded)
                 and lifecycle_writer is not None
                 and lifecycle_request is not None
@@ -2209,7 +2212,12 @@ class Client:
                     "REQUEST_FAILED",
                     lifecycle_request,
                     attrs={
-                        "error_class": type(exc).__name__,
+                        # Preserve the lifecycle schema consumed by cutoff audits.
+                        "error_class": (
+                            "CancelledError"
+                            if isinstance(exc, BenchmarkWindowClosed)
+                            else type(exc).__name__
+                        ),
                         "prompt_tokens": len(prompt),
                         **(tags or {}),
                     },
