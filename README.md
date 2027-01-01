@@ -24,6 +24,13 @@
 </p>
 
 > [!IMPORTANT]
+> **Kimi K3.1 Pro on 48 GB300 GPUs.** With 400 concurrent coding agents, Evolving Infra and FlashStates delivered **2.74× the SLO token goodput** and **1.50× the total throughput** versus SGLang + Dynamo over 55 minutes of AgentX replay. Both systems used a simulated acceptance length of 4.05. The video compares all six configurations over 47.6 min (2.69× SLO token goodput).
+>
+> [Measurements and latency tradeoffs](docs/kimi-k31-pro-gb300.md) · [Deploy with natural DFlash2](skills/launch-kimi-k31-pro-gb300/SKILL.md)
+
+https://github.com/user-attachments/assets/2e64bcb3-4204-4a76-b0e8-147630858e33
+
+> [!IMPORTANT]
 > **DeepSeek-V4.1-Flash on 48×GB300 NVL72:** On real Claude Code agent traces (`c=7040`, same-rack verified, 0 errors), Evolving Infra outperforms disk-backed **DeepInfer** (`48×Gen5 NVMe SSD`) by **3.10× Strict SLO Goodput** (`8,921` vs `2,875 tok/s/GPU` at `TTFT ≤ 5s, TPOT ≤ 40ms`), **5.67× faster TTFT** (`0.97s` vs `5.48s`, `-82.4%`), **-31.0% mean E2E latency** (`7.65s` vs `11.08s`), and **+17.3%–18.4% peak output throughput** (`9,670–9,764` vs `8,247 tok/s/GPU`), powered by Unified Shared L2 (`5.5 TB` GPUDirect RDMA), Symmetric Dynamic P:D (`7P:5D`/`5P:7D`, zero weight movement), and SpecPilot (`γ=6`). Follow the [`launch-dsv41-flash-gb300`](skills/launch-dsv41-flash-gb300/SKILL.md) skill to deploy it on your GB300 NVL72 cluster.
 
 
@@ -83,6 +90,10 @@ Evolving Infra is set up and run by your coding agent (Claude Code, Codex, ...):
 is a [skill](skills/README.md) that the agent follows step by step, checking each step and
 reporting what it ran. Every component is in the runtime image, built for x86_64 (H200, B300)
 and aarch64 (GB300): `docker.io/weili0234/evolving-infra:v0.1.0`.
+
+For **Kimi K3.1 Pro**, use the [Kimi deployment skill](skills/launch-kimi-k31-pro-gb300/SKILL.md).
+It checks out [`release/kimi-k3.1-pro` in the Weili-0234 fork](https://github.com/Weili-0234/EvolvingInfra/tree/release/kimi-k3.1-pro) separately.
+Build the [Kimi ARM64 image](https://github.com/Weili-0234/EvolvingInfra/blob/c4846f68d0f67f9cc1485bf47261f288061529b6/docker/README.md#kimi-k31-pro-on-gb300) from that revision.
 
 ### Serve an agent with a model
 
