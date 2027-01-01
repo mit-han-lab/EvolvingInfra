@@ -60,15 +60,34 @@ The effective master settings are `unit_supersede_keep=0` and `unit_endpoint_ret
 
 ### 3. Verify live serving
 
-Follow the release guide's natural serving steps. For recovery use its cross-layout preset
-in a separate run. Send a follow-up to the other prefill worker after decode publishes
-the suffix. Match both KV and KDA reads to that publication. Report early requests
-separately if they arrived before publication.
+For normal serving, use step 3 in the release checkout. Before starting, resolve
+`config.json` and the weight shards for **both** models inside the container.
+For multi-hop symlinks, add read-only mounts for the intermediate and final
+target directories at their expected paths. Check that the resulting links
+resolve from the container's model directories. The recovery wrapper handles
+common symlink layouts automatically.
 
-**Check**: verify readiness, a successful generation, Rust mappings on all three workers
-and explicit target and draft graph and eager counts on active ranks. Missing counters
-leave fallback status unknown. Treat cross-layout TP8 token comparisons as diagnostics.
-Use matched parallelism for numerical comparisons.
+From a second shell on the same allocation, use the
+[normal serving probe](../../docs/kimi-k31-pro-gb300.md#normal-serving-probe)
+once the router is ready. A short response can finish before the first
+acceptance sample. Keep the service isolated from other requests during the probe.
+
+**Check**: confirm readiness, 12 mounted segments, live generation and the probe's
+exit status. Record target and draft graph and eager counts. Check the engine
+logs for Rust TreeCore initialization on workers 0, 1 and 2 and confirm the native
+library mappings while running. Stop the stack after collecting the evidence.
+
+### 4. Check cross-worker recovery when requested
+
+Use a separate allocation and a fresh work directory. Follow step 4 of the
+release guide with its independent reference input. The wrapper starts its own
+stack. Keep all strict flags intact and follow the
+[recovery checks](../../docs/kimi-k31-pro-gb300.md#cross-worker-recovery).
+Record the wrapper exit code even when individual checks pass.
+
+**Check**: distinguish the TP8 comparison, natural DFlash2 and cross-worker
+recovery. Verify the publication precedes the second worker's reads. Report
+early requests separately. Use matched parallelism for numerical comparisons.
 
 ## Returns
 

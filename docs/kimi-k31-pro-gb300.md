@@ -45,3 +45,97 @@ On the full window, the share of successful requests meeting both latency target
 - **Latency** is measured at the client from request send to the first token (TTFT) or to completion (E2E). The means cover successful requests, including those that miss the SLO.
 
 Each row adds to the preceding stack. The distributed KV pool step also introduces the serving runtime and local unified memory. The final step combines runtime pipelining and kernel optimizations. Differences between rows therefore describe these combinations.
+
+## Normal serving probe
+
+Use a fresh, idle deployment of the normal preset. This check sends one request
+through the router and reads metrics from the decode leader. Run it on a client
+with direct access to both endpoints. Start in the pinned release checkout.
+Export `WORK_DIR` and `HOSTS` from the server launch. Preserve the comma-separated
+host order: the two TP8 prefill workers each use two hosts, so the fifth host
+leads TP32 decode. Wait for `READY` before running the client.
+
+The preset reports acceptance every 10 decode iterations. Generated tokens
+and decode iterations count different things. A short answer can finish
+before the first report. The request below asks for a longer answer with a
+640-token limit. The actual length depends on when the model stops.
+
+```bash
+python3 -IB - <<'PY'
+import json
+import os
+import sys
+import urllib.request as http
+from pathlib import Path
+
+sys.path.insert(0, str(Path("benchmarks/k31_pro").resolve(strict=True)))
+import verify_k31_correctness as v
+
+http.install_opener(http.build_opener(http.ProxyHandler({})))
+router = (Path(os.environ["WORK_DIR"]) / "READY").read_text().strip().rstrip("/")
+hosts = os.environ["HOSTS"].split(",")
+if len(hosts) != 12 or len(set(hosts)) != 12:
+    sys.exit("Expected 12 distinct hosts in launch order")
+decode = f"http://{hosts[4]}:30000"
+with http.urlopen(router + "/readiness", timeout=15) as r:
+    if r.status != 200:
+        sys.exit("Router is not ready")
+
+before = v.run_gate2_natural_dflash(decode).details
+if before.get("spec_accept_length_active_samples"):
+    sys.exit("Use a fresh allocation without prior acceptance samples")
+response = v._http_json(router + "/v1/chat/completions", payload={
+    "model": "moonshotai/Kimi-K3.1-Pro",
+    "messages": [{"role": "user", "content":
+        "Write a numbered checklist of 40 distinct steps for testing a web service. "
+        "Give each step one complete sentence explaining how to check the result."}],
+    "temperature": 0.0,
+    "max_tokens": 640,
+    "chat_template_kwargs": {"thinking": False, "enable_thinking": False},
+}, timeout_s=180)
+count = response["usage"]["completion_tokens"]
+if count <= 0 or not (response["choices"][0]["message"].get("content") or "").strip():
+    sys.exit("No generated response")
+gate = v.run_gate2_natural_dflash(decode)
+data = gate.details
+print(json.dumps({"completion_tokens": count, "gate2": gate.passed, **data}))
+if not gate.passed:
+    sys.exit("; ".join(gate.errors))
+for key in ("decode_graph_passes", "dflash_draft_graph_passes"):
+    if data[key] <= (before.get(key) or 0):
+        sys.exit(f"No new {key}")
+for key in ("decode_eager_passes", "dflash_draft_eager_passes"):
+    if data.get(key) != 0:
+        sys.exit(f"Missing or nonzero {key}")
+PY
+```
+
+Record the client exit code. The release verifier checks for natural DFlash2,
+a mean acceptance length of at least 1.05 across positive samples, graph
+execution and explicit evidence for active series. The client also checks
+that both graph counters advanced and that both eager counts are present and
+zero. A missing dedicated fallback counter stays unknown. If acceptance
+samples are all zero, check the decode worker's reporting interval and logs
+before interpreting the result. Keep the failed probe in the report.
+
+## Cross-worker recovery
+
+Run the [packaged recovery check](https://github.com/Weili-0234/EvolvingInfra/blob/c4846f68d0f67f9cc1485bf47261f288061529b6/benchmarks/k31_pro/README.md#live-test-on-a-fresh-allocation)
+separately. Use the exact weights and tokenizer for the reference. Preserve
+the exit code, the verifier's `all_passed` and `unverified_checks`, and each
+gate in `$WORK_DIR/3gate_correctness_report.json`. The wrapper returns a
+failure if any gate fails. An isolated pass for recovery does not imply
+that the full command passed.
+
+| Check | Evidence to record |
+| --- | --- |
+| TP8 comparison | Each trace, shared prefix length and log-probability difference. Keep this cross-layout diagnostic separate from same-layout accuracy validation. |
+| Natural DFlash2 | Active acceptance samples and target and draft graph and eager counters. Keep missing counters distinct from measured zeros. |
+| Generated suffix | Turn one uses P0. Match decode's publication to P1's subsequent KV and KDA reads by request, page range and rank. Confirm the restored prefix extends past the original prompt. |
+
+Check the order of events in the worker logs. If the follow-up arrived before
+publication, report that timing and leave recovery unconfirmed for that turn.
+A positive master GET delta alone cannot identify a reader. Confirm P1's
+external linker delta and both reader ranks' restore records. Compare the
+recovered continuation with a fresh request whose cached token count is zero.
+Report token agreement and log-probability differences separately.
